@@ -61,6 +61,14 @@ The software is currently very fast changing. Consider it beta quality.
 Before each release, a big QA run is executed, however instabilities
 are definitely possible.
 
+The active `llama-70b` branch has now loaded the Bartowski Llama 3.3 70B
+Q4_K_M GGUF successfully through bare `llama-cli`, and contains an initial
+isolated dense Llama CUDA execution graph with Q4_K/Q5_K/Q6_K GEMV support.
+The llama.cpp measurements remain the control baseline; live ds4 CUDA
+throughput and quality validation are still pending on the target GPU. See the
+[Llama 3.3 70B documentation](docs/LLAMA33.md) for the measurements and
+current implementation boundary.
+
 # How to use this project?
 
 I (Salvatore) believe that the way projects should be shipped and used changed because of AI. The main differences today are:
@@ -94,13 +102,17 @@ next sections.
   and CSV generation.
 - [tests/test-vectors/README.md](tests/test-vectors/README.md): official
   continuation vectors used for regression checks.
+- [docs/LLAMA33.md](docs/LLAMA33.md): Llama 3.3 70B layout, reference path,
+  source conversion, and llama.cpp control measurements.
 
 ## Model Weights
 
-This implementation only works with the DeepSeek V4 and GLM 5.2 GGUFs listed
-below. It is not a general GGUF loader, and arbitrary GGUF files will not have
-the tensor layout, quantization mix, metadata, or optional MTP state expected by
-the engine. The 2 bit quantizations provided here are verified to be actually
+The production inference paths below target the DeepSeek V4 and GLM 5.2 GGUFs
+listed below. The active `llama-70b` branch also contains an isolated Llama 3.3
+70B loader, CPU reference path, and initial dense CUDA graph. It is not a
+general GGUF loader, and arbitrary GGUF files will not have the tensor layout,
+quantization mix, metadata, or optional MTP state expected by the engine. The 2
+bit quantizations provided here are verified to be actually
 high quality: they behave well, work under coding agents, call tools in a reliable way.
 
 The 2 bit quants use a very asymmetrical quantization: only the routed MoE

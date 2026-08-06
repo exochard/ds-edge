@@ -738,7 +738,7 @@ static void json_write_token(FILE *fp, ds4_engine *engine, int token) {
 static int run_logits_dump(ds4_engine *engine, const cli_config *cfg, const ds4_tokens *prompt) {
     ds4_session *session = NULL;
     if (ds4_session_create(&session, engine, cfg->gen.ctx_size) != 0) {
-        fprintf(stderr, "ds4: --dump-logits requires a graph session backend\n");
+        fprintf(stderr, "ds4: --dump-logits requires a usable session backend\n");
         return 1;
     }
     if (cli_wait_distributed_route(cfg, session) != 0) {
@@ -826,7 +826,7 @@ static int run_logits_dump(ds4_engine *engine, const cli_config *cfg, const ds4_
 static int run_logprob_dump(ds4_engine *engine, const cli_config *cfg, const ds4_tokens *prompt) {
     ds4_session *session = NULL;
     if (ds4_session_create(&session, engine, cfg->gen.ctx_size) != 0) {
-        fprintf(stderr, "ds4: --dump-logprobs requires a graph session backend\n");
+        fprintf(stderr, "ds4: --dump-logprobs requires a usable session backend\n");
         return 1;
     }
     if (cli_wait_distributed_route(cfg, session) != 0) {

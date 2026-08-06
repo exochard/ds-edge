@@ -65,6 +65,21 @@ typedef struct {
 } cuda_block_q4_K;
 
 typedef struct {
+    uint16_t d;
+    uint16_t dmin;
+    uint8_t scales[12];
+    uint8_t qh[CUDA_QK_K / 8];
+    uint8_t qs[CUDA_QK_K / 2];
+} cuda_block_q5_K;
+
+typedef struct {
+    uint8_t ql[CUDA_QK_K / 2];
+    uint8_t qh[CUDA_QK_K / 4];
+    int8_t scales[CUDA_QK_K / 16];
+    uint16_t d;
+} cuda_block_q6_K;
+
+typedef struct {
     float d;
     int8_t qs[CUDA_QK_K];
     int16_t bsums[CUDA_QK_K / 16];
@@ -450,6 +465,8 @@ static uint64_t g_stream_selected_stage_bytes;
 static cudaStream_t g_stream_selected_upload_stream;
 
 static int cuda_ok(cudaError_t err, const char *what);
+extern "C" void *ds4_gpu_host_alloc_pinned(uint64_t bytes);
+extern "C" void ds4_gpu_host_free_pinned(void *ptr);
 extern "C" void ds4_gpu_decode_graphs_invalidate(void);
 static const char *cuda_model_range_ptr_from_fd(
         const void *model_map,
@@ -700,16 +717,24 @@ static const char *cuda_model_ptr(const void *model_map, uint64_t offset) {
     return (const char *)model_map + offset;
 }
 
+/* An SSD-streamed mmap is pageable host storage, not a device address. Keep
+ * every CUDA weight dispatch on a mapped range or an owned device allocation. */
+static int cuda_model_host_pointer_allowed(void) {
+    return !g_ssd_streaming_mode;
+}
+
 static const char *cuda_model_range_ptr(const void *model_map, uint64_t offset, uint64_t bytes, const char *what) {
     if (bytes == 0) return cuda_model_ptr(model_map, offset);
     if (g_model_device_owned || g_model_registered) return cuda_model_ptr(model_map, offset);
     if (g_model_hmm_direct &&
         getenv("DS4_CUDA_WEIGHT_CACHE") == NULL &&
         getenv("DS4_CUDA_WEIGHT_PRELOAD") == NULL) {
-        return cuda_model_ptr(model_map, offset);
+        if (cuda_model_host_pointer_allowed()) return cuda_model_ptr(model_map, offset);
     }
     const char *direct_env = getenv("DS4_CUDA_DIRECT_MODEL");
-    if (direct_env && direct_env[0]) return cuda_model_ptr(model_map, offset);
+    if (direct_env && direct_env[0] && cuda_model_host_pointer_allowed()) {
+        return cuda_model_ptr(model_map, offset);
+    }
 
     const uint64_t end = offset + bytes;
     auto exact = g_model_range_by_offset.find(offset);
@@ -2289,8 +2314,24 @@ static uint64_t cuda_model_cache_limit_bytes(void) {
         unsigned long long v = strtoull(env, &end, 10);
         if (end != env) gb = (uint64_t)v;
     }
-    if (gb == 0) return UINT64_MAX;
-    return gb * 1073741824ull;
+    if (gb != 0) return gb * 1073741824ull;
+
+    /* No explicit override: without a finite ceiling here, the arena below
+     * keeps requesting real cudaMalloc chunks until one genuinely fails on
+     * the device, competing for VRAM with the session's own working buffers
+     * (KV cache, activations) and whatever else shares the card (e.g. the
+     * desktop compositor on a single-GPU box). Measure real free VRAM once,
+     * lazily -- by construction this runs after the session's own graph
+     * buffers are already allocated -- and leave real headroom instead of
+     * trying to spend every free byte on the weight cache. */
+    static uint64_t default_limit = 0;
+    static int default_computed = 0;
+    if (!default_computed) {
+        default_computed = 1;
+        const uint64_t free_now = ds4_gpu_tier_free_vram(0);
+        if (free_now > 0) default_limit = (free_now / 100ull) * 92ull;
+    }
+    return default_limit > 0 ? default_limit : UINT64_MAX;
 }
 
 static uint64_t cuda_model_arena_chunk_bytes(uint64_t need) {
@@ -2311,10 +2352,20 @@ static uint64_t cuda_model_arena_chunk_bytes(uint64_t need) {
     return bytes;
 }
 
+static uint64_t cuda_model_arena_physical_bytes(void) {
+    uint64_t total = 0;
+    for (const cuda_model_arena &a : g_model_arenas) {
+        if (total > UINT64_MAX - a.bytes) return UINT64_MAX;
+        total += a.bytes;
+    }
+    return total;
+}
+
 static char *cuda_model_arena_alloc(uint64_t bytes, const char *what) {
     if (bytes == 0) return NULL;
     if (g_model_cache_full) return NULL;
     const uint64_t align = 256u;
+    if (bytes > UINT64_MAX - (align - 1u)) return NULL;
     const uint64_t aligned = (bytes + align - 1u) & ~(align - 1u);
 
     for (cuda_model_arena &a : g_model_arenas) {
@@ -2329,7 +2380,17 @@ static char *cuda_model_arena_alloc(uint64_t bytes, const char *what) {
     const uint64_t limit = cuda_model_cache_limit_bytes();
     if (g_model_range_bytes > limit || aligned > limit - g_model_range_bytes) return NULL;
 
-    const uint64_t chunk = cuda_model_arena_chunk_bytes(aligned);
+    /* The logical range total is not enough: the arena allocates chunks, so
+     * the last chunk can otherwise cross the cache ceiling by almost one
+     * configured chunk. The final chunk may be smaller than the normal
+     * growth quantum when it is the only space left, but it must still hold
+     * this range. */
+    const uint64_t physical = cuda_model_arena_physical_bytes();
+    if (physical > limit) return NULL;
+    const uint64_t remaining = limit - physical;
+    uint64_t chunk = cuda_model_arena_chunk_bytes(aligned);
+    if (chunk > remaining) chunk = remaining;
+    if (chunk < aligned || chunk == 0) return NULL;
     void *dev = NULL;
     cudaError_t err = cudaMalloc(&dev, (size_t)chunk);
     if (err != cudaSuccess) {
@@ -2343,8 +2404,7 @@ static char *cuda_model_arena_alloc(uint64_t bytes, const char *what) {
     }
     g_model_arenas.push_back({(char *)dev, chunk, aligned});
     if (getenv("DS4_CUDA_WEIGHT_CACHE_VERBOSE")) {
-        uint64_t arena_bytes = 0;
-        for (const cuda_model_arena &a : g_model_arenas) arena_bytes += a.bytes;
+        const uint64_t arena_bytes = cuda_model_arena_physical_bytes();
         fprintf(stderr, "ds4: CUDA model arena allocated %.2f MiB (arenas %.2f GiB)\n",
                 (double)chunk / 1048576.0,
                 (double)arena_bytes / 1073741824.0);
@@ -2361,6 +2421,14 @@ static const char *cuda_model_range_ptr_from_fd(
     if (g_model_fd_host_base != NULL && model_map != g_model_fd_host_base) return NULL;
     const uint64_t limit = cuda_model_cache_limit_bytes();
     if (g_model_range_bytes > limit || bytes > limit - g_model_range_bytes) {
+        if (!cuda_model_host_pointer_allowed()) {
+            fprintf(stderr,
+                    "ds4: CUDA SSD streaming refused host fallback for %s; "
+                    "device weight cache budget is exhausted (%.2f GiB)\n",
+                    what ? what : "weights",
+                    (double)limit / 1073741824.0);
+            return NULL;
+        }
         if (getenv("DS4_CUDA_WEIGHT_CACHE_VERBOSE")) {
             fprintf(stderr, "ds4: CUDA direct %s %.2f MiB (cache budget %.2f GiB exhausted)\n",
                     what ? what : "weights",
@@ -2372,7 +2440,16 @@ static const char *cuda_model_range_ptr_from_fd(
 
     char *dev = cuda_model_arena_alloc(bytes, what);
     if (!dev) {
-        if (getenv("DS4_CUDA_STRICT_WEIGHT_CACHE") != NULL) return NULL;
+        if (getenv("DS4_CUDA_STRICT_WEIGHT_CACHE") != NULL ||
+            !cuda_model_host_pointer_allowed()) {
+            if (!cuda_model_host_pointer_allowed()) {
+                fprintf(stderr,
+                        "ds4: CUDA SSD streaming refused host fallback for %s "
+                        "after device cache allocation failed\n",
+                        what ? what : "weights");
+            }
+            return NULL;
+        }
         return cuda_model_ptr(model_map, offset);
     }
     cudaError_t err = cudaSuccess;
@@ -2927,6 +3004,19 @@ extern "C" int ds4_gpu_tensor_alloc_on(ds4_gpu_tensor *t, int device_id,
     return 0;
 }
 
+extern "C" void *ds4_gpu_host_alloc_pinned(uint64_t bytes) {
+    if (bytes == 0) bytes = 1;
+    void *ptr = NULL;
+    if (!cuda_ok(cudaMallocHost(&ptr, (size_t)bytes), "pinned host alloc")) {
+        return NULL;
+    }
+    return ptr;
+}
+
+extern "C" void ds4_gpu_host_free_pinned(void *ptr) {
+    if (ptr) (void)cudaFreeHost(ptr);
+}
+
 /* Async D2D copy queued on the destination device's default stream —
  * ordering against the producer comes from the caller's fence; the CPU
  * does not block (unlike ds4_gpu_tensor_copy's sync cudaMemcpy). */
@@ -3135,6 +3225,24 @@ extern "C" int ds4_gpu_tensor_write(ds4_gpu_tensor *tensor, uint64_t offset, con
         ok = cuda_ok(cudaMemcpy((char *)tensor->ptr + offset, data, (size_t)bytes,
                                 cudaMemcpyHostToDevice),
                      "tensor write");
+    }
+    return ok;
+}
+
+/* Queue a host-to-device write from page-locked memory. The caller owns the
+ * host buffer until the destination device stream has consumed the copy. */
+extern "C" int ds4_gpu_tensor_write_async(
+        ds4_gpu_tensor *tensor, uint64_t offset,
+        const void *pinned_data, uint64_t bytes) {
+    if (!tensor || !pinned_data || offset > tensor->bytes ||
+        bytes > tensor->bytes - offset) return 0;
+    int d = ds4_tensor_device_idx(tensor);
+    int ok = 0;
+    WITH_DEVICE(g_gpu[d].device_id) {
+        ok = cuda_ok(cudaMemcpyAsync((char *)tensor->ptr + offset,
+                                     pinned_data, (size_t)bytes,
+                                     cudaMemcpyHostToDevice, 0),
+                     "tensor write async");
     }
     return ok;
 }
@@ -3755,6 +3863,15 @@ extern "C" int ds4_gpu_set_model_map(const void *model_map, uint64_t model_size)
         return 1;
     }
 
+    if (g_ssd_streaming_mode) {
+        fprintf(stderr,
+                "ds4: CUDA SSD streaming leaves the %.2f GiB model mmap "
+                "unpinned; streamed weights use bounded device cache and "
+                "pinned staging\n",
+                (double)model_size / 1073741824.0);
+        return 1;
+    }
+
     cudaError_t err = cudaHostRegister((void *)model_map, (size_t)model_size,
                                        cudaHostRegisterMapped | cudaHostRegisterReadOnly);
     if (err == cudaSuccess) {
@@ -3833,6 +3950,15 @@ extern "C" int ds4_gpu_register_model_map_no_copy(const void *model_map, uint64_
         fprintf(stderr,
                 "ds4: CUDA aligned artifacts replace expert residency; "
                 "leaving the %.2f GiB model mmap unpinned\n",
+                (double)model_size / 1073741824.0);
+        return 1;
+    }
+
+    if (g_ssd_streaming_mode) {
+        fprintf(stderr,
+                "ds4: CUDA SSD streaming leaves the %.2f GiB model mmap "
+                "unpinned; streamed weights use bounded device cache and "
+                "pinned staging\n",
                 (double)model_size / 1073741824.0);
         return 1;
     }
@@ -18640,6 +18766,652 @@ extern "C" int ds4_gpu_add_tensor(ds4_gpu_tensor *out, const ds4_gpu_tensor *a, 
     return cuda_ok(cudaGetLastError(), "add launch");
 }
 
+__global__ static void llama_rope_kernel(
+        float *x,
+        uint32_t n_head,
+        uint32_t head_dim,
+        uint32_t n_rot,
+        uint32_t pos,
+        const float *rope_freqs,
+        float freq_base) {
+    const uint64_t pair = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const uint64_t pairs_per_head = n_rot / 2u;
+    const uint64_t total = (uint64_t)n_head * pairs_per_head;
+    if (pair >= total) return;
+    const uint32_t h = (uint32_t)(pair / pairs_per_head);
+    const uint32_t p = (uint32_t)(pair % pairs_per_head);
+    const float raw = powf(freq_base, -2.0f * (float)p / (float)n_rot);
+    const float theta = (float)pos * raw / rope_freqs[p];
+    const float c = cosf(theta);
+    const float s = sinf(theta);
+    float *head = x + (uint64_t)h * head_dim;
+    const uint32_t i = p * 2u;
+    const float a = head[i];
+    const float b = head[i + 1u];
+    head[i] = a * c - b * s;
+    head[i + 1u] = a * s + b * c;
+}
+
+__global__ static void llama_store_kv_kernel(
+        float *key_cache,
+        float *value_cache,
+        const float *k,
+        const float *v,
+        uint64_t row_offset,
+        uint32_t kv_dim) {
+    const uint32_t d = blockIdx.x * blockDim.x + threadIdx.x;
+    if (d >= kv_dim) return;
+    key_cache[row_offset + d] = k[d];
+    value_cache[row_offset + d] = v[d];
+}
+
+__global__ static void llama_attention_scores_kernel(
+        float *scores,
+        const float *q,
+        const float *key_cache,
+        uint64_t layer_offset,
+        uint32_t ctx_cap,
+        uint32_t pos,
+        uint32_t n_head,
+        uint32_t n_head_kv,
+        uint32_t head_dim) {
+    const uint32_t h = blockIdx.x;
+    if (h >= n_head) return;
+    const uint32_t group = n_head / n_head_kv;
+    const uint32_t kvh = h / group;
+    const float *qh = q + (uint64_t)h * head_dim;
+    float *sh = scores + (uint64_t)h * ctx_cap;
+    for (uint32_t t = threadIdx.x; t <= pos; t += blockDim.x) {
+        const float *kh = key_cache + layer_offset +
+                          (uint64_t)t * n_head_kv * head_dim +
+                          (uint64_t)kvh * head_dim;
+        float dot = 0.0f;
+        for (uint32_t d = 0; d < head_dim; d++) dot += qh[d] * kh[d];
+        sh[t] = dot * rsqrtf((float)head_dim);
+    }
+}
+
+__global__ static void llama_attention_values_kernel(
+        float *heads,
+        const float *scores,
+        const float *value_cache,
+        uint64_t layer_offset,
+        uint32_t ctx_cap,
+        uint32_t pos,
+        uint32_t n_head,
+        uint32_t n_head_kv,
+        uint32_t head_dim) {
+    const uint32_t h = blockIdx.x;
+    if (h >= n_head) return;
+    const uint32_t group = n_head / n_head_kv;
+    const uint32_t kvh = h / group;
+    const float *sh = scores + (uint64_t)h * ctx_cap;
+    __shared__ float reduce[256];
+
+    float max_score = -FLT_MAX;
+    for (uint32_t t = threadIdx.x; t <= pos; t += blockDim.x) {
+        max_score = fmaxf(max_score, sh[t]);
+    }
+    reduce[threadIdx.x] = max_score;
+    __syncthreads();
+    for (uint32_t stride = blockDim.x / 2u; stride != 0u; stride >>= 1u) {
+        if (threadIdx.x < stride) {
+            reduce[threadIdx.x] = fmaxf(reduce[threadIdx.x], reduce[threadIdx.x + stride]);
+        }
+        __syncthreads();
+    }
+    const float max_value = reduce[0];
+
+    float denom = 0.0f;
+    for (uint32_t t = threadIdx.x; t <= pos; t += blockDim.x) {
+        denom += expf(sh[t] - max_value);
+    }
+    reduce[threadIdx.x] = denom;
+    __syncthreads();
+    for (uint32_t stride = blockDim.x / 2u; stride != 0u; stride >>= 1u) {
+        if (threadIdx.x < stride) reduce[threadIdx.x] += reduce[threadIdx.x + stride];
+        __syncthreads();
+    }
+    denom = reduce[0];
+
+    float *out = heads + (uint64_t)h * head_dim;
+    for (uint32_t d = threadIdx.x; d < head_dim; d += blockDim.x) {
+        float acc = 0.0f;
+        for (uint32_t t = 0; t <= pos; t++) {
+            const float *vh = value_cache + layer_offset +
+                              (uint64_t)t * n_head_kv * head_dim +
+                              (uint64_t)kvh * head_dim;
+            acc += expf(sh[t] - max_value) * vh[d];
+        }
+        out[d] = acc / denom;
+    }
+}
+
+extern "C" int ds4_gpu_llama_attention_tensor(
+        ds4_gpu_tensor       *heads,
+        ds4_gpu_tensor       *q,
+        ds4_gpu_tensor       *k,
+        const ds4_gpu_tensor *v,
+        ds4_gpu_tensor       *key_cache,
+        ds4_gpu_tensor       *value_cache,
+        ds4_gpu_tensor       *scores,
+        const ds4_gpu_tensor *rope_freqs,
+        uint32_t              layer,
+        uint32_t              pos,
+        uint32_t              ctx_cap,
+        uint32_t              n_head,
+        uint32_t              n_head_kv,
+        uint32_t              head_dim,
+        uint32_t              n_rot,
+        float                 freq_base) {
+    const uint64_t kv_dim = (uint64_t)n_head_kv * head_dim;
+    const uint64_t layer_bytes = (uint64_t)ctx_cap * kv_dim * sizeof(float);
+    const uint64_t layer_offset = (uint64_t)layer * layer_bytes / sizeof(float);
+    if (!heads || !q || !k || !v || !key_cache || !value_cache || !scores || !rope_freqs ||
+        n_head == 0u || n_head_kv == 0u || head_dim == 0u ||
+        n_head % n_head_kv != 0u || n_rot == 0u || (n_rot & 1u) != 0u ||
+        n_rot > head_dim || pos >= ctx_cap ||
+        heads->bytes < (uint64_t)n_head * head_dim * sizeof(float) ||
+        q->bytes < (uint64_t)n_head * head_dim * sizeof(float) ||
+        k->bytes < kv_dim * sizeof(float) ||
+        v->bytes < kv_dim * sizeof(float) ||
+        rope_freqs->bytes < (uint64_t)(n_rot / 2u) * sizeof(float) ||
+        scores->bytes < (uint64_t)n_head * ctx_cap * sizeof(float) ||
+        layer_offset > key_cache->bytes / sizeof(float) ||
+        layer_offset > value_cache->bytes / sizeof(float) ||
+        layer_bytes > key_cache->bytes - layer_offset * sizeof(float) ||
+        layer_bytes > value_cache->bytes - layer_offset * sizeof(float)) {
+        return 0;
+    }
+    cudaStream_t stream = cuda_decode_stream();
+    llama_rope_kernel<<<(n_head * (n_rot / 2u) + 255u) / 256u, 256, 0, stream>>>(
+            (float *)q->ptr, n_head, head_dim, n_rot, pos,
+            (const float *)rope_freqs->ptr, freq_base);
+    llama_rope_kernel<<<(n_head_kv * (n_rot / 2u) + 255u) / 256u, 256, 0, stream>>>(
+            (float *)k->ptr, n_head_kv, head_dim, n_rot, pos,
+            (const float *)rope_freqs->ptr, freq_base);
+    llama_store_kv_kernel<<<(kv_dim + 255u) / 256u, 256, 0, stream>>>(
+            (float *)key_cache->ptr, (float *)value_cache->ptr,
+            (const float *)k->ptr, (const float *)v->ptr,
+            layer_offset + (uint64_t)pos * kv_dim, (uint32_t)kv_dim);
+    llama_attention_scores_kernel<<<n_head, 256, 0, stream>>>(
+            (float *)scores->ptr, (const float *)q->ptr,
+            (const float *)key_cache->ptr, layer_offset, ctx_cap, pos,
+            n_head, n_head_kv, head_dim);
+    llama_attention_values_kernel<<<n_head, 256, 0, stream>>>(
+            (float *)heads->ptr, (const float *)scores->ptr,
+            (const float *)value_cache->ptr, layer_offset, ctx_cap, pos,
+            n_head, n_head_kv, head_dim);
+    return cuda_ok(cudaGetLastError(), "llama attention launch");
+}
+
+/* ---- Dense Llama layer residency controller --------------------------
+ * See the declaration comment in ds4_gpu.h. The rotating slots use one
+ * pinned, contiguous host staging buffer per slot so a whole layer can be
+ * queued as one H2D transfer. The decode stream waits on the slot's ready
+ * event; the upload stream waits on the previous occupant's compute-done
+ * event before reusing the device slot. If the async resources cannot be
+ * initialized, the pointer resolver below retains the original synchronous
+ * per-tensor upload path.
+ */
+#define DS4_LLAMA_RESIDENCY_MAX_LAYERS   128u
+#define DS4_LLAMA_RESIDENCY_MAX_ROTATING 8u
+#ifndef DS4_LLAMA_RESIDENCY_KINDS
+#define DS4_LLAMA_RESIDENCY_KINDS        9u
+#endif
+#ifndef DS4_LLAMA_RESIDENCY_GLOBAL_KINDS
+#define DS4_LLAMA_RESIDENCY_GLOBAL_KINDS 3u
+#endif
+
+struct ds4_llama_residency_slot {
+    uint32_t layer_id;
+    bool valid;
+    uint64_t used;
+    char *dev_base;
+    void *ptr[DS4_LLAMA_RESIDENCY_KINDS];
+    void *stage_raw;
+    char *stage;
+    cudaEvent_t ready_event;
+    cudaEvent_t compute_done_event;
+};
+
+static bool g_llama_residency_ready = false;
+static uint32_t g_llama_residency_n_fixed = 0;
+static uint32_t g_llama_residency_n_rotating = 0;
+static uint64_t g_llama_residency_rotating_slot_bytes = 0;
+static char *g_llama_residency_fixed_arena = NULL;
+static uint64_t g_llama_residency_fixed_arena_bytes = 0;
+static uint64_t g_llama_residency_fixed_arena_used = 0;
+static void *g_llama_residency_fixed_ptr[DS4_LLAMA_RESIDENCY_MAX_LAYERS][DS4_LLAMA_RESIDENCY_KINDS];
+static ds4_llama_residency_slot g_llama_residency_slot[DS4_LLAMA_RESIDENCY_MAX_ROTATING];
+static void *g_llama_residency_global_ptr[DS4_LLAMA_RESIDENCY_GLOBAL_KINDS];
+static cudaStream_t g_llama_residency_upload_stream;
+static bool g_llama_residency_async = false;
+static bool g_llama_residency_async_notice = false;
+
+static void ds4_llama_residency_async_release(void) {
+    if (g_llama_residency_upload_stream) {
+        (void)cudaStreamSynchronize(g_llama_residency_upload_stream);
+    }
+    for (uint32_t s = 0; s < DS4_LLAMA_RESIDENCY_MAX_ROTATING; s++) {
+        if (g_llama_residency_slot[s].ready_event) {
+            (void)cudaEventDestroy(g_llama_residency_slot[s].ready_event);
+            g_llama_residency_slot[s].ready_event = NULL;
+        }
+        if (g_llama_residency_slot[s].compute_done_event) {
+            (void)cudaEventDestroy(g_llama_residency_slot[s].compute_done_event);
+            g_llama_residency_slot[s].compute_done_event = NULL;
+        }
+        if (g_llama_residency_slot[s].stage_raw) {
+            ds4_gpu_host_free_pinned(g_llama_residency_slot[s].stage_raw);
+            g_llama_residency_slot[s].stage_raw = NULL;
+            g_llama_residency_slot[s].stage = NULL;
+        }
+    }
+    if (g_llama_residency_upload_stream) {
+        (void)cudaStreamDestroy(g_llama_residency_upload_stream);
+        g_llama_residency_upload_stream = NULL;
+    }
+    g_llama_residency_async = false;
+}
+
+static void ds4_llama_residency_async_disable(const char *reason) {
+    if (!g_llama_residency_async && !g_llama_residency_upload_stream) return;
+    /* A fallback copy must not race a queued upload or a decode kernel that
+     * still reads the old slot contents. This path is only used after an
+     * async setup/runtime error, never in the normal token schedule. */
+    (void)cudaDeviceSynchronize();
+    ds4_llama_residency_async_release();
+    for (uint32_t s = 0; s < DS4_LLAMA_RESIDENCY_MAX_ROTATING; s++) {
+        g_llama_residency_slot[s].valid = false;
+        g_llama_residency_slot[s].used = 0;
+        memset(g_llama_residency_slot[s].ptr, 0,
+               sizeof(g_llama_residency_slot[s].ptr));
+    }
+    if (!g_llama_residency_async_notice) {
+        fprintf(stderr,
+                "ds4: Llama async residency disabled (%s); using synchronous uploads\n",
+                reason ? reason : "unknown error");
+        g_llama_residency_async_notice = true;
+    }
+}
+
+static int ds4_llama_residency_async_init(uint32_t n_rotating,
+                                          uint64_t rotating_slot_bytes) {
+    if (n_rotating == 0 || rotating_slot_bytes == 0) return 1;
+    cudaError_t err = cudaStreamCreateWithFlags(
+            &g_llama_residency_upload_stream, cudaStreamNonBlocking);
+    if (err != cudaSuccess) {
+        fprintf(stderr,
+                "ds4: Llama async residency upload stream unavailable: %s; "
+                "using synchronous uploads\n", cudaGetErrorString(err));
+        (void)cudaGetLastError();
+        ds4_llama_residency_async_release();
+        g_llama_residency_async_notice = true;
+        return 0;
+    }
+    for (uint32_t s = 0; s < n_rotating; s++) {
+        g_llama_residency_slot[s].stage_raw =
+                ds4_gpu_host_alloc_pinned(rotating_slot_bytes);
+        if (!g_llama_residency_slot[s].stage_raw) {
+            fprintf(stderr,
+                    "ds4: Llama async residency pinned staging unavailable "
+                    "for slot %u; using synchronous uploads\n", s);
+            ds4_llama_residency_async_release();
+            g_llama_residency_async_notice = true;
+            return 0;
+        }
+        g_llama_residency_slot[s].stage =
+                (char *)g_llama_residency_slot[s].stage_raw;
+        err = cudaEventCreateWithFlags(
+                &g_llama_residency_slot[s].ready_event,
+                cudaEventDisableTiming);
+        if (err != cudaSuccess) {
+            fprintf(stderr,
+                    "ds4: Llama async residency ready event unavailable "
+                    "for slot %u; using synchronous uploads: %s\n", s,
+                    cudaGetErrorString(err));
+            (void)cudaGetLastError();
+            ds4_llama_residency_async_release();
+            g_llama_residency_async_notice = true;
+            return 0;
+        }
+        err = cudaEventCreateWithFlags(
+                &g_llama_residency_slot[s].compute_done_event,
+                cudaEventDisableTiming);
+        if (err != cudaSuccess) {
+            fprintf(stderr,
+                    "ds4: Llama async residency compute event unavailable "
+                    "for slot %u; using synchronous uploads: %s\n", s,
+                    cudaGetErrorString(err));
+            (void)cudaGetLastError();
+            ds4_llama_residency_async_release();
+            g_llama_residency_async_notice = true;
+            return 0;
+        }
+    }
+    g_llama_residency_async = true;
+    if (getenv("DS4_CUDA_WEIGHT_CACHE_VERBOSE")) {
+        fprintf(stderr,
+                "ds4: Llama async residency enabled: %u pinned staging "
+                "buffers (%.2f GiB host memory), one upload stream\n",
+                n_rotating,
+                (double)n_rotating * (double)rotating_slot_bytes /
+                        1073741824.0);
+    }
+    return 1;
+}
+
+static int ds4_llama_residency_slot_for_layer(uint32_t layer_id,
+                                              uint32_t *out_slot) {
+    if (!out_slot || layer_id < g_llama_residency_n_fixed ||
+        g_llama_residency_n_rotating == 0) return 0;
+    *out_slot = (layer_id - g_llama_residency_n_fixed) %
+                g_llama_residency_n_rotating;
+    return *out_slot < DS4_LLAMA_RESIDENCY_MAX_ROTATING;
+}
+
+static int ds4_llama_residency_pack_layer(
+        ds4_llama_residency_slot *slot, const void *model_map,
+        uint64_t model_size, const uint64_t *offsets,
+        const uint64_t *bytes, uint32_t n_tensors) {
+    if (!slot || !slot->stage || !model_map || !offsets || !bytes ||
+        n_tensors > DS4_LLAMA_RESIDENCY_KINDS) return 0;
+    const uint64_t align = 256ull;
+    uint64_t used = 0;
+    for (uint32_t k = 0; k < n_tensors; k++) {
+        if (offsets[k] > model_size || bytes[k] > model_size - offsets[k]) {
+            return 0;
+        }
+        const uint64_t aligned = (used + align - 1u) & ~(align - 1u);
+        if (aligned > g_llama_residency_rotating_slot_bytes ||
+            bytes[k] > g_llama_residency_rotating_slot_bytes - aligned) {
+            return 0;
+        }
+        memcpy(slot->stage + aligned, (const char *)model_map + offsets[k],
+               (size_t)bytes[k]);
+        cuda_model_drop_file_pages(offsets[k], bytes[k]);
+        cuda_model_discard_source_pages(model_map, model_size,
+                                        offsets[k], bytes[k]);
+        slot->ptr[k] = slot->dev_base + aligned;
+        used = aligned + bytes[k];
+    }
+    for (uint32_t k = n_tensors; k < DS4_LLAMA_RESIDENCY_KINDS; k++) {
+        slot->ptr[k] = NULL;
+    }
+    slot->used = used;
+    return 1;
+}
+
+extern "C" void ds4_llama_residency_free(void) {
+    ds4_llama_residency_async_release();
+    if (g_llama_residency_fixed_arena) (void)cudaFree(g_llama_residency_fixed_arena);
+    for (uint32_t s = 0; s < DS4_LLAMA_RESIDENCY_MAX_ROTATING; s++) {
+        if (g_llama_residency_slot[s].dev_base) (void)cudaFree(g_llama_residency_slot[s].dev_base);
+    }
+    for (uint32_t k = 0; k < DS4_LLAMA_RESIDENCY_GLOBAL_KINDS; k++) {
+        if (g_llama_residency_global_ptr[k]) {
+            (void)cudaFree(g_llama_residency_global_ptr[k]);
+        }
+    }
+    memset(g_llama_residency_fixed_ptr, 0, sizeof(g_llama_residency_fixed_ptr));
+    memset(g_llama_residency_slot, 0, sizeof(g_llama_residency_slot));
+    memset(g_llama_residency_global_ptr, 0, sizeof(g_llama_residency_global_ptr));
+    g_llama_residency_fixed_arena = NULL;
+    g_llama_residency_fixed_arena_bytes = 0;
+    g_llama_residency_fixed_arena_used = 0;
+    g_llama_residency_n_fixed = 0;
+    g_llama_residency_n_rotating = 0;
+    g_llama_residency_rotating_slot_bytes = 0;
+    g_llama_residency_ready = false;
+    g_llama_residency_async_notice = false;
+}
+
+extern "C" int ds4_llama_residency_reset(
+        uint64_t fixed_arena_bytes, uint32_t n_fixed,
+        uint32_t n_rotating, uint64_t rotating_slot_bytes,
+        uint64_t token_embd_bytes, uint64_t output_norm_bytes,
+        uint64_t output_bytes) {
+    ds4_llama_residency_free();
+    if (n_fixed > DS4_LLAMA_RESIDENCY_MAX_LAYERS || n_rotating > DS4_LLAMA_RESIDENCY_MAX_ROTATING) {
+        fprintf(stderr,
+                "ds4: Llama residency: requested %u fixed / %u rotating exceeds compiled bound "
+                "(%u/%u)\n", n_fixed, n_rotating, DS4_LLAMA_RESIDENCY_MAX_LAYERS,
+                DS4_LLAMA_RESIDENCY_MAX_ROTATING);
+        return 0;
+    }
+    if (fixed_arena_bytes > 0) {
+        void *dev = NULL;
+        if (!cuda_ok(cudaMalloc(&dev, (size_t)fixed_arena_bytes),
+                     "Llama residency fixed arena alloc")) {
+            return 0;
+        }
+        g_llama_residency_fixed_arena = (char *)dev;
+        g_llama_residency_fixed_arena_bytes = fixed_arena_bytes;
+    }
+    for (uint32_t s = 0; s < n_rotating; s++) {
+        void *dev = NULL;
+        if (!cuda_ok(cudaMalloc(&dev, (size_t)rotating_slot_bytes),
+                     "Llama residency rotating slot alloc")) {
+            ds4_llama_residency_free();
+            return 0;
+        }
+        g_llama_residency_slot[s].dev_base = (char *)dev;
+    }
+    const uint64_t global_bytes[DS4_LLAMA_RESIDENCY_GLOBAL_KINDS] = {
+        token_embd_bytes, output_norm_bytes, output_bytes
+    };
+    for (uint32_t k = 0; k < DS4_LLAMA_RESIDENCY_GLOBAL_KINDS; k++) {
+        if (global_bytes[k] == 0) continue;
+        if (!cuda_ok(cudaMalloc(&g_llama_residency_global_ptr[k],
+                                (size_t)global_bytes[k]),
+                     "Llama residency global tensor alloc")) {
+            ds4_llama_residency_free();
+            return 0;
+        }
+    }
+    g_llama_residency_n_fixed = n_fixed;
+    g_llama_residency_n_rotating = n_rotating;
+    g_llama_residency_rotating_slot_bytes = rotating_slot_bytes;
+    g_llama_residency_ready = true;
+    (void)ds4_llama_residency_async_init(n_rotating, rotating_slot_bytes);
+    if (getenv("DS4_CUDA_WEIGHT_CACHE_VERBOSE")) {
+        fprintf(stderr,
+                "ds4: Llama residency ready: %u fixed layers (%.2f GiB), %u rotating slots "
+                "(%.2f GiB each), globals %.2f GiB\n", n_fixed,
+                (double)fixed_arena_bytes / 1073741824.0, n_rotating,
+                (double)rotating_slot_bytes / 1073741824.0,
+                (double)(token_embd_bytes + output_norm_bytes + output_bytes) /
+                        1073741824.0);
+    }
+    return 1;
+}
+
+extern "C" int ds4_llama_residency_bind_globals(
+        const void *model_map, uint64_t model_size,
+        const uint64_t *offsets, const uint64_t *bytes) {
+    if (!g_llama_residency_ready || !model_map || !offsets || !bytes) return 0;
+    for (uint32_t k = 0; k < DS4_LLAMA_RESIDENCY_GLOBAL_KINDS; k++) {
+        if (bytes[k] == 0) continue;
+        if (!g_llama_residency_global_ptr[k] || offsets[k] > model_size ||
+            bytes[k] > model_size - offsets[k] ||
+            !cuda_ok(cudaMemcpy(g_llama_residency_global_ptr[k],
+                                (const char *)model_map + offsets[k],
+                                (size_t)bytes[k], cudaMemcpyHostToDevice),
+                     "Llama residency global upload")) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+extern "C" const void *ds4_llama_residency_global_ptr(uint32_t kind) {
+    if (!g_llama_residency_ready || kind >= DS4_LLAMA_RESIDENCY_GLOBAL_KINDS) {
+        return NULL;
+    }
+    return g_llama_residency_global_ptr[kind];
+}
+
+extern "C" int ds4_llama_residency_prefetch(
+        uint32_t layer_id, const void *model_map, uint64_t model_size,
+        const uint64_t *offsets, const uint64_t *bytes, uint32_t n_tensors) {
+    if (!g_llama_residency_ready || !g_llama_residency_async ||
+        layer_id < g_llama_residency_n_fixed) return 1;
+    uint32_t s = 0;
+    if (!ds4_llama_residency_slot_for_layer(layer_id, &s)) return 0;
+    ds4_llama_residency_slot &slot = g_llama_residency_slot[s];
+    if (slot.valid && slot.layer_id == layer_id) return 1;
+    if (!ds4_llama_residency_pack_layer(&slot, model_map, model_size,
+                                        offsets, bytes, n_tensors)) {
+        ds4_llama_residency_async_disable("layer staging failed");
+        return 1;
+    }
+    if (slot.valid) {
+        const cudaError_t wait_err = cudaStreamWaitEvent(
+                g_llama_residency_upload_stream, slot.compute_done_event, 0);
+        if (wait_err != cudaSuccess) {
+            (void)cudaGetLastError();
+            ds4_llama_residency_async_disable("slot reuse wait failed");
+            return 1;
+        }
+    }
+    cudaError_t err = cudaMemcpyAsync(
+            slot.dev_base, slot.stage, (size_t)slot.used,
+            cudaMemcpyHostToDevice, g_llama_residency_upload_stream);
+    if (err != cudaSuccess) {
+        (void)cudaGetLastError();
+        ds4_llama_residency_async_disable("layer upload enqueue failed");
+        return 1;
+    }
+    err = cudaEventRecord(slot.ready_event, g_llama_residency_upload_stream);
+    if (err != cudaSuccess) {
+        (void)cudaGetLastError();
+        ds4_llama_residency_async_disable("ready event record failed");
+        return 1;
+    }
+    slot.layer_id = layer_id;
+    slot.valid = true;
+    return 1;
+}
+
+extern "C" int ds4_llama_residency_wait(uint32_t layer_id) {
+    if (!g_llama_residency_ready || !g_llama_residency_async ||
+        layer_id < g_llama_residency_n_fixed) return 1;
+    uint32_t s = 0;
+    if (!ds4_llama_residency_slot_for_layer(layer_id, &s)) return 0;
+    ds4_llama_residency_slot &slot = g_llama_residency_slot[s];
+    if (!slot.valid || slot.layer_id != layer_id) {
+        ds4_llama_residency_async_disable("layer was not prefetched");
+        return 1;
+    }
+    const cudaError_t err = cudaStreamWaitEvent(
+            cuda_decode_stream(), slot.ready_event, 0);
+    if (err != cudaSuccess) {
+        (void)cudaGetLastError();
+        ds4_llama_residency_async_disable("decode wait failed");
+    }
+    return 1;
+}
+
+extern "C" int ds4_llama_residency_layer_done(uint32_t layer_id) {
+    if (!g_llama_residency_ready || !g_llama_residency_async ||
+        layer_id < g_llama_residency_n_fixed) return 1;
+    uint32_t s = 0;
+    if (!ds4_llama_residency_slot_for_layer(layer_id, &s)) return 0;
+    ds4_llama_residency_slot &slot = g_llama_residency_slot[s];
+    if (!slot.valid || slot.layer_id != layer_id) {
+        ds4_llama_residency_async_disable("completed layer was not resident");
+        return 1;
+    }
+    const cudaError_t err = cudaEventRecord(
+            slot.compute_done_event, cuda_decode_stream());
+    if (err != cudaSuccess) {
+        (void)cudaGetLastError();
+        ds4_llama_residency_async_disable("compute event record failed");
+    }
+    return 1;
+}
+
+extern "C" const void *ds4_llama_residency_ptr(uint32_t layer_id, int tensor_kind,
+                                               const void *model_map, uint64_t offset,
+                                               uint64_t bytes) {
+    if (!g_llama_residency_ready || tensor_kind < 0 ||
+        (uint32_t)tensor_kind >= DS4_LLAMA_RESIDENCY_KINDS) {
+        return NULL;
+    }
+    const uint64_t align = 256ull;
+
+    if (layer_id < g_llama_residency_n_fixed) {
+        void **slot_ptr = &g_llama_residency_fixed_ptr[layer_id][tensor_kind];
+        if (*slot_ptr) return *slot_ptr;
+        const uint64_t aligned_used =
+                (g_llama_residency_fixed_arena_used + align - 1u) & ~(align - 1u);
+        if (aligned_used > g_llama_residency_fixed_arena_bytes ||
+            bytes > g_llama_residency_fixed_arena_bytes - aligned_used) {
+            fprintf(stderr,
+                    "ds4: Llama residency: fixed arena exhausted for layer %u kind %d\n",
+                    layer_id, tensor_kind);
+            return NULL;
+        }
+        char *dst = g_llama_residency_fixed_arena + aligned_used;
+        if (!cuda_ok(cudaMemcpy(dst, (const char *)model_map + offset, (size_t)bytes,
+                                cudaMemcpyHostToDevice),
+                     "Llama residency fixed upload")) {
+            return NULL;
+        }
+        g_llama_residency_fixed_arena_used = aligned_used + bytes;
+        *slot_ptr = dst;
+        return dst;
+    }
+
+    if (g_llama_residency_n_rotating == 0) return NULL;
+    const uint32_t rel = layer_id - g_llama_residency_n_fixed;
+    const uint32_t s = rel % g_llama_residency_n_rotating;
+    ds4_llama_residency_slot &slot = g_llama_residency_slot[s];
+    if (g_llama_residency_async) {
+        if (slot.valid && slot.layer_id == layer_id && slot.ptr[tensor_kind]) {
+            return slot.ptr[tensor_kind];
+        }
+        ds4_llama_residency_async_disable("layer pointer was not prefetched");
+    }
+    if (!slot.valid || slot.layer_id != layer_id) {
+        slot.layer_id = layer_id;
+        slot.valid = true;
+        slot.used = 0;
+        memset(slot.ptr, 0, sizeof(slot.ptr));
+    }
+    if (slot.ptr[tensor_kind]) return slot.ptr[tensor_kind];
+    const uint64_t aligned_used = (slot.used + align - 1u) & ~(align - 1u);
+    if (aligned_used > g_llama_residency_rotating_slot_bytes ||
+        bytes > g_llama_residency_rotating_slot_bytes - aligned_used) {
+        fprintf(stderr,
+                "ds4: Llama residency: rotating slot %u too small for layer %u kind %d\n",
+                s, layer_id, tensor_kind);
+        return NULL;
+    }
+    char *dst = slot.dev_base + aligned_used;
+    if (!cuda_ok(cudaMemcpy(dst, (const char *)model_map + offset, (size_t)bytes,
+                            cudaMemcpyHostToDevice),
+                 "Llama residency rotating upload")) {
+        return NULL;
+    }
+    slot.used = aligned_used + bytes;
+    slot.ptr[tensor_kind] = dst;
+    return dst;
+}
+
+extern "C" int ds4_gpu_rms_norm_weight_ptr_tensor(
+        ds4_gpu_tensor *out, const ds4_gpu_tensor *x, const void *weight_ptr,
+        uint32_t n, float eps) {
+    if (!out || !x || !weight_ptr || out->bytes < (uint64_t)n * sizeof(float) ||
+        x->bytes < (uint64_t)n * sizeof(float)) {
+        return 0;
+    }
+    rms_norm_weight_kernel<<<1, 256, 0, cuda_decode_stream()>>>(
+            (float *)out->ptr, (const float *)x->ptr, (const float *)weight_ptr, n, 1, eps);
+    return cuda_ok(cudaGetLastError(), "rms_norm_weight_ptr launch");
+}
+
 extern "C" int ds4_gpu_add_xdev_tensor(ds4_gpu_tensor *out,
                                         const ds4_gpu_tensor *local,
                                         const ds4_gpu_tensor *remote,
@@ -18773,44 +19545,48 @@ extern "C" int ds4_gpu_router_select_batch_tensor(ds4_gpu_tensor *selected, ds4_
     if (getenv("DS4_CUDA_NO_WARP_ROUTER_SELECT") == NULL &&
         getenv("DS4_CUDA_NO_PARALLEL_ROUTER_SELECT") == NULL) {
         dim3 block(32, 4, 1);
-        router_select_warp_topk_kernel<<<(n_tokens + 3u) / 4u, block>>>((int32_t *)selected->ptr,
-                                                                        (float *)weights->ptr,
-                                                                        (float *)probs->ptr,
-                                                                        bias,
-                                                                        hash,
-                                                                        (const float *)logits->ptr,
-                                                                        (const int32_t *)tokens->ptr,
-                                                                        0,
-                                                                        hash_rows,
-                                                                        n_tokens,
-                                                                        has_bias && !hash_mode,
-                                                                        hash_mode);
+        router_select_warp_topk_kernel<<<(n_tokens + 3u) / 4u, block, 0,
+                                          cuda_decode_stream()>>>(
+                (int32_t *)selected->ptr,
+                (float *)weights->ptr,
+                (float *)probs->ptr,
+                bias,
+                hash,
+                (const float *)logits->ptr,
+                (const int32_t *)tokens->ptr,
+                0,
+                hash_rows,
+                n_tokens,
+                has_bias && !hash_mode,
+                hash_mode);
     } else if (getenv("DS4_CUDA_NO_PARALLEL_ROUTER_SELECT") == NULL) {
-        router_select_parallel_kernel<<<n_tokens, 256>>>((int32_t *)selected->ptr,
-                                                         (float *)weights->ptr,
-                                                         (float *)probs->ptr,
-                                                         bias,
-                                                         hash,
-                                                         (const float *)logits->ptr,
-                                                         (const int32_t *)tokens->ptr,
-                                                         0,
-                                                         hash_rows,
-                                                         n_tokens,
-                                                         has_bias && !hash_mode,
-                                                         hash_mode);
+        router_select_parallel_kernel<<<n_tokens, 256, 0, cuda_decode_stream()>>>(
+                (int32_t *)selected->ptr,
+                (float *)weights->ptr,
+                (float *)probs->ptr,
+                bias,
+                hash,
+                (const float *)logits->ptr,
+                (const int32_t *)tokens->ptr,
+                0,
+                hash_rows,
+                n_tokens,
+                has_bias && !hash_mode,
+                hash_mode);
     } else {
-        router_select_kernel<<<n_tokens, 1>>>((int32_t *)selected->ptr,
-                                              (float *)weights->ptr,
-                                              (float *)probs->ptr,
-                                              bias,
-                                              hash,
-                                              (const float *)logits->ptr,
-                                              (const int32_t *)tokens->ptr,
-                                              0,
-                                              hash_rows,
-                                              n_tokens,
-                                              has_bias && !hash_mode,
-                                              hash_mode);
+        router_select_kernel<<<n_tokens, 1, 0, cuda_decode_stream()>>>(
+                (int32_t *)selected->ptr,
+                (float *)weights->ptr,
+                (float *)probs->ptr,
+                bias,
+                hash,
+                (const float *)logits->ptr,
+                (const int32_t *)tokens->ptr,
+                0,
+                hash_rows,
+                n_tokens,
+                has_bias && !hash_mode,
+                hash_mode);
     }
     return cuda_ok(cudaGetLastError(), "router_select launch");
 }
@@ -26364,6 +27140,69 @@ __global__ static void glm_embed_token_q8_0_kernel(
     out[d] = scale * (float)((const int8_t *)(blk + 2))[d & 31u];
 }
 
+__device__ static void llama_k_scale_min(
+        int j, const uint8_t *scales, uint8_t *scale, uint8_t *minv) {
+    if (j < 4) {
+        *scale = scales[j] & 63u;
+        *minv = scales[j + 4] & 63u;
+    } else {
+        *scale = (scales[j + 4] & 0x0fu) | ((scales[j - 4] >> 6u) << 4u);
+        *minv = (scales[j + 4] >> 4u) | ((scales[j] >> 6u) << 4u);
+    }
+}
+
+__global__ static void llama_embed_token_k_kernel(
+        float *out,
+        const unsigned char *weights,
+        uint32_t token,
+        uint32_t n_embd,
+        uint32_t weight_type,
+        uint32_t block_bytes) {
+    const uint32_t d = blockIdx.x * blockDim.x + threadIdx.x;
+    if (d >= n_embd) return;
+    const uint32_t block = d / CUDA_QK_K;
+    const uint32_t i = d % CUDA_QK_K;
+    const unsigned char *row = weights +
+        ((uint64_t)token * (n_embd / CUDA_QK_K) + block) * block_bytes;
+    if (weight_type == 12u) {
+        const cuda_block_q4_K *q = (const cuda_block_q4_K *)row;
+        uint8_t sc, mv;
+        const uint32_t group = i / 32u;
+        llama_k_scale_min((int)group, q->scales, &sc, &mv);
+        const uint32_t off = (group >> 1u) * 32u + (i & 31u);
+        const uint32_t shift = (group & 1u) * 4u;
+        out[d] = __half2float(*(const __half *)&q->d) * (float)sc *
+                 (float)((q->qs[off] >> shift) & 0x0fu) -
+                 __half2float(*(const __half *)&q->dmin) * (float)mv;
+    } else if (weight_type == 13u) {
+        const cuda_block_q5_K *q = (const cuda_block_q5_K *)row;
+        uint8_t sc, mv;
+        const uint32_t group = i / 32u;
+        llama_k_scale_min((int)group, q->scales, &sc, &mv);
+        const uint32_t off = (group >> 1u) * 32u + (i & 31u);
+        const uint32_t shift = (group & 1u) * 4u;
+        const uint32_t hi = (q->qh[i & 31u] & (1u << group)) ? 16u : 0u;
+        out[d] = __half2float(*(const __half *)&q->d) * (float)sc *
+                 (float)(((q->qs[off] >> shift) & 0x0fu) + hi) -
+                 __half2float(*(const __half *)&q->dmin) * (float)mv;
+    } else {
+        const cuda_block_q6_K *q = (const cuda_block_q6_K *)row;
+        const uint32_t l = i & 31u;
+        const uint32_t group = (i & 127u) / 32u;
+        const uint32_t half = i / 128u;
+        const uint8_t *ql = q->ql + half * 64u;
+        const uint8_t *qh = q->qh + half * 32u;
+        const int8_t *scales = q->scales + half * 8u;
+        const uint32_t ql_base = group == 0u || group == 2u ? 0u : 32u;
+        const uint32_t nibble = group < 2u ?
+            (ql[ql_base + l] & 0x0fu) : (ql[ql_base + l] >> 4u);
+        const uint32_t high = (qh[l] >> (group * 2u)) & 3u;
+        out[d] = __half2float(*(const __half *)&q->d) *
+                 (float)scales[(l / 16u) + group * 2u] *
+                 (float)((nibble | (high << 4u)) - 32u);
+    }
+}
+
 extern "C" int ds4_gpu_embed_token_quant_tensor(
         ds4_gpu_tensor *out,
         const void       *model_map,
@@ -26373,16 +27212,34 @@ extern "C" int ds4_gpu_embed_token_quant_tensor(
         uint32_t          n_vocab,
         uint32_t          token,
         uint32_t          n_embd) {
-    if (!out || !model_map || n_embd == 0 || (n_embd & 31u) != 0u ||
+    if (!out || !model_map || n_embd == 0 || (n_embd & 255u) != 0u ||
         token >= n_vocab) {
         return 0;
     }
-    if (weight_type != 8u) {   /* DS4_TENSOR_Q8_0 */
+    if (weight_type == 8u) {   /* DS4_TENSOR_Q8_0 */
+        const uint64_t row_bytes = ((uint64_t)n_embd / 32u) * 34u;
+        if (weight_offset > model_size ||
+            (uint64_t)n_vocab * row_bytes > model_size - weight_offset ||
+            out->bytes < (uint64_t)n_embd * sizeof(float)) {
+            return 0;
+        }
+        const int logical_tier = cuda_current_tier();
+        const unsigned char *w = (const unsigned char *)cuda_resolve_weight_ptr(
+                model_map, weight_offset, (uint64_t)n_vocab * row_bytes,
+                logical_tier, "glm_token_embd");
+        if (!w) return 0;
+        glm_embed_token_q8_0_kernel<<<(n_embd + 255) / 256, 256>>>(
+                (float *)out->ptr, w, token, n_embd);
+        return cuda_ok(cudaGetLastError(), "glm embed token launch");
+    }
+    if (weight_type != 12u && weight_type != 13u && weight_type != 14u) {
         fprintf(stderr, "ds4: embed_token_quant: unsupported type %u\n",
                 weight_type);
         return 0;
     }
-    const uint64_t row_bytes = ((uint64_t)n_embd / 32u) * 34u;
+    const uint32_t block_bytes = weight_type == 12u ? 144u :
+                                 weight_type == 13u ? 176u : 210u;
+    const uint64_t row_bytes = ((uint64_t)n_embd / CUDA_QK_K) * block_bytes;
     if (weight_offset > model_size ||
         (uint64_t)n_vocab * row_bytes > model_size - weight_offset ||
         out->bytes < (uint64_t)n_embd * sizeof(float)) {
@@ -26391,11 +27248,45 @@ extern "C" int ds4_gpu_embed_token_quant_tensor(
     const int logical_tier = cuda_current_tier();
     const unsigned char *w = (const unsigned char *)cuda_resolve_weight_ptr(
             model_map, weight_offset, (uint64_t)n_vocab * row_bytes,
-            logical_tier, "glm_token_embd");
+            logical_tier, "llama_token_embd");
     if (!w) return 0;
-    glm_embed_token_q8_0_kernel<<<(n_embd + 255) / 256, 256>>>(
-            (float *)out->ptr, w, token, n_embd);
-    return cuda_ok(cudaGetLastError(), "glm embed token launch");
+    llama_embed_token_k_kernel<<<(n_embd + 255) / 256, 256>>>(
+            (float *)out->ptr, w, token, n_embd, weight_type, block_bytes);
+    return cuda_ok(cudaGetLastError(), "llama embed token launch");
+}
+
+extern "C" int ds4_gpu_embed_token_quant_ptr_tensor(
+        ds4_gpu_tensor *out, const void *weight_ptr, uint32_t weight_type,
+        uint32_t n_vocab, uint32_t token, uint32_t n_embd) {
+    if (!out || !weight_ptr || n_embd == 0u || (n_embd & 255u) != 0u ||
+        token >= n_vocab || out->bytes < (uint64_t)n_embd * sizeof(float)) {
+        return 0;
+    }
+    const uint64_t block_bytes = weight_type == 12u ? 144u :
+                                 weight_type == 13u ? 176u :
+                                 weight_type == 14u ? 210u : 0u;
+    if (weight_type == 8u) {
+        if (n_embd % 32u != 0u) return 0;
+        const uint64_t row_bytes = ((uint64_t)n_embd / 32u) * 34u;
+        if ((uint64_t)n_vocab > UINT64_MAX / row_bytes) return 0;
+        glm_embed_token_q8_0_kernel<<<(n_embd + 255u) / 256u, 256, 0,
+                                       cuda_decode_stream()>>>(
+                (float *)out->ptr, (const unsigned char *)weight_ptr,
+                token, n_embd);
+        return cuda_ok(cudaGetLastError(), "glm embed token ptr launch");
+    }
+    if (block_bytes == 0u || n_embd % CUDA_QK_K != 0u) {
+        fprintf(stderr, "ds4: embed_token_quant_ptr: unsupported type %u\n",
+                weight_type);
+        return 0;
+    }
+    const uint64_t row_bytes = ((uint64_t)n_embd / CUDA_QK_K) * block_bytes;
+    if ((uint64_t)n_vocab > UINT64_MAX / row_bytes) return 0;
+    llama_embed_token_k_kernel<<<(n_embd + 255u) / 256u, 256, 0,
+                                 cuda_decode_stream()>>>(
+            (float *)out->ptr, (const unsigned char *)weight_ptr,
+            token, n_embd, weight_type, (uint32_t)block_bytes);
+    return cuda_ok(cudaGetLastError(), "llama embed token ptr launch");
 }
 
 __global__ static void glm_embed_tokens_q8_0_kernel(
@@ -30026,6 +30917,67 @@ extern "C" int ds4_gpu_matmul_quant_rows_scalar_tensor(
     return 0;
 }
 
+static uint64_t llama_k_quant_block_bytes(uint32_t weight_type) {
+    switch (weight_type) {
+    case 12u: return 144u; /* Q4_K */
+    case 13u: return 176u; /* Q5_K */
+    case 14u: return 210u; /* Q6_K */
+    default: return 0u;
+    }
+}
+
+static int cuda_matmul_llama_k_quant_tensor(
+        ds4_gpu_tensor       *out,
+        const void           *model_map,
+        uint64_t              model_size,
+        uint64_t              weight_offset,
+        uint32_t              weight_type,
+        uint64_t              in_dim,
+        uint64_t              out_dim,
+        const ds4_gpu_tensor *x,
+        uint64_t              n_tok) {
+    const uint64_t block_bytes = llama_k_quant_block_bytes(weight_type);
+    if (!out || !x || !model_map || block_bytes == 0u || in_dim == 0u ||
+        out_dim == 0u || n_tok == 0u || in_dim % 256u != 0u ||
+        in_dim > INT_MAX || out_dim > INT_MAX || n_tok > INT_MAX ||
+        out_dim > UINT64_MAX / (in_dim / 256u) ||
+        out_dim * (in_dim / 256u) > UINT64_MAX / block_bytes) {
+        return 0;
+    }
+    const uint64_t weight_bytes = out_dim * (in_dim / 256u) * block_bytes;
+    if (weight_offset > model_size || weight_bytes > model_size - weight_offset ||
+        x->bytes < n_tok * in_dim * sizeof(float) ||
+        out->bytes < n_tok * out_dim * sizeof(float)) {
+        return 0;
+    }
+    const int logical_tier = ds4_tensor_device_idx(out);
+    const void *w = cuda_resolve_weight_ptr(
+            model_map, weight_offset, weight_bytes, logical_tier,
+            weight_type == 12u ? "llama_q4_K" :
+            weight_type == 13u ? "llama_q5_K" : "llama_q6_K");
+    if (!w) return 0;
+
+    int rc = -1;
+    cudaStream_t stream = cuda_decode_stream();
+    switch (weight_type) {
+    case 12u:
+        rc = ds4_mmq_q4_K_dense(w, (const float *)x->ptr, (float *)out->ptr,
+                                (int)out_dim, (int)n_tok, (int)in_dim, stream);
+        break;
+    case 13u:
+        rc = ds4_mmq_q5_K_dense(w, (const float *)x->ptr, (float *)out->ptr,
+                                (int)out_dim, (int)n_tok, (int)in_dim, stream);
+        break;
+    case 14u:
+        rc = ds4_mmq_q6_K_dense(w, (const float *)x->ptr, (float *)out->ptr,
+                                (int)out_dim, (int)n_tok, (int)in_dim, stream);
+        break;
+    default:
+        break;
+    }
+    return rc == 0 ? 1 : 0;
+}
+
 extern "C" int ds4_gpu_matmul_quant_tensor(
         ds4_gpu_tensor       *out,
         const void             *model_map,
@@ -30045,11 +30997,54 @@ extern "C" int ds4_gpu_matmul_quant_tensor(
         return ds4_gpu_matmul_f16_tensor(out, model_map, model_size,
                                          weight_offset, in_dim, out_dim,
                                          x, n_tok);
+    case 12u:  /* Q4_K */
+    case 13u:  /* Q5_K */
+    case 14u:  /* Q6_K */
+        return cuda_matmul_llama_k_quant_tensor(
+                out, model_map, model_size, weight_offset, weight_type,
+                in_dim, out_dim, x, n_tok);
     default:
         fprintf(stderr, "ds4: matmul_quant: unsupported type %u\n",
                 weight_type);
         return 0;
     }
+}
+
+/* Same dense K-quant dispatch as cuda_matmul_llama_k_quant_tensor above, but
+ * against an already-resolved device pointer (e.g. from
+ * ds4_llama_residency_ptr) instead of a model_map/offset to resolve via the
+ * generic weight cache. */
+extern "C" int ds4_gpu_matmul_quant_tensor_ptr(
+        ds4_gpu_tensor *out, const void *weight_ptr, uint32_t weight_type,
+        uint64_t in_dim, uint64_t out_dim, const ds4_gpu_tensor *x, uint64_t n_tok) {
+    if (!out || !weight_ptr || !x) return 0;
+    const uint64_t block_bytes = llama_k_quant_block_bytes(weight_type);
+    if (block_bytes == 0u || in_dim == 0u || out_dim == 0u || n_tok == 0u ||
+        in_dim % 256u != 0u || in_dim > INT_MAX || out_dim > INT_MAX || n_tok > INT_MAX ||
+        x->bytes < n_tok * in_dim * sizeof(float) ||
+        out->bytes < n_tok * out_dim * sizeof(float)) {
+        return 0;
+    }
+    int rc = -1;
+    cudaStream_t stream = cuda_decode_stream();
+    switch (weight_type) {
+    case 12u:
+        rc = ds4_mmq_q4_K_dense(weight_ptr, (const float *)x->ptr, (float *)out->ptr,
+                                (int)out_dim, (int)n_tok, (int)in_dim, stream);
+        break;
+    case 13u:
+        rc = ds4_mmq_q5_K_dense(weight_ptr, (const float *)x->ptr, (float *)out->ptr,
+                                (int)out_dim, (int)n_tok, (int)in_dim, stream);
+        break;
+    case 14u:
+        rc = ds4_mmq_q6_K_dense(weight_ptr, (const float *)x->ptr, (float *)out->ptr,
+                                (int)out_dim, (int)n_tok, (int)in_dim, stream);
+        break;
+    default:
+        fprintf(stderr, "ds4: matmul_quant_ptr: unsupported type %u\n", weight_type);
+        return 0;
+    }
+    return rc == 0 ? 1 : 0;
 }
 
 extern "C" uint64_t ds4_gpu_recommended_working_set_size(void) {

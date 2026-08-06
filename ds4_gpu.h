@@ -46,12 +46,16 @@ void ds4_gpu_cleanup(void);
 
 ds4_gpu_tensor *ds4_gpu_tensor_alloc(uint64_t bytes);
 ds4_gpu_tensor *ds4_gpu_tensor_alloc_managed(uint64_t bytes);
+void *ds4_gpu_host_alloc_pinned(uint64_t bytes);
+void ds4_gpu_host_free_pinned(void *ptr);
 ds4_gpu_tensor *ds4_gpu_tensor_view(const ds4_gpu_tensor *base, uint64_t offset, uint64_t bytes);
 void ds4_gpu_tensor_free(ds4_gpu_tensor *tensor);
 uint64_t ds4_gpu_tensor_bytes(const ds4_gpu_tensor *tensor);
 void *ds4_gpu_tensor_contents(ds4_gpu_tensor *tensor);
 int ds4_gpu_tensor_fill_f32(ds4_gpu_tensor *tensor, float value, uint64_t count);
 int ds4_gpu_tensor_write(ds4_gpu_tensor *tensor, uint64_t offset, const void *data, uint64_t bytes);
+int ds4_gpu_tensor_write_async(ds4_gpu_tensor *tensor, uint64_t offset,
+                               const void *pinned_data, uint64_t bytes);
 int ds4_gpu_tensor_read(const ds4_gpu_tensor *tensor, uint64_t offset, void *data, uint64_t bytes);
 int ds4_gpu_tensor_copy(ds4_gpu_tensor *dst, uint64_t dst_offset,
                           const ds4_gpu_tensor *src, uint64_t src_offset,
@@ -406,6 +410,14 @@ int ds4_gpu_embed_token_quant_tensor(
         const void       *model_map,
         uint64_t          model_size,
         uint64_t          weight_offset,
+        uint32_t          weight_type,
+        uint32_t          n_vocab,
+        uint32_t          token,
+        uint32_t          n_embd);
+
+int ds4_gpu_embed_token_quant_ptr_tensor(
+        ds4_gpu_tensor *out,
+        const void       *weight_ptr,
         uint32_t          weight_type,
         uint32_t          n_vocab,
         uint32_t          token,
@@ -853,6 +865,70 @@ int ds4_gpu_add_rms_norm_weight_tensor(
         uint64_t                weight_offset,
         uint32_t                n,
         float                   eps);
+
+/* Dense Llama GQA attention. The Q/K tensors are rotated in-place, the
+ * current K/V row is appended to the layer cache, and the attention result is
+ * written to `heads`. KV cache layout is [layer][context][kv_head][head_dim]. */
+int ds4_gpu_llama_attention_tensor(
+        ds4_gpu_tensor       *heads,
+        ds4_gpu_tensor       *q,
+        ds4_gpu_tensor       *k,
+        const ds4_gpu_tensor *v,
+        ds4_gpu_tensor       *key_cache,
+        ds4_gpu_tensor       *value_cache,
+        ds4_gpu_tensor       *scores,
+        const ds4_gpu_tensor *rope_freqs,
+        uint32_t              layer,
+        uint32_t              pos,
+        uint32_t              ctx_cap,
+        uint32_t              n_head,
+        uint32_t              n_head_kv,
+        uint32_t              head_dim,
+        uint32_t              n_rot,
+        float                 freq_base);
+
+/* Dense Llama layer residency controller. Dedicated to the Llama family:
+ * replaces the generic lazy weight cache for the 80x9 per-layer dense
+ * tensors, which is where nearly all of a token's weight traffic comes
+ * from and where the generic cache's unbounded growth was observed to
+ * exhaust VRAM. A fixed prefix of `n_fixed` layers stays permanently
+ * resident; the remaining layers rotate through `n_rotating` device
+ * slots (deterministic slot = (layer_id - n_fixed) % n_rotating, no LRU:
+ * each layer is touched exactly once per token in fixed order, so there
+ * is no reuse to exploit). See docs/LLAMA33.md. */
+#define DS4_LLAMA_RESIDENCY_KINDS 9u
+#define DS4_LLAMA_RESIDENCY_GLOBAL_KINDS 3u
+#define DS4_LLAMA_RESIDENCY_GLOBAL_TOKEN_EMBD 0u
+#define DS4_LLAMA_RESIDENCY_GLOBAL_OUTPUT_NORM 1u
+#define DS4_LLAMA_RESIDENCY_GLOBAL_OUTPUT 2u
+int ds4_llama_residency_reset(uint64_t fixed_arena_bytes, uint32_t n_fixed,
+                              uint32_t n_rotating, uint64_t rotating_slot_bytes,
+                              uint64_t token_embd_bytes,
+                              uint64_t output_norm_bytes,
+                              uint64_t output_bytes);
+int ds4_llama_residency_bind_globals(const void *model_map, uint64_t model_size,
+                                     const uint64_t *offsets,
+                                     const uint64_t *bytes);
+const void *ds4_llama_residency_global_ptr(uint32_t kind);
+int ds4_llama_residency_prefetch(uint32_t layer_id, const void *model_map,
+                                 uint64_t model_size, const uint64_t *offsets,
+                                 const uint64_t *bytes, uint32_t n_tensors);
+int ds4_llama_residency_wait(uint32_t layer_id);
+int ds4_llama_residency_layer_done(uint32_t layer_id);
+const void *ds4_llama_residency_ptr(uint32_t layer_id, int tensor_kind,
+                                    const void *model_map, uint64_t offset,
+                                    uint64_t bytes);
+void ds4_llama_residency_free(void);
+
+/* Dense K-quant matvec / weighted RMSNorm against an already-resolved
+ * device pointer (e.g. from ds4_llama_residency_ptr), skipping the
+ * generic model-map/offset resolve step entirely. */
+int ds4_gpu_matmul_quant_tensor_ptr(ds4_gpu_tensor *out, const void *weight_ptr,
+                                    uint32_t weight_type, uint64_t in_dim,
+                                    uint64_t out_dim, const ds4_gpu_tensor *x,
+                                    uint64_t n_tok);
+int ds4_gpu_rms_norm_weight_ptr_tensor(ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
+                                       const void *weight_ptr, uint32_t n, float eps);
 
 int ds4_gpu_dsv4_qkv_rms_norm_rows_tensor(
         ds4_gpu_tensor       *q_out,

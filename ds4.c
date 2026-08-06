@@ -459,14 +459,14 @@ static const char *glm_graph_env_value(const char *rocm_name,
  */
 
 enum {
-    DS4_MAX_LAYER            = 79,
-    DS4_MAX_EMBD             = 7168,
+    DS4_MAX_LAYER            = 80,
+    DS4_MAX_EMBD             = 8192,
     DS4_MAX_VOCAB            = 154880,
     DS4_MAX_HEAD             = 128,
-    DS4_MAX_HEAD_KV          = 1,
+    DS4_MAX_HEAD_KV          = 8,
     DS4_MAX_HEAD_DIM         = 576,
     DS4_MAX_VALUE_DIM        = 512,
-    DS4_MAX_ROT              = 64,
+    DS4_MAX_ROT              = 128,
     DS4_MAX_OUT_GROUP        = 16,
     DS4_MAX_LORA_Q           = 2048,
     DS4_MAX_LORA_O           = 1024,
@@ -486,12 +486,14 @@ enum {
 typedef enum {
     DS4_MODEL_FAMILY_DEEPSEEK4 = 0,
     DS4_MODEL_FAMILY_GLM_DSA   = 1,
+    DS4_MODEL_FAMILY_LLAMA     = 2,
 } ds4_model_family;
 
 typedef enum {
     DS4_VARIANT_FLASH = 0,
     DS4_VARIANT_PRO   = 1,
     DS4_VARIANT_GLM52 = 2,
+    DS4_VARIANT_LLAMA33 = 3,
 } ds4_variant;
 
 typedef struct {
@@ -658,6 +660,25 @@ static const ds4_shape DS4_SHAPE_GLM52 = {
     .rope_orig_ctx = 1048576,
 };
 
+static const ds4_shape DS4_SHAPE_LLAMA33 = {
+    .name = "Llama 3.3 70B",
+    .family = DS4_MODEL_FAMILY_LLAMA,
+    .variant = DS4_VARIANT_LLAMA33,
+    .n_layer = 80,
+    .n_embd = 8192,
+    .n_vocab = 128256,
+    .n_head = 64,
+    .n_head_kv = 8,
+    .n_head_dim = 128,
+    .n_value_dim = 128,
+    .n_rot = 128,
+    .n_ff_dense = 28672,
+    .rms_eps = 1.0e-5f,
+    .rope_freq_base = 500000.0f,
+    .rope_scale_factor = 8.0f,
+    .rope_orig_ctx = 8192,
+};
+
 static ds4_shape g_ds4_shape = {
     .name = "DeepSeek V4 Flash",
     .family = DS4_MODEL_FAMILY_DEEPSEEK4,
@@ -697,6 +718,7 @@ static ds4_shape g_ds4_shape = {
 };
 
 static uint32_t g_ds4_compress_ratios[DS4_MAX_LAYER] = {0};
+static const float *g_ds4_llama_rope_freqs = NULL;
 
 #define DS4_MODEL_SHAPE_NAME          (g_ds4_shape.name)
 #define DS4_MODEL_FAMILY              (g_ds4_shape.family)
@@ -2701,19 +2723,29 @@ static void model_summary(const ds4_model *m) {
     model_get_string(m, "general.name", &name);
     model_get_string(m, "general.architecture", &arch);
     if (!model_get_u32(m, "deepseek4.block_count", &layers)) {
-        model_get_u32(m, "glm-dsa.block_count", &layers);
+        if (!model_get_u32(m, "glm-dsa.block_count", &layers)) {
+            model_get_u32(m, "llama.block_count", &layers);
+        }
     }
     if (!model_get_u64_compat(m, "deepseek4.context_length", &ctx_train)) {
-        model_get_u64_compat(m, "glm-dsa.context_length", &ctx_train);
+        if (!model_get_u64_compat(m, "glm-dsa.context_length", &ctx_train)) {
+            model_get_u64_compat(m, "llama.context_length", &ctx_train);
+        }
     }
     if (!model_get_u32(m, "deepseek4.attention.head_count", &n_head)) {
-        model_get_u32(m, "glm-dsa.attention.head_count", &n_head);
+        if (!model_get_u32(m, "glm-dsa.attention.head_count", &n_head)) {
+            model_get_u32(m, "llama.attention.head_count", &n_head);
+        }
     }
     if (!model_get_u32(m, "deepseek4.attention.head_count_kv", &n_head_kv)) {
-        model_get_u32(m, "glm-dsa.attention.head_count_kv", &n_head_kv);
+        if (!model_get_u32(m, "glm-dsa.attention.head_count_kv", &n_head_kv)) {
+            model_get_u32(m, "llama.attention.head_count_kv", &n_head_kv);
+        }
     }
     if (!model_get_u32(m, "deepseek4.attention.key_length", &head_dim)) {
-        model_get_u32(m, "glm-dsa.attention.key_length", &head_dim);
+        if (!model_get_u32(m, "glm-dsa.attention.key_length", &head_dim)) {
+            model_get_u32(m, "llama.attention.key_length", &head_dim);
+        }
     }
     model_get_u32(m, "deepseek4.attention.sliding_window", &n_swa);
     if (!model_get_u32(m, "deepseek4.attention.indexer.head_count", &indexer_heads)) {
@@ -3035,6 +3067,14 @@ static bool accelerator_cache_model_tensors(ds4_backend backend,
                                             uint32_t span_count) {
     if (backend != DS4_BACKEND_CUDA) return true;
     if (!m || !m->map || m->size == 0) return false;
+    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_LLAMA) {
+        /* A 39.6 GiB dense Llama image cannot be treated like the small
+         * startup cache used by the DeepSeek CUDA path.  Its ranges must be
+         * resolved lazily until the layer-residency scheduler is installed. */
+        fprintf(stderr,
+                "ds4: CUDA Llama model cache deferred; using lazy tensor-range resolution\n");
+        return true;
+    }
 #ifndef DS4_ROCM_BUILD
     if (getenv("DS4_CUDA_DIRECT_MODEL") != NULL) {
         return true;
@@ -4337,6 +4377,12 @@ static bool tensor_type_is_dense_quant(uint32_t type) {
            type == DS4_TENSOR_Q4_0;
 }
 
+static bool tensor_type_is_llama_dense_quant(uint32_t type) {
+    return type == DS4_TENSOR_Q4_K ||
+           type == DS4_TENSOR_Q5_K ||
+           type == DS4_TENSOR_Q6_K;
+}
+
 static void tensor_expect_glm_dense_quant_layout(
         const ds4_tensor *t,
         uint32_t          ndim,
@@ -4365,6 +4411,24 @@ static void tensor_expect_dense_quant_layout(
     if (!tensor_type_is_dense_quant(t->type)) {
         fprintf(stderr,
                 "ds4: tensor %.*s has type %s, expected q8_0, q4_K, or q4_0\n",
+                (int)t->name.len,
+                t->name.ptr,
+                tensor_type_name(t->type));
+        exit(1);
+    }
+    tensor_expect_layout(t, t->type, ndim, d0, d1, d2);
+}
+
+static void tensor_expect_llama_dense_quant_layout(
+        const ds4_tensor *t,
+        uint32_t          ndim,
+        uint64_t          d0,
+        uint64_t          d1,
+        uint64_t          d2) {
+    if (!t) ds4_die("internal error: missing tensor while validating Llama dense layout");
+    if (!tensor_type_is_llama_dense_quant(t->type)) {
+        fprintf(stderr,
+                "ds4: tensor %.*s has type %s, expected q4_K, q5_K, or q6_K\n",
                 (int)t->name.len,
                 t->name.ptr,
                 tensor_type_name(t->type));
@@ -4777,7 +4841,8 @@ static void tensor_expect_routed_expert(
 }
 
 static bool weights_have_output_head(const ds4_weights *w) {
-    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_GLM_DSA) {
+    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_GLM_DSA ||
+        DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_LLAMA) {
         return w && w->output_norm && w->output;
     }
     return w &&
@@ -4789,7 +4854,8 @@ static bool weights_have_output_head(const ds4_weights *w) {
 }
 
 static bool weights_have_partial_output_head(const ds4_weights *w) {
-    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_GLM_DSA) {
+    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_GLM_DSA ||
+        DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_LLAMA) {
         return w && (w->output_norm || w->output);
     }
     return w &&
@@ -4852,6 +4918,11 @@ static bool weights_glm_dsa_layer_has_required(const ds4_layer_weights *l, uint3
 
 static bool weights_layer_has_required(const ds4_layer_weights *l, uint32_t il) {
     if (!l) return false;
+    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_LLAMA) {
+        return l->attn_norm && l->attn_q_a && l->attn_kv && l->attn_q_b &&
+               l->attn_output && l->ffn_norm && l->ffn_gate && l->ffn_up &&
+               l->ffn_down;
+    }
     if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_GLM_DSA) {
         return weights_glm_dsa_layer_has_required(l, il);
     }
@@ -5009,6 +5080,63 @@ static void weights_validate_glm_dsa_layout(
     }
 }
 
+static void weights_validate_llama_layout(
+        const ds4_weights *w,
+        uint32_t           layer_start,
+        uint32_t           layer_end,
+        bool               require_token_embd,
+        bool               require_output) {
+    if (!w) ds4_die("internal error: missing weights while validating Llama layout");
+    if (layer_start >= DS4_N_LAYER) ds4_die("invalid first layer in Llama weight layout validation");
+    if (layer_end == UINT32_MAX) layer_end = DS4_N_LAYER - 1u;
+    if (layer_end >= DS4_N_LAYER || layer_end < layer_start) {
+        ds4_die("invalid layer range in Llama weight layout validation");
+    }
+
+    if (require_token_embd && !w->token_embd) {
+        ds4_die("required token embedding tensor is missing");
+    }
+    if (w->token_embd) {
+        tensor_expect_llama_dense_quant_layout(
+                w->token_embd, 2, DS4_N_EMBD, DS4_N_VOCAB, 0);
+    }
+
+    const bool have_output = weights_have_output_head(w);
+    if (require_output && !have_output) ds4_die("required output head tensors are missing");
+    if (weights_have_partial_output_head(w) && !have_output) {
+        ds4_die("partial output head in GGUF");
+    }
+    if (have_output) {
+        tensor_expect_layout(w->output_norm, DS4_TENSOR_F32, 1, DS4_N_EMBD, 0, 0);
+        tensor_expect_llama_dense_quant_layout(
+                w->output, 2, DS4_N_EMBD, DS4_N_VOCAB, 0);
+    }
+
+    for (uint32_t il = layer_start; il <= layer_end; il++) {
+        const ds4_layer_weights *l = &w->layer[il];
+        if (!weights_layer_has_required(l, il)) {
+            fprintf(stderr, "ds4: required Llama tensors for layer %u are missing\n", il);
+            exit(1);
+        }
+        tensor_expect_layout(l->attn_norm, DS4_TENSOR_F32, 1, DS4_N_EMBD, 0, 0);
+        tensor_expect_llama_dense_quant_layout(l->attn_q_a, 2, DS4_N_EMBD,
+                                               DS4_N_HEAD * DS4_N_HEAD_DIM, 0);
+        tensor_expect_llama_dense_quant_layout(l->attn_kv, 2, DS4_N_EMBD,
+                                               DS4_N_HEAD_KV * DS4_N_HEAD_DIM, 0);
+        tensor_expect_llama_dense_quant_layout(l->attn_q_b, 2, DS4_N_EMBD,
+                                               DS4_N_HEAD_KV * DS4_N_VALUE_DIM, 0);
+        tensor_expect_llama_dense_quant_layout(l->attn_output, 2, DS4_N_EMBD,
+                                               DS4_N_EMBD, 0);
+        tensor_expect_layout(l->ffn_norm, DS4_TENSOR_F32, 1, DS4_N_EMBD, 0, 0);
+        tensor_expect_llama_dense_quant_layout(l->ffn_gate, 2, DS4_N_EMBD,
+                                               DS4_N_FF_DENSE, 0);
+        tensor_expect_llama_dense_quant_layout(l->ffn_up, 2, DS4_N_EMBD,
+                                               DS4_N_FF_DENSE, 0);
+        tensor_expect_llama_dense_quant_layout(l->ffn_down, 2, DS4_N_FF_DENSE,
+                                               DS4_N_EMBD, 0);
+    }
+}
+
 static void weights_validate_layout(
         const ds4_weights *w,
         uint32_t           layer_start,
@@ -5021,6 +5149,14 @@ static void weights_validate_layout(
                                         layer_end,
                                         require_token_embd,
                                         require_output);
+        return;
+    }
+    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_LLAMA) {
+        weights_validate_llama_layout(w,
+                                      layer_start,
+                                      layer_end,
+                                      require_token_embd,
+                                      require_output);
         return;
     }
 
@@ -5806,11 +5942,54 @@ static void config_validate_glm_dsa_model(const ds4_model *m) {
     config_expect_bool("expert_weights_norm", expert_weight_norm, true);
 }
 
+static void config_validate_llama_model(const ds4_model *m) {
+    g_ds4_shape = DS4_SHAPE_LLAMA33;
+    memset(g_ds4_compress_ratios, 0, sizeof(g_ds4_compress_ratios));
+
+    const uint32_t n_layer = required_u32(m, "llama.block_count");
+    const uint64_t n_ctx = required_u64_compat(m, "llama.context_length");
+    const uint32_t n_embd = required_u32(m, "llama.embedding_length");
+    const uint32_t n_vocab = required_u32(m, "llama.vocab_size");
+    const uint32_t n_ff = required_u32(m, "llama.feed_forward_length");
+    const uint32_t n_head = required_u32(m, "llama.attention.head_count");
+    const uint32_t n_head_kv = required_u32(m, "llama.attention.head_count_kv");
+    const uint32_t n_head_dim = required_u32(m, "llama.attention.key_length");
+    const uint32_t n_value_dim = required_u32(m, "llama.attention.value_length");
+    const uint32_t n_rot = required_u32(m, "llama.rope.dimension_count");
+
+    config_expect_u32("block_count", n_layer, DS4_N_LAYER);
+    config_expect_u64("context_length", n_ctx, 131072);
+    config_expect_u32("embedding_length", n_embd, DS4_N_EMBD);
+    config_expect_u32("vocab_size", n_vocab, DS4_N_VOCAB);
+    config_expect_u32("feed_forward_length", n_ff, DS4_N_FF_DENSE);
+    config_expect_u32("attention.head_count", n_head, DS4_N_HEAD);
+    config_expect_u32("attention.head_count_kv", n_head_kv, DS4_N_HEAD_KV);
+    config_expect_u32("attention.key_length", n_head_dim, DS4_N_HEAD_DIM);
+    config_expect_u32("attention.value_length", n_value_dim, DS4_N_VALUE_DIM);
+    config_expect_u32("rope.dimension_count", n_rot, DS4_N_ROT);
+
+    const float rope_freq_base = required_f32(m, "llama.rope.freq_base");
+    config_expect_f32("rope.freq_base", rope_freq_base, DS4_ROPE_FREQ_BASE);
+    const float rms_eps = required_f32(m, "llama.attention.layer_norm_rms_epsilon");
+    config_expect_f32("attention.layer_norm_rms_epsilon", rms_eps, DS4_RMS_EPS);
+
+    /* llama.cpp bakes Llama 3's NTK-aware rope scaling into this per-dimension
+     * multiplier table at conversion time rather than shipping the low/high
+     * freq factor metadata; read the same table instead of re-deriving it. */
+    g_ds4_llama_rope_freqs =
+        (const float *)tensor_data(m, required_tensor(m, "rope_freqs.weight"));
+}
+
 static void config_validate_model(const ds4_model *m) {
     ds4_str arch = {0};
     if (model_get_string(m, "general.architecture", &arch) &&
         ds4_streq(arch, "glm-dsa")) {
         config_validate_glm_dsa_model(m);
+        return;
+    }
+    if (model_get_string(m, "general.architecture", &arch) &&
+        ds4_streq(arch, "llama")) {
+        config_validate_llama_model(m);
         return;
     }
     config_validate_deepseek4_model(m);
@@ -5821,7 +6000,8 @@ static void weights_bind_output(
         const ds4_model *m,
         bool             required,
         bool             optional) {
-    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_GLM_DSA) {
+    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_GLM_DSA ||
+        DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_LLAMA) {
         if (required) {
             w->output_norm = required_tensor(m, "output_norm.weight");
             w->output      = required_tensor(m, "output.weight");
@@ -5848,6 +6028,23 @@ static void weights_bind_output(
         !weights_have_output_head(w)) {
         ds4_die("partial output head in GGUF");
     }
+}
+
+/* Llama uses the same narrow layer slots for its first reference path as the
+ * existing dense projections: q/k/v/o occupy attn_q_a/attn_kv/attn_q_b/
+ * attn_output, and gate/up/down occupy the dense FFN slots. */
+static void weights_bind_llama_layer(ds4_layer_weights *l,
+                                     const ds4_model *m,
+                                     uint32_t il) {
+    l->attn_norm = required_tensorf(m, "blk.%u.attn_norm.weight", il);
+    l->attn_q_a = required_tensorf(m, "blk.%u.attn_q.weight", il);
+    l->attn_kv = required_tensorf(m, "blk.%u.attn_k.weight", il);
+    l->attn_q_b = required_tensorf(m, "blk.%u.attn_v.weight", il);
+    l->attn_output = required_tensorf(m, "blk.%u.attn_output.weight", il);
+    l->ffn_norm = required_tensorf(m, "blk.%u.ffn_norm.weight", il);
+    l->ffn_gate = required_tensorf(m, "blk.%u.ffn_gate.weight", il);
+    l->ffn_up = required_tensorf(m, "blk.%u.ffn_up.weight", il);
+    l->ffn_down = required_tensorf(m, "blk.%u.ffn_down.weight", il);
 }
 
 static void weights_bind_glm_dsa_layer(ds4_layer_weights *l, const ds4_model *m, uint32_t il) {
@@ -5893,6 +6090,10 @@ static void weights_bind_glm_dsa_layer(ds4_layer_weights *l, const ds4_model *m,
 }
 
 static void weights_bind_layer(ds4_layer_weights *l, const ds4_model *m, uint32_t il) {
+    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_LLAMA) {
+        weights_bind_llama_layer(l, m, il);
+        return;
+    }
     if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_GLM_DSA) {
         weights_bind_glm_dsa_layer(l, m, il);
         return;
@@ -6736,6 +6937,75 @@ static void embed_token_q8_0(const ds4_model *m, const ds4_weights *w, int token
     }
 }
 
+static void embed_token_k(const ds4_model *m, const ds4_weights *w, int token,
+                          float *out) {
+    const ds4_tensor *te = w->token_embd;
+    if (!te || te->ndim != 2 || te->dim[0] % QK_K != 0 ||
+        token < 0 || (uint64_t)token >= te->dim[1]) {
+        ds4_die("invalid K-quantized token embedding tensor");
+    }
+    const uint64_t blocks = te->dim[0] / QK_K;
+    const uint64_t block_bytes = te->type == DS4_TENSOR_Q4_K ? sizeof(block_q4_K) :
+                                 te->type == DS4_TENSOR_Q5_K ? sizeof(block_q5_K) :
+                                 sizeof(block_q6_K);
+    const uint8_t *row = (const uint8_t *)tensor_data(m, te) +
+                         (uint64_t)token * blocks * block_bytes;
+    for (uint64_t b = 0; b < blocks; b++) {
+        const uint8_t *block = row + b * block_bytes;
+        float *dst = out + b * QK_K;
+        switch (te->type) {
+        case DS4_TENSOR_Q4_K:
+            for (uint32_t i = 0; i < QK_K; i++) {
+                /* The row decoder is deliberately shared with matvec so the
+                 * reference embedding follows the GGUF block layout exactly. */
+                const uint32_t j = i / 32u;
+                uint8_t sc, mv;
+                q4_k_get_scale_min((int)j, ((const block_q4_K *)block)->scales, &sc, &mv);
+                const uint32_t off = (j >> 1u) * 32u + (i & 31u);
+                const uint32_t shift = (j & 1u) * 4u;
+                dst[i] = f16_to_f32(((const block_q4_K *)block)->d) * sc *
+                         (float)(((const block_q4_K *)block)->qs[off] >> shift & 0xfu) -
+                         f16_to_f32(((const block_q4_K *)block)->dmin) * mv;
+            }
+            break;
+        case DS4_TENSOR_Q5_K:
+            for (uint32_t i = 0; i < QK_K; i++) {
+                const uint32_t j = i / 32u;
+                uint8_t sc, mv;
+                const block_q5_K *q = (const block_q5_K *)block;
+                q4_k_get_scale_min((int)j, q->scales, &sc, &mv);
+                const uint32_t off = (j >> 1u) * 32u + (i & 31u);
+                const uint32_t shift = (j & 1u) * 4u;
+                const uint32_t hi = (q->qh[i & 31u] & (1u << j)) ? 16u : 0u;
+                dst[i] = f16_to_f32(q->d) * sc *
+                         (float)(((q->qs[off] >> shift) & 0xfu) + hi) -
+                         f16_to_f32(q->dmin) * mv;
+            }
+            break;
+        case DS4_TENSOR_Q6_K:
+            for (uint32_t i = 0; i < QK_K; i++) {
+                const block_q6_K *q = (const block_q6_K *)block;
+                const uint32_t l = i % 32u;
+                const uint32_t group = (i % 128u) / 32u;
+                const uint32_t lane = i % 32u;
+                const uint8_t *ql = q->ql + (i / 128u) * 64u;
+                const uint8_t *qh = q->qh + (i / 128u) * 32u;
+                const int8_t *scales = q->scales + (i / 128u) * 8u;
+                const uint32_t ql_base = group == 0u || group == 2u ? 0u : 32u;
+                const uint32_t nibble = group < 2u ?
+                    (ql[ql_base + lane] & 0xfu) : (ql[ql_base + lane] >> 4u);
+                const uint32_t qh_shift = group * 2u;
+                const uint32_t high = (qh[lane] >> qh_shift) & 3u;
+                dst[i] = f16_to_f32(q->d) * scales[(l / 16u) + group * 2u] *
+                         (float)((nibble | (high << 4u)) - 32);
+            }
+            break;
+        default:
+            ds4_die("unsupported K-quantized embedding tensor");
+        }
+    }
+}
+
 static void embed_token_any(const ds4_model *m, const ds4_weights *w, int token, float *out) {
     if (!w->token_embd) ds4_die("token embedding tensor is missing");
     switch (w->token_embd->type) {
@@ -6744,6 +7014,11 @@ static void embed_token_any(const ds4_model *m, const ds4_weights *w, int token,
         break;
     case DS4_TENSOR_Q8_0:
         embed_token_q8_0(m, w, token, out);
+        break;
+    case DS4_TENSOR_Q4_K:
+    case DS4_TENSOR_Q5_K:
+    case DS4_TENSOR_Q6_K:
+        embed_token_k(m, w, token, out);
         break;
     default:
         ds4_die("unsupported token embedding tensor type");
@@ -7854,12 +8129,72 @@ static void matvec_f32(float *out, const ds4_model *m, const ds4_tensor *w, cons
     ds4_parallel_for(w->dim[1], matvec_f32_worker, &ctx);
 }
 
+typedef struct {
+    float *out;
+    const uint8_t *data;
+    const float *x;
+    uint64_t in_dim;
+    uint64_t row_bytes;
+    uint32_t type;
+} matvec_k_ctx;
+
+static void matvec_k_worker(void *vctx, uint64_t r0, uint64_t r1) {
+    matvec_k_ctx *ctx = vctx;
+    for (uint64_t r = r0; r < r1; r++) {
+        const uint8_t *row = ctx->data + r * ctx->row_bytes;
+        switch (ctx->type) {
+        case DS4_TENSOR_Q4_K:
+            ctx->out[r] = ds4_vec_dot_q4_K_f32((int)ctx->in_dim,
+                                                (const block_q4_K *)row,
+                                                ctx->x);
+            break;
+        case DS4_TENSOR_Q5_K:
+            ctx->out[r] = ds4_vec_dot_q5_K_f32((int)ctx->in_dim,
+                                                (const block_q5_K *)row,
+                                                ctx->x);
+            break;
+        case DS4_TENSOR_Q6_K:
+            ctx->out[r] = ds4_vec_dot_q6_K_f32((int)ctx->in_dim,
+                                                (const block_q6_K *)row,
+                                                ctx->x);
+            break;
+        default:
+            ds4_die("unsupported K-quantized dense matvec");
+        }
+    }
+}
+
+static void matvec_k(float *out, const ds4_model *m, const ds4_tensor *w,
+                     const float *x) {
+    if (!w || w->ndim != 2 || w->dim[0] == 0 || w->dim[0] > INT32_MAX ||
+        (w->dim[0] % QK_K) != 0) {
+        ds4_die("expected a Q4_K/Q5_K/Q6_K matrix with QK_K-aligned rows");
+    }
+    const uint64_t block_bytes = w->type == DS4_TENSOR_Q4_K ? sizeof(block_q4_K) :
+                                 w->type == DS4_TENSOR_Q5_K ? sizeof(block_q5_K) :
+                                 sizeof(block_q6_K);
+    matvec_k_ctx ctx = {
+        .out = out,
+        .data = tensor_data(m, w),
+        .x = x,
+        .in_dim = w->dim[0],
+        .row_bytes = (w->dim[0] / QK_K) * block_bytes,
+        .type = w->type,
+    };
+    ds4_parallel_for(w->dim[1], matvec_k_worker, &ctx);
+}
+
 /* Dispatch for dense F32/F16/Q8_0 tensors used by auxiliary projections. */
 static void matvec_any(float *out, const ds4_model *m, const ds4_tensor *w, const float *x) {
     switch (w->type) {
     case 0: matvec_f32(out, m, w, x); break;
     case 1: matvec_f16(out, m, w, x); break;
     case 8: matvec_q8_0(out, m, w, x); break;
+    case DS4_TENSOR_Q4_K:
+    case DS4_TENSOR_Q5_K:
+    case DS4_TENSOR_Q6_K:
+        matvec_k(out, m, w, x);
+        break;
     default:
         ds4_die("unsupported tensor type for dense matvec");
     }
@@ -21318,8 +21653,8 @@ static void metal_graph_selected_async_load_run(
     for (uint32_t i = 0; i < DS4_N_EXPERT_USED; i++) {
         if (job->selected_ids[i] < 0 ||
             (uint32_t)job->selected_ids[i] >= DS4_N_EXPERT) {
-            fprintf(stderr,
-                    "ds4: Metal streaming async selected expert id %d is outside 0..%u at layer %u\n",
+                fprintf(stderr,
+                        "ds4: streaming async selected expert id %d is outside 0..%u at layer %u\n",
                     job->selected_ids[i],
                     DS4_N_EXPERT,
                     job->il);
@@ -21386,7 +21721,7 @@ static bool metal_graph_selected_async_load_ensure_worker(void) {
     if (rc != 0) {
         pthread_mutex_unlock(&g_metal_graph_selected_async_load_mutex);
         fprintf(stderr,
-                "ds4: failed to start Metal streaming async selected load worker: %s\n",
+                "ds4: failed to start streaming async selected load worker: %s\n",
                 strerror(rc));
         return false;
     }
@@ -35469,6 +35804,17 @@ ds4_context_memory ds4_context_memory_estimate_with_prefill_mode(
     ds4_context_memory m = {0};
     uint32_t ctx = ctx_size > 0 ? (uint32_t)ctx_size : 1u;
 
+    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_LLAMA) {
+        m.raw_cap = ctx;
+        m.raw_bytes = 2ull * DS4_N_LAYER * ctx * DS4_N_HEAD_KV *
+                      DS4_N_HEAD_DIM * sizeof(float);
+        /* x, norms, projections, FFN intermediates, attention scores. */
+        m.scratch_bytes = ((uint64_t)6u * DS4_N_EMBD +
+                           (uint64_t)3u * DS4_N_FF_DENSE + ctx) * sizeof(float);
+        m.total_bytes = m.raw_bytes + m.scratch_bytes;
+        return m;
+    }
+
     if (ds4_backend_uses_graph(backend)) {
         if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_GLM_DSA) {
             const uint32_t work_ctx =
@@ -35889,6 +36235,9 @@ struct ds4_vocab {
     int arg_value_start_id;
     int arg_value_end_id;
     int dsml_id;
+    int llama_start_header_id;
+    int llama_end_header_id;
+    int llama_eot_id;
     str_i32_table token_to_id;
     str_i32_table merge_rank;
 };
@@ -36656,6 +37005,14 @@ static void bpe_tokenize_text_glm4(const ds4_vocab *vocab, const char *text, tok
  * token stream for code prompts and produces wrong long-context logits.
  */
 static void bpe_tokenize_text(const ds4_vocab *vocab, const char *text, token_vec *out) {
+    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_LLAMA) {
+        /* Llama's pre-tokenizer is byte-level; BPE merges cannot cross a
+         * boundary unless that boundary is explicitly present in a merge.
+         * Feeding the complete byte stream preserves that invariant and also
+         * handles Unicode and leading-space pieces without a locale regex. */
+        if (text && text[0]) bpe_emit_piece(vocab, (ds4_str){text, strlen(text)}, out);
+        return;
+    }
     if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_GLM_DSA) {
         bpe_tokenize_text_glm4(vocab, text, out);
         return;
@@ -36749,6 +37106,9 @@ static int vocab_lookup_optional(const ds4_vocab *vocab, const char *text) {
 
 static void vocab_load(ds4_vocab *vocab, const ds4_model *model) {
     memset(vocab, 0, sizeof(*vocab));
+    vocab->llama_start_header_id = -1;
+    vocab->llama_end_header_id = -1;
+    vocab->llama_eot_id = -1;
 
     ds4_array_ref tokens;
     ds4_array_ref merges;
@@ -36806,6 +37166,35 @@ static void vocab_load(ds4_vocab *vocab, const ds4_model *model) {
         return;
     }
 
+    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_LLAMA) {
+        if (!model_get_token_id(model, "tokenizer.ggml.bos_token_id", &vocab->bos_id)) {
+            vocab->bos_id = vocab_lookup_optional(vocab, "<|begin_of_text|>");
+        }
+        if (!model_get_token_id(model, "tokenizer.ggml.eos_token_id", &vocab->eos_id)) {
+            vocab->eos_id = vocab_lookup_optional(vocab, "<|end_of_text|>");
+        }
+        vocab->llama_start_header_id = vocab_lookup_optional(vocab, "<|start_header_id|>");
+        vocab->llama_end_header_id = vocab_lookup_optional(vocab, "<|end_header_id|>");
+        vocab->llama_eot_id = vocab_lookup_optional(vocab, "<|eot_id|>");
+        vocab->system_id = vocab_lookup_optional(vocab, "<|system|>");
+        vocab->user_id = vocab_lookup_optional(vocab, "<|user|>");
+        vocab->assistant_id = vocab_lookup_optional(vocab, "<|assistant|>");
+        vocab->observation_id = -1;
+        vocab->sop_id = -1;
+        vocab->think_start_id = -1;
+        vocab->think_end_id = -1;
+        vocab->tool_call_start_id = -1;
+        vocab->tool_call_end_id = -1;
+        vocab->tool_response_start_id = -1;
+        vocab->tool_response_end_id = -1;
+        vocab->arg_key_start_id = -1;
+        vocab->arg_key_end_id = -1;
+        vocab->arg_value_start_id = -1;
+        vocab->arg_value_end_id = -1;
+        vocab->dsml_id = -1;
+        return;
+    }
+
     vocab->bos_id       = vocab_lookup(vocab, "<｜begin▁of▁sentence｜>");
     vocab->eos_id       = vocab_lookup(vocab, "<｜end▁of▁sentence｜>");
     vocab->system_id    = -1;
@@ -36824,6 +37213,9 @@ static void vocab_load(ds4_vocab *vocab, const ds4_model *model) {
     vocab->arg_value_start_id = -1;
     vocab->arg_value_end_id = -1;
     vocab->dsml_id = vocab_lookup(vocab, "｜DSML｜");
+    vocab->llama_start_header_id = -1;
+    vocab->llama_end_header_id = -1;
+    vocab->llama_eot_id = -1;
 }
 
 static void vocab_free(ds4_vocab *vocab) {
@@ -36870,7 +37262,33 @@ static void encode_chat_prompt(
         const char      *system,
         const char      *prompt,
         ds4_think_mode   think_mode,
-        token_vec       *out) {
+    token_vec       *out) {
+    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_LLAMA) {
+        if (vocab->bos_id < 0 || vocab->llama_start_header_id < 0 ||
+            vocab->llama_end_header_id < 0 || vocab->llama_eot_id < 0) {
+            ds4_die("Llama tokenizer does not provide the required chat markers");
+        }
+        chat_push_bos_sequence(vocab, out);
+        if (system && system[0]) {
+            token_vec_push(out, vocab->llama_start_header_id);
+            bpe_tokenize_text(vocab, "system", out);
+            token_vec_push(out, vocab->llama_end_header_id);
+            bpe_tokenize_text(vocab, "\n\n", out);
+            bpe_tokenize_text(vocab, system, out);
+            token_vec_push(out, vocab->llama_eot_id);
+        }
+        token_vec_push(out, vocab->llama_start_header_id);
+        bpe_tokenize_text(vocab, "user", out);
+        token_vec_push(out, vocab->llama_end_header_id);
+        bpe_tokenize_text(vocab, "\n\n", out);
+        bpe_tokenize_text(vocab, prompt ? prompt : "", out);
+        token_vec_push(out, vocab->llama_eot_id);
+        token_vec_push(out, vocab->llama_start_header_id);
+        bpe_tokenize_text(vocab, "assistant", out);
+        token_vec_push(out, vocab->llama_end_header_id);
+        bpe_tokenize_text(vocab, "\n\n", out);
+        return;
+    }
     const bool need_think_start =
         ds4_think_mode_enabled(think_mode) ||
         DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_GLM_DSA;
@@ -36912,6 +37330,11 @@ static bool special_token_at(const ds4_vocab *vocab, const char *p, int *token, 
         const char *text;
         int token;
     } specials[] = {
+        {"<|begin_of_text|>",     vocab->bos_id},
+        {"<|end_of_text|>",       vocab->eos_id},
+        {"<|start_header_id|>",   vocab->llama_start_header_id},
+        {"<|end_header_id|>",     vocab->llama_end_header_id},
+        {"<|eot_id|>",             vocab->llama_eot_id},
         {"<｜begin▁of▁sentence｜>", vocab->bos_id},
         {"<｜end▁of▁sentence｜>",   vocab->eos_id},
         {"[gMASK]",                vocab->bos_id},
@@ -37036,6 +37459,20 @@ void ds4_chat_append_message(ds4_engine *e, ds4_tokens *tokens, const char *role
     if (!role) role = "user";
     if (!content) content = "";
 
+    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_LLAMA) {
+        if (e->vocab.llama_start_header_id < 0 ||
+            e->vocab.llama_end_header_id < 0 || e->vocab.llama_eot_id < 0) {
+            ds4_die("Llama tokenizer does not provide the required chat markers");
+        }
+        token_vec_push(tokens, e->vocab.llama_start_header_id);
+        bpe_tokenize_text(&e->vocab, role, tokens);
+        token_vec_push(tokens, e->vocab.llama_end_header_id);
+        bpe_tokenize_text(&e->vocab, "\n\n", tokens);
+        bpe_tokenize_text(&e->vocab, content, tokens);
+        token_vec_push(tokens, e->vocab.llama_eot_id);
+        return;
+    }
+
     if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_GLM_DSA) {
         if (!strcmp(role, "system") || !strcmp(role, "developer")) {
             if (vocab->system_id >= 0) token_vec_push(tokens, vocab->system_id);
@@ -37081,6 +37518,13 @@ void ds4_chat_append_message(ds4_engine *e, ds4_tokens *tokens, const char *role
 
 
 void ds4_chat_append_assistant_prefix(ds4_engine *e, ds4_tokens *tokens, ds4_think_mode think_mode) {
+    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_LLAMA) {
+        token_vec_push(tokens, e->vocab.llama_start_header_id);
+        bpe_tokenize_text(&e->vocab, "assistant", tokens);
+        token_vec_push(tokens, e->vocab.llama_end_header_id);
+        bpe_tokenize_text(&e->vocab, "\n\n", tokens);
+        return;
+    }
     token_vec_push(tokens, e->vocab.assistant_id);
     if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_GLM_DSA &&
         !ds4_think_mode_enabled(think_mode)) {
@@ -37200,6 +37644,9 @@ char *ds4_token_text(ds4_engine *e, int token, size_t *len) {
 static bool vocab_token_is_generation_stop(const ds4_vocab *vocab, int token) {
     if (!vocab || token < 0) return false;
     if (token == vocab->eos_id) return true;
+    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_LLAMA) {
+        return vocab->llama_eot_id >= 0 && token == vocab->llama_eot_id;
+    }
     if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_GLM_DSA) {
         return (vocab->system_id >= 0 && token == vocab->system_id) ||
                (vocab->user_id >= 0 && token == vocab->user_id) ||
@@ -47559,6 +48006,16 @@ ds4_context_memory ds4_context_memory_estimate_with_prefill_mode(
     ds4_context_memory m = {0};
     uint32_t ctx = ctx_size > 0 ? (uint32_t)ctx_size : 1u;
 
+    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_LLAMA) {
+        m.raw_cap = ctx;
+        m.raw_bytes = 2ull * DS4_N_LAYER * ctx * DS4_N_HEAD_KV *
+                      DS4_N_HEAD_DIM * sizeof(float);
+        m.scratch_bytes = ((uint64_t)6u * DS4_N_EMBD +
+                           (uint64_t)3u * DS4_N_FF_DENSE + ctx) * sizeof(float);
+        m.total_bytes = m.raw_bytes + m.scratch_bytes;
+        return m;
+    }
+
     m.raw_cap = ds4_default_raw_cap(ctx);
     m.raw_bytes = (uint64_t)DS4_N_LAYER *
                   m.raw_cap *
@@ -48228,6 +48685,272 @@ typedef struct ds4_dspark_spec_stats {
 
 #endif
 
+typedef struct {
+    uint32_t ctx_size;
+    uint32_t kv_dim;
+    float *x;
+    float *norm;
+    float *q;
+    float *k;
+    float *v;
+    float *attn;
+    float *gate;
+    float *up;
+    float *mid;
+    float *next;
+    float *scores;
+    float *key_cache;
+    float *value_cache;
+} ds4_llama_cpu_state;
+
+static void ds4_llama_cpu_state_free(ds4_llama_cpu_state *st) {
+    if (!st) return;
+    free(st->value_cache);
+    free(st->key_cache);
+    free(st->scores);
+    free(st->next);
+    free(st->mid);
+    free(st->up);
+    free(st->gate);
+    free(st->attn);
+    free(st->v);
+    free(st->k);
+    free(st->q);
+    free(st->norm);
+    free(st->x);
+    memset(st, 0, sizeof(*st));
+}
+
+static bool ds4_llama_cpu_state_init(ds4_llama_cpu_state *st, uint32_t ctx_size) {
+    memset(st, 0, sizeof(*st));
+    const uint64_t kv_dim = (uint64_t)DS4_N_HEAD_KV * DS4_N_HEAD_DIM;
+    const uint64_t cache_values = (uint64_t)DS4_N_LAYER * ctx_size * kv_dim;
+    if (ctx_size == 0 || kv_dim > UINT32_MAX ||
+        cache_values > SIZE_MAX / sizeof(float) / 2u) {
+        return false;
+    }
+    st->ctx_size = ctx_size;
+    st->kv_dim = (uint32_t)kv_dim;
+    st->x = xmalloc((size_t)DS4_N_EMBD * sizeof(float));
+    st->norm = xmalloc((size_t)DS4_N_EMBD * sizeof(float));
+    st->q = xmalloc((size_t)DS4_N_HEAD * DS4_N_HEAD_DIM * sizeof(float));
+    st->k = xmalloc((size_t)kv_dim * sizeof(float));
+    st->v = xmalloc((size_t)kv_dim * sizeof(float));
+    st->attn = xmalloc((size_t)DS4_N_EMBD * sizeof(float));
+    st->gate = xmalloc((size_t)DS4_N_FF_DENSE * sizeof(float));
+    st->up = xmalloc((size_t)DS4_N_FF_DENSE * sizeof(float));
+    st->mid = xmalloc((size_t)DS4_N_FF_DENSE * sizeof(float));
+    st->next = xmalloc((size_t)DS4_N_EMBD * sizeof(float));
+    st->scores = xmalloc((size_t)ctx_size * sizeof(float));
+    st->key_cache = xmalloc((size_t)cache_values * sizeof(float));
+    st->value_cache = xmalloc((size_t)cache_values * sizeof(float));
+    return true;
+}
+
+static void ds4_llama_cpu_state_reset(ds4_llama_cpu_state *st) {
+    if (!st) return;
+    memset(st->key_cache, 0,
+           (size_t)DS4_N_LAYER * st->ctx_size * st->kv_dim * sizeof(float));
+    memset(st->value_cache, 0,
+           (size_t)DS4_N_LAYER * st->ctx_size * st->kv_dim * sizeof(float));
+}
+
+static float ds4_llama_rope_inv_freq(uint32_t pair) {
+    const float dim = (float)DS4_N_ROT;
+    const float base = DS4_ROPE_FREQ_BASE;
+    const float raw = powf(base, -2.0f * (float)pair / dim);
+    return raw / g_ds4_llama_rope_freqs[pair];
+}
+
+static void ds4_llama_rope(float *x, uint32_t n_heads, uint32_t pos) {
+    const uint32_t rot = DS4_N_ROT;
+    for (uint32_t h = 0; h < n_heads; h++) {
+        float *head = x + (uint64_t)h * DS4_N_HEAD_DIM;
+        for (uint32_t pair = 0; pair < rot / 2u; pair++) {
+            const float theta = (float)pos * ds4_llama_rope_inv_freq(pair);
+            const float c = cosf(theta);
+            const float s = sinf(theta);
+            const uint32_t i = pair * 2u;
+            const float a = head[i];
+            const float b = head[i + 1u];
+            head[i] = a * c - b * s;
+            head[i + 1u] = a * s + b * c;
+        }
+    }
+}
+
+static void ds4_llama_forward_cpu(float *logits, const ds4_model *model,
+                                  const ds4_weights *weights,
+                                  ds4_llama_cpu_state *st, int token,
+                                  uint32_t pos) {
+    if (pos >= st->ctx_size) ds4_die("Llama context capacity exceeded");
+    embed_token_any(model, weights, token, st->x);
+
+    for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
+        const ds4_layer_weights *layer = &weights->layer[il];
+        rms_norm_weight(st->norm, st->x, tensor_data(model, layer->attn_norm),
+                        DS4_N_EMBD, DS4_RMS_EPS);
+        matvec_any(st->q, model, layer->attn_q_a, st->norm);
+        matvec_any(st->k, model, layer->attn_kv, st->norm);
+        matvec_any(st->v, model, layer->attn_q_b, st->norm);
+        ds4_llama_rope(st->q, DS4_N_HEAD, pos);
+        ds4_llama_rope(st->k, DS4_N_HEAD_KV, pos);
+
+        const uint64_t cache_layer = (uint64_t)il * st->ctx_size * st->kv_dim;
+        float *key_row = st->key_cache + cache_layer + (uint64_t)pos * st->kv_dim;
+        float *value_row = st->value_cache + cache_layer + (uint64_t)pos * st->kv_dim;
+        memcpy(key_row, st->k, (size_t)st->kv_dim * sizeof(float));
+        memcpy(value_row, st->v, (size_t)st->kv_dim * sizeof(float));
+        memset(st->attn, 0, (size_t)DS4_N_EMBD * sizeof(float));
+
+        const float scale = 1.0f / sqrtf((float)DS4_N_HEAD_DIM);
+        const uint32_t group = DS4_N_HEAD / DS4_N_HEAD_KV;
+        for (uint32_t h = 0; h < DS4_N_HEAD; h++) {
+            const float *qh = st->q + (uint64_t)h * DS4_N_HEAD_DIM;
+            const uint32_t kvh = h / group;
+            for (uint32_t t = 0; t <= pos; t++) {
+                const float *kt = st->key_cache + cache_layer +
+                                  (uint64_t)t * st->kv_dim +
+                                  (uint64_t)kvh * DS4_N_HEAD_DIM;
+                float dot = 0.0f;
+                for (uint32_t d = 0; d < DS4_N_HEAD_DIM; d++) dot += qh[d] * kt[d];
+                st->scores[t] = dot * scale;
+            }
+            float max_score = st->scores[0];
+            for (uint32_t t = 1; t <= pos; t++) {
+                if (st->scores[t] > max_score) max_score = st->scores[t];
+            }
+            float denom = 0.0f;
+            for (uint32_t t = 0; t <= pos; t++) {
+                st->scores[t] = expf(st->scores[t] - max_score);
+                denom += st->scores[t];
+            }
+            float *ah = st->attn + (uint64_t)h * DS4_N_VALUE_DIM;
+            for (uint32_t d = 0; d < DS4_N_VALUE_DIM; d++) {
+                float acc = 0.0f;
+                for (uint32_t t = 0; t <= pos; t++) {
+                    const float *vt = st->value_cache + cache_layer +
+                                      (uint64_t)t * st->kv_dim +
+                                      (uint64_t)kvh * DS4_N_HEAD_DIM;
+                    acc += (st->scores[t] / denom) * vt[d];
+                }
+                ah[d] = acc;
+            }
+        }
+        matvec_any(st->next, model, layer->attn_output, st->attn);
+        for (uint32_t i = 0; i < DS4_N_EMBD; i++) st->x[i] += st->next[i];
+
+        rms_norm_weight(st->norm, st->x, tensor_data(model, layer->ffn_norm),
+                        DS4_N_EMBD, DS4_RMS_EPS);
+        matvec_any(st->gate, model, layer->ffn_gate, st->norm);
+        matvec_any(st->up, model, layer->ffn_up, st->norm);
+        for (uint32_t i = 0; i < DS4_N_FF_DENSE; i++) {
+            const float gate = st->gate[i];
+            st->mid[i] = (gate / (1.0f + expf(-gate))) * st->up[i];
+        }
+        matvec_any(st->next, model, layer->ffn_down, st->mid);
+        for (uint32_t i = 0; i < DS4_N_EMBD; i++) st->x[i] += st->next[i];
+    }
+
+    rms_norm_weight(st->norm, st->x, tensor_data(model, weights->output_norm),
+                    DS4_N_EMBD, DS4_RMS_EPS);
+    matvec_any(logits, model, weights->output, st->norm);
+}
+
+#ifndef DS4_NO_GPU
+typedef struct {
+    uint32_t ctx_size;
+    ds4_gpu_tensor *x;
+    ds4_gpu_tensor *norm;
+    ds4_gpu_tensor *q;
+    ds4_gpu_tensor *k;
+    ds4_gpu_tensor *v;
+    ds4_gpu_tensor *attn;
+    ds4_gpu_tensor *gate;
+    ds4_gpu_tensor *up;
+    ds4_gpu_tensor *mid;
+    ds4_gpu_tensor *next;
+    ds4_gpu_tensor *logits;
+    ds4_gpu_tensor *key_cache;
+    ds4_gpu_tensor *value_cache;
+    ds4_gpu_tensor *scores;
+    ds4_gpu_tensor *rope_freqs;
+    uint32_t n_fixed;
+    uint32_t n_rotating;
+    bool ready;
+} ds4_llama_gpu_graph;
+
+static void ds4_llama_gpu_graph_free(ds4_llama_gpu_graph *g) {
+    if (!g) return;
+    ds4_llama_residency_free();
+    ds4_gpu_tensor_free(g->rope_freqs);
+    ds4_gpu_tensor_free(g->scores);
+    ds4_gpu_tensor_free(g->value_cache);
+    ds4_gpu_tensor_free(g->key_cache);
+    ds4_gpu_tensor_free(g->next);
+    ds4_gpu_tensor_free(g->logits);
+    ds4_gpu_tensor_free(g->mid);
+    ds4_gpu_tensor_free(g->up);
+    ds4_gpu_tensor_free(g->gate);
+    ds4_gpu_tensor_free(g->attn);
+    ds4_gpu_tensor_free(g->v);
+    ds4_gpu_tensor_free(g->k);
+    ds4_gpu_tensor_free(g->q);
+    ds4_gpu_tensor_free(g->norm);
+    ds4_gpu_tensor_free(g->x);
+    memset(g, 0, sizeof(*g));
+}
+
+static bool ds4_llama_gpu_graph_init(ds4_llama_gpu_graph *g, uint32_t ctx_size) {
+    if (!g || ctx_size == 0u) return false;
+    memset(g, 0, sizeof(*g));
+    const uint64_t embd = (uint64_t)DS4_N_EMBD;
+    const uint64_t kv_dim = (uint64_t)DS4_N_HEAD_KV * DS4_N_HEAD_DIM;
+    const uint64_t ffn = (uint64_t)DS4_N_FF_DENSE;
+    const uint64_t cache_elems = (uint64_t)DS4_N_LAYER * ctx_size * kv_dim;
+    const uint64_t cache_bytes = cache_elems * sizeof(float);
+    const uint64_t score_bytes = (uint64_t)DS4_N_HEAD * ctx_size * sizeof(float);
+    g->ctx_size = ctx_size;
+    g->x = ds4_gpu_tensor_alloc(embd * sizeof(float));
+    g->norm = ds4_gpu_tensor_alloc(embd * sizeof(float));
+    g->q = ds4_gpu_tensor_alloc(embd * sizeof(float));
+    g->k = ds4_gpu_tensor_alloc(kv_dim * sizeof(float));
+    g->v = ds4_gpu_tensor_alloc(kv_dim * sizeof(float));
+    g->attn = ds4_gpu_tensor_alloc(embd * sizeof(float));
+    g->gate = ds4_gpu_tensor_alloc(ffn * sizeof(float));
+    g->up = ds4_gpu_tensor_alloc(ffn * sizeof(float));
+    g->mid = ds4_gpu_tensor_alloc(ffn * sizeof(float));
+    g->next = ds4_gpu_tensor_alloc(embd * sizeof(float));
+    g->logits = ds4_gpu_tensor_alloc((uint64_t)DS4_N_VOCAB * sizeof(float));
+    /* F32 KV is the first correctness reference. It avoids introducing a
+     * quality-changing cache quantizer while the dense CUDA path is brought up. */
+    g->key_cache = ds4_gpu_tensor_alloc_managed(cache_bytes);
+    g->value_cache = ds4_gpu_tensor_alloc_managed(cache_bytes);
+    g->scores = ds4_gpu_tensor_alloc(score_bytes);
+    const uint64_t rope_freq_bytes = (uint64_t)(DS4_N_ROT / 2u) * sizeof(float);
+    g->rope_freqs = ds4_gpu_tensor_alloc(rope_freq_bytes);
+    if (!g->x || !g->norm || !g->q || !g->k || !g->v || !g->attn ||
+        !g->gate || !g->up || !g->mid || !g->next || !g->logits || !g->key_cache ||
+        !g->value_cache || !g->scores || !g->rope_freqs ||
+        !ds4_gpu_tensor_fill_f32(g->key_cache, 0.0f, cache_elems) ||
+        !ds4_gpu_tensor_fill_f32(g->value_cache, 0.0f, cache_elems) ||
+        !ds4_gpu_tensor_write(g->rope_freqs, 0, g_ds4_llama_rope_freqs, rope_freq_bytes)) {
+        ds4_llama_gpu_graph_free(g);
+        return false;
+    }
+    g->ready = true;
+    return true;
+}
+
+static bool ds4_llama_gpu_graph_reset(ds4_llama_gpu_graph *g) {
+    if (!g || !g->ready) return false;
+    const uint64_t kv_dim = (uint64_t)DS4_N_HEAD_KV * DS4_N_HEAD_DIM;
+    const uint64_t cache_elems = (uint64_t)DS4_N_LAYER * g->ctx_size * kv_dim;
+    return ds4_gpu_tensor_fill_f32(g->key_cache, 0.0f, cache_elems) != 0 &&
+           ds4_gpu_tensor_fill_f32(g->value_cache, 0.0f, cache_elems) != 0;
+}
+#endif
+
 struct ds4_session {
     ds4_engine *engine;
     ds4_dist_session *distributed;
@@ -48235,6 +48958,7 @@ struct ds4_session {
 #ifndef DS4_NO_GPU
     ds4_gpu_graph graph;
     ds4_glm_gpu_graph glm_graph;
+    ds4_llama_gpu_graph llama_gpu;
     bool glm_graph_ready;
     uint32_t glm_dense_cache_len;
     /* GLM MTP speculative state (--glm-mtp, greedy only). */
@@ -48248,6 +48972,7 @@ struct ds4_session {
 #endif
     ds4_kv_cache cpu_cache;
     ds4_cpu_decode_scratch cpu_scratch;
+    ds4_llama_cpu_state llama_cpu;
     token_vec checkpoint;
     token_vec greedy_splitkv_segment;
     float *logits;
@@ -48296,6 +49021,190 @@ struct ds4_session {
     bool mtp_draft_valid;
     bool greedy_splitkv_anchor_valid;
 };
+
+#ifndef DS4_NO_GPU
+static bool ds4_session_cancelled(ds4_session *s);
+
+static bool ds4_llama_gpu_matmul_global(
+        ds4_gpu_tensor *out, const ds4_tensor *weight,
+        const ds4_gpu_tensor *x, uint32_t global_kind) {
+    if (!out || !weight || !x || weight->ndim != 2 ||
+        weight->dim[0] == 0 || weight->dim[1] == 0) {
+        return false;
+    }
+    const void *ptr = ds4_llama_residency_global_ptr(global_kind);
+    if (!ptr) return false;
+    return ds4_gpu_matmul_quant_tensor_ptr(
+            out, ptr, weight->type,
+            weight->dim[0], weight->dim[1], x, 1) != 0;
+}
+
+/* Tensor-kind indices for ds4_llama_residency_ptr -- must match the order
+ * weights_bind_llama_layer binds a layer's nine tensors in. */
+#define DS4_LLAMA_TK_ATTN_NORM   0
+#define DS4_LLAMA_TK_ATTN_Q      1
+#define DS4_LLAMA_TK_ATTN_K      2
+#define DS4_LLAMA_TK_ATTN_V      3
+#define DS4_LLAMA_TK_ATTN_OUTPUT 4
+#define DS4_LLAMA_TK_FFN_NORM    5
+#define DS4_LLAMA_TK_FFN_GATE    6
+#define DS4_LLAMA_TK_FFN_UP      7
+#define DS4_LLAMA_TK_FFN_DOWN    8
+
+static bool ds4_llama_gpu_prefetch_layer(
+        const ds4_model *model, const ds4_layer_weights *layer,
+        uint32_t layer_id) {
+    if (!model || !layer) return false;
+    const ds4_tensor *weights[DS4_LLAMA_RESIDENCY_KINDS] = {
+        layer->attn_norm, layer->attn_q_a, layer->attn_kv,
+        layer->attn_q_b, layer->attn_output, layer->ffn_norm,
+        layer->ffn_gate, layer->ffn_up, layer->ffn_down
+    };
+    uint64_t offsets[DS4_LLAMA_RESIDENCY_KINDS];
+    uint64_t bytes[DS4_LLAMA_RESIDENCY_KINDS];
+    for (uint32_t k = 0; k < DS4_LLAMA_RESIDENCY_KINDS; k++) {
+        if (!weights[k]) return false;
+        offsets[k] = weights[k]->abs_offset;
+        bytes[k] = weights[k]->bytes;
+    }
+    return ds4_llama_residency_prefetch(
+            layer_id, model->map, model->size, offsets, bytes,
+            DS4_LLAMA_RESIDENCY_KINDS) != 0;
+}
+
+static bool ds4_llama_gpu_matmul_resident(
+        ds4_gpu_tensor *out, const ds4_model *model, const ds4_tensor *weight,
+        const ds4_gpu_tensor *x, uint32_t layer_id, int tensor_kind) {
+    if (!out || !model || !weight || !x || weight->ndim != 2 ||
+        weight->dim[0] == 0 || weight->dim[1] == 0) {
+        return false;
+    }
+    const void *ptr = ds4_llama_residency_ptr(layer_id, tensor_kind, model->map,
+                                              weight->abs_offset, weight->bytes);
+    if (!ptr) return false;
+    return ds4_gpu_matmul_quant_tensor_ptr(
+            out, ptr, weight->type, weight->dim[0], weight->dim[1], x, 1) != 0;
+}
+
+static bool ds4_llama_rms_norm_resident(
+        ds4_gpu_tensor *out, const ds4_gpu_tensor *x, const ds4_model *model,
+        const ds4_tensor *weight, uint32_t n, float eps, uint32_t layer_id, int tensor_kind) {
+    if (!weight) return false;
+    const void *ptr = ds4_llama_residency_ptr(layer_id, tensor_kind, model->map,
+                                              weight->abs_offset, weight->bytes);
+    if (!ptr) return false;
+    return ds4_gpu_rms_norm_weight_ptr_tensor(out, x, ptr, n, eps) != 0;
+}
+
+static bool ds4_llama_gpu_forward_token(
+        ds4_session *s, int token, uint32_t pos) {
+    if (!s || !s->engine || !s->llama_gpu.ready || token < 0 ||
+        pos >= s->llama_gpu.ctx_size) return false;
+    ds4_engine *e = s->engine;
+    ds4_llama_gpu_graph *g = &s->llama_gpu;
+    const ds4_weights *w = &e->weights;
+    const ds4_model *m = &e->model;
+    const void *token_embd = ds4_llama_residency_global_ptr(
+            DS4_LLAMA_RESIDENCY_GLOBAL_TOKEN_EMBD);
+    bool ok = ds4_gpu_embed_token_quant_ptr_tensor(
+        g->x, token_embd, w->token_embd->type,
+        (uint32_t)w->token_embd->dim[1], (uint32_t)token,
+        (uint32_t)w->token_embd->dim[0]) != 0;
+    for (uint32_t prefetch = 0;
+         ok && prefetch < g->n_rotating &&
+         g->n_fixed + prefetch < DS4_N_LAYER; prefetch++) {
+        ok = ds4_llama_gpu_prefetch_layer(
+                m, &w->layer[g->n_fixed + prefetch],
+                g->n_fixed + prefetch);
+    }
+    for (uint32_t il = 0; ok && il < DS4_N_LAYER; il++) {
+        const ds4_layer_weights *l = &w->layer[il];
+        if (il >= g->n_fixed) {
+            ok = ds4_llama_residency_wait(il) != 0;
+        }
+        ok = ok && ds4_llama_rms_norm_resident(
+                g->norm, g->x, m, l->attn_norm, DS4_N_EMBD, DS4_RMS_EPS,
+                il, DS4_LLAMA_TK_ATTN_NORM);
+        ok = ok && ds4_llama_gpu_matmul_resident(g->q, m, l->attn_q_a, g->norm, il, DS4_LLAMA_TK_ATTN_Q);
+        ok = ok && ds4_llama_gpu_matmul_resident(g->k, m, l->attn_kv, g->norm, il, DS4_LLAMA_TK_ATTN_K);
+        ok = ok && ds4_llama_gpu_matmul_resident(g->v, m, l->attn_q_b, g->norm, il, DS4_LLAMA_TK_ATTN_V);
+        ok = ok && ds4_gpu_llama_attention_tensor(
+                g->attn, g->q, g->k, g->v, g->key_cache, g->value_cache,
+                g->scores, g->rope_freqs, il, pos, g->ctx_size, DS4_N_HEAD, DS4_N_HEAD_KV,
+                DS4_N_HEAD_DIM, DS4_N_ROT, DS4_ROPE_FREQ_BASE) != 0;
+        ok = ok && ds4_llama_gpu_matmul_resident(g->next, m, l->attn_output, g->attn, il, DS4_LLAMA_TK_ATTN_OUTPUT);
+        ok = ok && ds4_gpu_add_tensor(g->x, g->x, g->next, DS4_N_EMBD) != 0;
+        ok = ok && ds4_llama_rms_norm_resident(
+                g->norm, g->x, m, l->ffn_norm, DS4_N_EMBD, DS4_RMS_EPS,
+                il, DS4_LLAMA_TK_FFN_NORM);
+        ok = ok && ds4_llama_gpu_matmul_resident(g->gate, m, l->ffn_gate, g->norm, il, DS4_LLAMA_TK_FFN_GATE);
+        ok = ok && ds4_llama_gpu_matmul_resident(g->up, m, l->ffn_up, g->norm, il, DS4_LLAMA_TK_FFN_UP);
+        ok = ok && ds4_gpu_swiglu_tensor(
+                g->mid, g->gate, g->up, DS4_N_FF_DENSE, 0.0f, 1.0f) != 0;
+        ok = ok && ds4_llama_gpu_matmul_resident(g->next, m, l->ffn_down, g->mid, il, DS4_LLAMA_TK_FFN_DOWN);
+        ok = ok && ds4_gpu_add_tensor(g->x, g->x, g->next, DS4_N_EMBD) != 0;
+        if (ok && il >= g->n_fixed) {
+            ok = ds4_llama_residency_layer_done(il) != 0;
+            const uint32_t next_layer = il + g->n_rotating;
+            if (ok && next_layer < DS4_N_LAYER) {
+                ok = ds4_llama_gpu_prefetch_layer(
+                        m, &w->layer[next_layer], next_layer);
+            }
+        }
+    }
+    const void *output_norm = ds4_llama_residency_global_ptr(
+            DS4_LLAMA_RESIDENCY_GLOBAL_OUTPUT_NORM);
+    ok = ok && ds4_gpu_rms_norm_weight_ptr_tensor(
+            g->norm, g->x, output_norm, DS4_N_EMBD, DS4_RMS_EPS) != 0;
+    ok = ok && ds4_llama_gpu_matmul_global(
+            g->logits, w->output, g->norm,
+            DS4_LLAMA_RESIDENCY_GLOBAL_OUTPUT);
+    if (ok) {
+        ok = ds4_gpu_tensor_read(
+                g->logits, 0, s->logits,
+                (uint64_t)DS4_N_VOCAB * sizeof(float)) != 0;
+    }
+    return ok;
+}
+
+static int ds4_session_sync_llama_gpu(
+        ds4_session *s, const ds4_tokens *prompt, char *err, size_t errlen) {
+    if (!s || !prompt || !s->llama_gpu.ready) {
+        snprintf(err, errlen, "cuda Llama graph is not initialized");
+        return 1;
+    }
+    int start = 0;
+    if (s->checkpoint_valid && prompt->len >= s->checkpoint.len &&
+        ds4_tokens_starts_with(prompt, &s->checkpoint)) {
+        start = s->checkpoint.len;
+    } else {
+        if (!ds4_llama_gpu_graph_reset(&s->llama_gpu)) {
+            snprintf(err, errlen, "cuda Llama KV reset failed");
+            s->checkpoint_valid = false;
+            return 1;
+        }
+        s->checkpoint.len = 0;
+        s->checkpoint_valid = false;
+    }
+    for (int i = start; i < prompt->len; i++) {
+        if (ds4_session_cancelled(s)) {
+            snprintf(err, errlen, "interrupted");
+            s->checkpoint_valid = true;
+            return DS4_SESSION_SYNC_INTERRUPTED;
+        }
+        if (!ds4_llama_gpu_forward_token(s, prompt->v[i], (uint32_t)i)) {
+            snprintf(err, errlen, "cuda Llama decode failed at prompt token %d", i);
+            s->checkpoint_valid = false;
+            return 1;
+        }
+        token_vec_push(&s->checkpoint, prompt->v[i]);
+        if (s->progress) s->progress(s->progress_ud, "prefill_chunk", i + 1, prompt->len);
+    }
+    s->checkpoint_valid = true;
+    s->mtp_draft_valid = false;
+    return 0;
+}
+#endif
 
 #ifndef DS4_NO_GPU
 static bool ds4_dspark_stats_enabled(void);
@@ -49139,6 +50048,10 @@ static uint64_t session_cpu_payload_live_tensor_bytes(const ds4_session *s) {
 }
 
 static void session_cpu_reset_cache(ds4_session *s) {
+    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_LLAMA) {
+        ds4_llama_cpu_state_reset(&s->llama_cpu);
+        return;
+    }
     kv_cache_free(&s->cpu_cache);
     kv_cache_init(&s->cpu_cache, (uint32_t)s->ctx_size, 0);
 }
@@ -51574,7 +52487,8 @@ static bool ds4_session_greedy_splitkv_replay_exact(
 
 int ds4_session_eval_argmax(ds4_session *s, int token, char *err, size_t errlen) {
     if (!s) return -1;
-    if (ds4_session_is_cpu(s) || ds4_session_is_glm(s)) {
+    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_LLAMA ||
+        ds4_session_is_cpu(s) || ds4_session_is_glm(s)) {
         if (ds4_session_eval(s, token, err, errlen) != 0) return -1;
         return ds4_session_argmax(s);
     }
@@ -52032,6 +52946,72 @@ static int ds4_session_eval_splitkv_spec_after_first(
  * 4. fall back to ordinary one-token decode if the fast verifier cannot prove
  *    the target stream. */
 
+static int generate_llama_session_argmax(
+        ds4_engine             *e,
+        const ds4_tokens       *prompt,
+        int                     n_predict,
+        int                     ctx_size,
+        ds4_token_emit_fn       emit,
+        ds4_generation_done_fn  done,
+        void                   *emit_ud,
+        ds4_session_progress_fn progress,
+        void                   *progress_ud) {
+    if (!e || !prompt || prompt->len <= 0 || prompt->len > ctx_size) {
+        fprintf(stderr, "ds4: Llama prompt is empty or exceeds context size\n");
+        return 1;
+    }
+
+    ds4_session *s = NULL;
+    if (ds4_session_create(&s, e, ctx_size) != 0) {
+        fprintf(stderr, "ds4: failed to create Llama session\n");
+        return 1;
+    }
+    ds4_session_set_progress(s, progress, progress_ud);
+
+    char err[256] = {0};
+    const double t_prefill0 = now_sec();
+    if (ds4_session_sync(s, prompt, err, sizeof(err)) != 0) {
+        ds4_session_set_progress(s, NULL, NULL);
+        fprintf(stderr, "ds4: Llama prefill failed: %s\n",
+                err[0] ? err : "unknown error");
+        ds4_session_free(s);
+        return 1;
+    }
+    const double t_prefill1 = now_sec();
+
+    int n_generated = 0;
+    const double t_decode0 = now_sec();
+    int token = ds4_session_argmax(s);
+    int rc = 0;
+    for (int i = 0; i < n_predict && ds4_session_pos(s) < ctx_size; i++) {
+        if (token < 0) {
+            rc = 1;
+            break;
+        }
+        if (ds4_token_is_stop(e, token)) break;
+        if (emit) emit(emit_ud, token);
+        n_generated++;
+        if (i == n_predict - 1 || ds4_session_pos(s) + 1 >= ctx_size) break;
+        token = ds4_session_eval_argmax(s, token, err, sizeof(err));
+        if (token < 0) {
+            fprintf(stderr, "ds4: Llama decode failed: %s\n",
+                    err[0] ? err : "unknown error");
+            rc = 1;
+            break;
+        }
+    }
+    const double t_decode1 = now_sec();
+    ds4_session_set_progress(s, NULL, NULL);
+    if (done) done(emit_ud);
+    ds4_log(stderr,
+            DS4_LOG_TIMING,
+            "ds4: Llama prefill: %.2f t/s, generation: %.2f t/s\n",
+            t_prefill1 > t_prefill0 ? (double)prompt->len / (t_prefill1 - t_prefill0) : 0.0,
+            t_decode1 > t_decode0 ? (double)n_generated / (t_decode1 - t_decode0) : 0.0);
+    ds4_session_free(s);
+    return rc;
+}
+
 int ds4_engine_generate_argmax(
         ds4_engine        *e,
         const ds4_tokens  *prompt,
@@ -52045,6 +53025,12 @@ int ds4_engine_generate_argmax(
     const ds4_model *model = &e->model;
     const ds4_vocab *vocab = &e->vocab;
     const ds4_weights *weights = &e->weights;
+
+    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_LLAMA) {
+        return generate_llama_session_argmax(e, prompt, n_predict, ctx_size,
+                                             emit, done, emit_ud,
+                                             progress, progress_ud);
+    }
 
     if (ds4_backend_uses_graph(e->backend)) {
 #ifndef DS4_NO_GPU
@@ -57456,8 +58442,17 @@ int ds4_session_create(ds4_session **out, ds4_engine *e, int ctx_size) {
         s->ctx_size = ctx_size;
         s->prefill_cap = ds4_prefill_cap_for_prompt(ctx_size,
                                                      e->prefill_chunk);
-        kv_cache_init(&s->cpu_cache, (uint32_t)ctx_size, 0);
-        cpu_decode_scratch_init(&s->cpu_scratch, (uint32_t)ctx_size);
+        if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_LLAMA) {
+            if (!ds4_llama_cpu_state_init(&s->llama_cpu, (uint32_t)ctx_size)) {
+                fprintf(stderr, "ds4: unable to allocate Llama CPU KV cache for context %d\n",
+                        ctx_size);
+                ds4_session_free(s);
+                return 1;
+            }
+        } else {
+            kv_cache_init(&s->cpu_cache, (uint32_t)ctx_size, 0);
+            cpu_decode_scratch_init(&s->cpu_scratch, (uint32_t)ctx_size);
+        }
         s->logits = xmalloc((size_t)DS4_N_VOCAB * sizeof(s->logits[0]));
         s->sample_probs = xmalloc((size_t)DS4_N_VOCAB * sizeof(s->sample_probs[0]));
         if (!ds4_session_tp_register(s)) {
@@ -57475,6 +58470,120 @@ int ds4_session_create(ds4_session **out, ds4_engine *e, int ctx_size) {
     ds4_session *s = xcalloc(1, sizeof(*s));
     s->engine = e;
     s->ctx_size = ctx_size;
+    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_LLAMA) {
+        if (e->distributed.role != DS4_DISTRIBUTED_NONE) {
+            fprintf(stderr, "ds4: CUDA Llama graph does not support distributed sessions yet\n");
+            free(s);
+            return 1;
+        }
+        if (!ds4_llama_gpu_graph_init(&s->llama_gpu, (uint32_t)ctx_size)) {
+            fprintf(stderr, "ds4: unable to allocate CUDA Llama graph for context %d\n",
+                    ctx_size);
+            ds4_llama_gpu_graph_free(&s->llama_gpu);
+            free(s);
+            return 1;
+        }
+        {
+            /* Bounded layer residency: a fixed prefix of layers stays
+             * permanently device-resident, the rest rotate through a
+             * small number of slots re-copied fresh every token (see
+             * ds4_llama_residency_ptr's declaration comment). Sized from
+             * live free VRAM measured now, after the graph's own working
+             * buffers already exist, so this budget is genuinely what is
+             * left over -- not a share of the whole card. */
+            uint64_t layer_bytes[DS4_N_LAYER];
+            uint64_t max_layer_bytes = 0;
+            const ds4_tensor *global_weights[DS4_LLAMA_RESIDENCY_GLOBAL_KINDS] = {
+                e->weights.token_embd, e->weights.output_norm, e->weights.output
+            };
+            uint64_t global_tensor_bytes[DS4_LLAMA_RESIDENCY_GLOBAL_KINDS];
+            uint64_t global_bytes = 0;
+            for (uint32_t k = 0; k < DS4_LLAMA_RESIDENCY_GLOBAL_KINDS; k++) {
+                if (!global_weights[k] || global_weights[k]->bytes == 0 ||
+                    global_bytes > UINT64_MAX - global_weights[k]->bytes) {
+                    fprintf(stderr,
+                            "ds4: Llama residency: required global tensor %u is missing or invalid\n",
+                            k);
+                    ds4_llama_gpu_graph_free(&s->llama_gpu);
+                    free(s);
+                    return 1;
+                }
+                global_tensor_bytes[k] = global_weights[k]->bytes;
+                global_bytes += global_tensor_bytes[k];
+            }
+            for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
+                const ds4_layer_weights *l = &e->weights.layer[il];
+                layer_bytes[il] = l->attn_norm->bytes + l->attn_q_a->bytes +
+                                  l->attn_kv->bytes + l->attn_q_b->bytes +
+                                  l->attn_output->bytes + l->ffn_norm->bytes +
+                                  l->ffn_gate->bytes + l->ffn_up->bytes +
+                                  l->ffn_down->bytes;
+                if (layer_bytes[il] > max_layer_bytes) max_layer_bytes = layer_bytes[il];
+            }
+            const uint64_t free_now = ds4_gpu_tier_free_vram(0);
+            const uint64_t ceiling = (free_now / 100ull) * 92ull;
+            const uint64_t guard_pct = (free_now / 100ull) * 8ull;
+            const uint64_t guard_min = 1536ull * 1024ull * 1024ull;
+            const uint64_t guard = guard_pct > guard_min ? guard_pct : guard_min;
+            const uint64_t budget = ceiling > guard ? ceiling - guard : 0;
+            const uint32_t n_rotating = 3u;
+            const uint64_t rotating_total = (uint64_t)n_rotating * max_layer_bytes;
+            if (budget < rotating_total || budget - rotating_total < global_bytes) {
+                fprintf(stderr,
+                        "ds4: Llama residency: %.2f GiB budget cannot hold %.2f GiB rotating "
+                        "slots plus %.2f GiB global tensors\n",
+                        (double)budget / 1073741824.0,
+                        (double)rotating_total / 1073741824.0,
+                        (double)global_bytes / 1073741824.0);
+                ds4_llama_gpu_graph_free(&s->llama_gpu);
+                free(s);
+                return 1;
+            }
+            const uint64_t fixed_budget = budget - rotating_total - global_bytes;
+            uint32_t n_fixed = 0;
+            uint64_t fixed_bytes = 0;
+            for (; n_fixed < DS4_N_LAYER; n_fixed++) {
+                if (layer_bytes[n_fixed] > fixed_budget - fixed_bytes) break;
+                fixed_bytes += layer_bytes[n_fixed];
+            }
+            if (!ds4_llama_residency_reset(
+                    fixed_bytes, n_fixed, n_rotating, max_layer_bytes,
+                    global_tensor_bytes[DS4_LLAMA_RESIDENCY_GLOBAL_TOKEN_EMBD],
+                    global_tensor_bytes[DS4_LLAMA_RESIDENCY_GLOBAL_OUTPUT_NORM],
+                    global_tensor_bytes[DS4_LLAMA_RESIDENCY_GLOBAL_OUTPUT])) {
+                fprintf(stderr, "ds4: unable to allocate Llama layer residency arena\n");
+                ds4_llama_gpu_graph_free(&s->llama_gpu);
+                free(s);
+                return 1;
+            }
+            uint64_t global_offsets[DS4_LLAMA_RESIDENCY_GLOBAL_KINDS];
+            for (uint32_t k = 0; k < DS4_LLAMA_RESIDENCY_GLOBAL_KINDS; k++) {
+                global_offsets[k] = global_weights[k]->abs_offset;
+            }
+            if (!ds4_llama_residency_bind_globals(
+                    e->model.map, e->model.size, global_offsets,
+                    global_tensor_bytes)) {
+                fprintf(stderr, "ds4: unable to upload Llama global residency tensors\n");
+                ds4_llama_gpu_graph_free(&s->llama_gpu);
+                free(s);
+                return 1;
+            }
+            s->llama_gpu.n_fixed = n_fixed;
+            s->llama_gpu.n_rotating = n_rotating;
+            fprintf(stderr,
+                    "ds4: Llama residency: %u/%u layers fixed-resident (%.2f GiB), %u rotating "
+                    "slots (%.2f GiB each), globals %.2f GiB, %.2f GiB free before allocation\n",
+                    n_fixed, (uint32_t)DS4_N_LAYER, (double)fixed_bytes / 1073741824.0,
+                    n_rotating, (double)max_layer_bytes / 1073741824.0,
+                    (double)global_bytes / 1073741824.0,
+                    (double)free_now / 1073741824.0);
+        }
+        s->prefill_cap = (uint32_t)ctx_size;
+        s->logits = xmalloc((size_t)DS4_N_VOCAB * sizeof(s->logits[0]));
+        s->sample_probs = xmalloc((size_t)DS4_N_VOCAB * sizeof(s->sample_probs[0]));
+        *out = s;
+        return 0;
+    }
     if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_GLM_DSA) {
         const uint32_t normal_layers = glm_graph_normal_layer_count();
         uint32_t layer_start = 0;
@@ -57757,10 +58866,13 @@ void ds4_session_free(ds4_session *s) {
     if (ds4_session_is_cpu(s)) {
         kv_cache_free(&s->cpu_cache);
         cpu_decode_scratch_free(&s->cpu_scratch);
+        ds4_llama_cpu_state_free(&s->llama_cpu);
     }
 #ifndef DS4_NO_GPU
     else {
-        if (ds4_session_is_glm(s)) {
+        if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_LLAMA) {
+            ds4_llama_gpu_graph_free(&s->llama_gpu);
+        } else if (ds4_session_is_glm(s)) {
             glm_graph_free(&s->glm_graph);
         } else {
             metal_graph_free(&s->graph);
@@ -58702,6 +59814,34 @@ static void ds4_session_note_prefill_progress(void *ud, const char *event, int c
  */
 static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, char *err, size_t errlen);
 
+static int ds4_session_sync_llama_cpu(ds4_session *s, const ds4_tokens *prompt,
+                                      char *err, size_t errlen) {
+    int start = 0;
+    if (s->checkpoint_valid && prompt->len >= s->checkpoint.len &&
+        ds4_tokens_starts_with(prompt, &s->checkpoint)) {
+        start = s->checkpoint.len;
+    } else {
+        session_cpu_reset_cache(s);
+        s->checkpoint.len = 0;
+        s->checkpoint_valid = false;
+    }
+    for (int i = start; i < prompt->len; i++) {
+        if (ds4_session_cancelled(s)) {
+            snprintf(err, errlen, "interrupted");
+            s->checkpoint_valid = true;
+            return DS4_SESSION_SYNC_INTERRUPTED;
+        }
+        ds4_llama_forward_cpu(s->logits, &s->engine->model,
+                              &s->engine->weights, &s->llama_cpu,
+                              prompt->v[i], (uint32_t)i);
+        token_vec_push(&s->checkpoint, prompt->v[i]);
+        if (s->progress) s->progress(s->progress_ud, "prefill_chunk", i + 1, prompt->len);
+    }
+    s->checkpoint_valid = true;
+    s->mtp_draft_valid = false;
+    return 0;
+}
+
 /* Under tensor parallelism the leader mirrors every public sync/eval to the
  * worker before doing the work itself, so both engines execute the same
  * graph sequence and the per-layer gates pair up.  The worker acks a sync
@@ -58796,6 +59936,9 @@ static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, c
     }
     if (ds4_session_is_cpu(s)) {
         ds4_engine *e = s->engine;
+        if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_LLAMA) {
+            return ds4_session_sync_llama_cpu(s, prompt, err, errlen);
+        }
         if (s->checkpoint_valid &&
             prompt->len >= s->checkpoint.len &&
             ds4_tokens_starts_with(prompt, &s->checkpoint))
@@ -58854,6 +59997,9 @@ static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, c
     ds4_engine *e = s->engine;
     const char *backend_name = ds4_backend_name(e->backend);
     (void)backend_name; (void)e;
+    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_LLAMA) {
+        return ds4_session_sync_llama_gpu(s, prompt, err, errlen);
+    }
     if (ds4_session_is_glm(s)) {
         /* Debug: truncate the prompt so the dumped prefill logits line up
          * with the CPU first-token reference (DS4_GLM_LOGIT_DUMP). */
@@ -60422,6 +61568,19 @@ static int ds4_session_eval_internal(ds4_session *s, int token, bool probe_mtp,
     }
     if (ds4_session_is_cpu(s)) {
         ds4_engine *e = s->engine;
+        if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_LLAMA) {
+            if (!s->checkpoint_valid || s->checkpoint.len >= s->ctx_size) {
+                snprintf(err, errlen, "Llama decode requires a live context with room");
+                return 1;
+            }
+            ds4_llama_forward_cpu(s->logits, &e->model, &e->weights,
+                                  &s->llama_cpu, token,
+                                  (uint32_t)s->checkpoint.len);
+            token_vec_push(&s->checkpoint, token);
+            s->checkpoint_valid = true;
+            s->mtp_draft_valid = false;
+            return 0;
+        }
         forward_token_raw_swa_cpu_decode_scratch(s->logits,
                                                  &e->model,
                                                  &e->weights,
@@ -60447,6 +61606,22 @@ static int ds4_session_eval_internal(ds4_session *s, int token, bool probe_mtp,
     return 1;
 #else
     ds4_engine *e = s->engine;
+    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_LLAMA) {
+        if (!s->llama_gpu.ready || !s->checkpoint_valid ||
+            s->checkpoint.len >= s->ctx_size ||
+            !ds4_llama_gpu_forward_token(s, token,
+                                         (uint32_t)s->checkpoint.len)) {
+            if (errlen) snprintf(err, errlen, "%s Llama decode failed",
+                                 ds4_backend_name(e->backend));
+            s->checkpoint_valid = false;
+            return 1;
+        }
+        token_vec_push(&s->checkpoint, token);
+        s->checkpoint_valid = true;
+        s->mtp_draft_valid = false;
+        (void)probe_mtp;
+        return 0;
+    }
     if (ds4_session_is_glm(s)) {
         /* TP worker under GLM MTP: run the full speculative cycle off the
          * mirrored EVAL frame so drafts, verify batches, and gate traffic
