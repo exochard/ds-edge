@@ -114,6 +114,8 @@ static int g_model_direct_fd = -1;
 static uint64_t g_model_direct_align = 1;
 static uint64_t g_model_file_size;
 static int g_model_cache_full;
+static uint64_t g_model_default_cache_limit;
+static int g_model_default_cache_limit_computed;
 static cudaStream_t g_model_prefetch_stream;
 static cudaStream_t g_model_upload_stream;
 static int g_cublas_ready;
@@ -758,6 +760,19 @@ static const char *cuda_model_range_ptr(const void *model_map, uint64_t offset, 
     if (getenv("DS4_CUDA_NO_FD_CACHE") == NULL) {
         const char *fd_ptr = cuda_model_range_ptr_from_fd(model_map, offset, bytes, what);
         if (fd_ptr) return fd_ptr;
+    }
+
+    /* SSD streaming owns the only bounded upload path.  Do not fall through
+     * to page-registering arbitrary mmap ranges or allocating an uncapped
+     * one-off device copy after that cache refuses a range: both paths can
+     * defeat the streaming memory budget under sustained layer traffic. */
+    if (g_ssd_streaming_mode) {
+        if (getenv("DS4_CUDA_WEIGHT_CACHE_VERBOSE")) {
+            fprintf(stderr,
+                    "ds4: CUDA SSD streaming has no bounded device range for %s\n",
+                    what ? what : "weights");
+        }
+        return NULL;
     }
 
     cudaError_t err = cudaSuccess;
@@ -2324,14 +2339,33 @@ static uint64_t cuda_model_cache_limit_bytes(void) {
      * lazily -- by construction this runs after the session's own graph
      * buffers are already allocated -- and leave real headroom instead of
      * trying to spend every free byte on the weight cache. */
-    static uint64_t default_limit = 0;
-    static int default_computed = 0;
-    if (!default_computed) {
-        default_computed = 1;
+    if (!g_model_default_cache_limit_computed) {
+        g_model_default_cache_limit_computed = 1;
         const uint64_t free_now = ds4_gpu_tier_free_vram(0);
-        if (free_now > 0) default_limit = (free_now / 100ull) * 92ull;
+        if (free_now > 0) {
+            const uint64_t ceiling = (free_now / 100ull) * 92ull;
+            const uint64_t guard_pct = (free_now / 100ull) * 8ull;
+            const uint64_t guard_min = 1536ull * 1024ull * 1024ull;
+            const uint64_t guard = guard_pct > guard_min ? guard_pct : guard_min;
+            g_model_default_cache_limit = ceiling > guard ? ceiling - guard : 0;
+            if (getenv("DS4_CUDA_WEIGHT_CACHE_VERBOSE")) {
+                fprintf(stderr,
+                        "ds4: CUDA generic weight cache budget free=%.2f GiB "
+                        "ceiling=%.2f GiB guard=%.2f GiB limit=%.2f GiB\n",
+                        (double)free_now / 1073741824.0,
+                        (double)ceiling / 1073741824.0,
+                        (double)guard / 1073741824.0,
+                        (double)g_model_default_cache_limit / 1073741824.0);
+            }
+        }
     }
-    return default_limit > 0 ? default_limit : UINT64_MAX;
+    return g_model_default_cache_limit > 0 ? g_model_default_cache_limit :
+        (g_ssd_streaming_mode ? 0 : UINT64_MAX);
+}
+
+static void cuda_model_cache_limit_reset(void) {
+    g_model_default_cache_limit = 0;
+    g_model_default_cache_limit_computed = 0;
 }
 
 static uint64_t cuda_model_arena_chunk_bytes(uint64_t need) {
@@ -2979,6 +3013,7 @@ extern "C" void ds4_gpu_cleanup(void) {
     g_model_direct_align = 1;
     g_model_file_size = 0;
     g_model_cache_full = 0;
+    cuda_model_cache_limit_reset();
     if (g_model_prefetch_stream) {
         (void)cudaStreamDestroy(g_model_prefetch_stream);
         g_model_prefetch_stream = NULL;
@@ -3826,6 +3861,7 @@ extern "C" int ds4_gpu_set_model_map(const void *model_map, uint64_t model_size)
     g_model_range_mapping_supported = 1;
     g_model_hmm_direct = 0;
     g_model_cache_full = 0;
+    cuda_model_cache_limit_reset();
     if (g_model_fd >= 0 && g_model_fd_host_base == NULL) {
         g_model_fd_host_base = model_map;
     }
@@ -3940,6 +3976,7 @@ extern "C" int ds4_gpu_register_model_map_no_copy(const void *model_map, uint64_
     g_model_range_mapping_supported = 1;
     g_model_hmm_direct = 0;
     g_model_cache_full = 0;
+    cuda_model_cache_limit_reset();
     if (g_model_fd >= 0 && g_model_fd_host_base == NULL) {
         g_model_fd_host_base = model_map;
     }
@@ -11956,6 +11993,22 @@ __device__ static float softplus_dev(float x) {
     return log1pf(expf(x));
 }
 
+/* A non-finite router logit must not turn the fixed-size top-k result into
+ * an invalid expert id. Treat it as the worst score and keep the selection
+ * total-ordered; the routed path can then fail or degrade deterministically
+ * instead of indexing a tensor with -1. */
+__device__ __forceinline__ static float router_prob_dev(float logit) {
+    const float p = sqrtf(softplus_dev(logit));
+    return isfinite(p) ? p : 0.0f;
+}
+
+__device__ __forceinline__ static float router_bias_dev(
+        const float *bias, int has_bias, int index) {
+    if (!has_bias) return 0.0f;
+    const float value = bias[index];
+    return isfinite(value) ? value : 0.0f;
+}
+
 __global__ static void router_select_kernel(
         int32_t *selected,
         float *weights,
@@ -11976,7 +12029,7 @@ __global__ static void router_select_kernel(
     int32_t *sel = selected + (uint64_t)t * 6;
     float *w = weights + (uint64_t)t * 6;
 
-    for (int i = 0; i < 256; i++) prob[i] = sqrtf(softplus_dev(log[i]));
+    for (int i = 0; i < 256; i++) prob[i] = router_prob_dev(log[i]);
 
     if (hash_mode) {
         int32_t tok = tokens ? tokens[t] : token_scalar;
@@ -11986,9 +12039,10 @@ __global__ static void router_select_kernel(
     } else {
         for (int i = 0; i < 6; i++) sel[i] = -1;
         for (int i = 0; i < 256; i++) {
-            float score = prob[i] + (has_bias ? bias[i] : 0.0f);
+            float score = prob[i] + router_bias_dev(bias, has_bias, i);
             for (int j = 0; j < 6; j++) {
-                if (sel[j] < 0 || score > prob[sel[j]] + (has_bias ? bias[sel[j]] : 0.0f)) {
+                if (sel[j] < 0 || score > prob[sel[j]] +
+                                      router_bias_dev(bias, has_bias, sel[j])) {
                     for (int k = 5; k > j; k--) sel[k] = sel[k - 1];
                     sel[j] = i;
                     break;
@@ -12030,7 +12084,7 @@ __global__ static void router_select_parallel_kernel(
     float *w = weights + (uint64_t)t * 6;
     __shared__ float sprob[256];
 
-    const float p = sqrtf(softplus_dev(log[i]));
+    const float p = router_prob_dev(log[i]);
     sprob[i] = p;
     prob[i] = p;
     __syncthreads();
@@ -12044,9 +12098,10 @@ __global__ static void router_select_parallel_kernel(
     } else {
         for (int j = 0; j < 6; j++) sel[j] = -1;
         for (int e = 0; e < 256; e++) {
-            float score = sprob[e] + (has_bias ? bias[e] : 0.0f);
+            float score = sprob[e] + router_bias_dev(bias, has_bias, e);
             for (int j = 0; j < 6; j++) {
-                if (sel[j] < 0 || score > sprob[sel[j]] + (has_bias ? bias[sel[j]] : 0.0f)) {
+                if (sel[j] < 0 || score > sprob[sel[j]] +
+                                      router_bias_dev(bias, has_bias, sel[j])) {
                     for (int k = 5; k > j; k--) sel[k] = sel[k - 1];
                     sel[j] = e;
                     break;
@@ -12099,9 +12154,9 @@ __global__ static void router_select_warp_topk_kernel(
     #pragma unroll
     for (uint32_t j = 0; j < 8u; j++) {
         const uint32_t e = lane + j * 32u;
-        const float p = sqrtf(softplus_dev(log[e]));
+        const float p = router_prob_dev(log[e]);
         local_prob[j] = p;
-        local_score[j] = p + (has_bias ? bias[e] : 0.0f);
+        local_score[j] = p + router_bias_dev(bias, has_bias, e);
         sprob[row_in_block][e] = p;
         prob[e] = p;
     }
