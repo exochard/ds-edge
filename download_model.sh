@@ -5,6 +5,7 @@ GLM_UNSLOTH_REPO="unsloth/GLM-5.2-GGUF"
 GLM_ANTIREZ_REPO="antirez/GLM-5.2-GGUF"
 REPO="antirez/deepseek-v4-gguf"
 DS4F_Q2_FILE="DeepSeek-V4-Flash-IQ2XXS-w2Q2K-AProjQ8-SExpQ8-OutQ8-chat-v2-imatrix-0731.gguf"
+DS4F_Q2_SHA256="ca22ae2f838e14077c22bc1c1417b71b45b5e5a3687bd96c2ac6e17fdb6261c0"
 DS4F_Q4_FILE="DeepSeek-V4-Flash-Q4KExperts-F16HC-F16Compressor-F16Indexer-Q8Attn-Q8Shared-Q8Out-chat-v2-imatrix-0731.gguf"
 DS4F_MXFP4_FILE="DeepSeek-V4-Flash-MXFP4Experts-F16HC-F16Compressor-F16Indexer-Q8Attn-Q8Shared-Q8Out-chat-v2-mxfp4-0731.gguf"
 DS4F_Q2_Q4_FILE="DeepSeek-V4-Flash-Layers37-42Q4KExperts-OtherExpertLayersIQ2XXSGateUp-Q2KDown-AProjQ8-SExpQ8-OutQ8-chat-v2-imatrix-fixed-0731.gguf"
@@ -226,6 +227,48 @@ needs_hf_download() {
     esac
 }
 
+expected_sha256() {
+    case "$1" in
+        "$DS4F_Q2_FILE") printf '%s\n' "$DS4F_Q2_SHA256" ;;
+    esac
+}
+
+sha256_file() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1" | awk '{print $1}'
+        return
+    fi
+    if command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "$1" | awk '{print $1}'
+        return
+    fi
+    if command -v openssl >/dev/null 2>&1; then
+        openssl dgst -sha256 -r "$1" | awk '{print $1}'
+        return
+    fi
+    echo "No SHA-256 implementation found (need sha256sum, shasum, or openssl)." >&2
+    return 1
+}
+
+verify_download() {
+    file=$1
+    path=$2
+    expected=$(expected_sha256 "$file")
+    if [ -z "$expected" ]; then
+        return 0
+    fi
+
+    actual=$(sha256_file "$path") || exit 1
+    if [ "$actual" != "$expected" ]; then
+        echo "Integrity check failed for $path" >&2
+        echo "  expected SHA-256: $expected" >&2
+        echo "  actual SHA-256:   $actual" >&2
+        echo "Move the invalid file aside, then run the download again." >&2
+        exit 1
+    fi
+    echo "Verified SHA-256 for $file"
+}
+
 find_hf_command() {
     if command -v hf >/dev/null 2>&1; then
         printf '%s\n' hf
@@ -259,6 +302,7 @@ download_one_hf() {
 
     if [ -s "$out" ]; then
         echo "Already downloaded: $out"
+        verify_download "$file" "$out"
         return
     fi
 
@@ -297,6 +341,7 @@ download_one_hf() {
         echo "Hugging Face download finished but expected file is missing: $out" >&2
         exit 1
     fi
+    verify_download "$file" "$out"
 }
 
 download_one() {
@@ -322,6 +367,7 @@ download_one() {
 
     if [ -s "$out" ]; then
         echo "Already downloaded: $out"
+        verify_download "$file" "$out"
         return
     fi
 
@@ -336,6 +382,7 @@ download_one() {
     fi
 
     mv "$part" "$out"
+    verify_download "$file" "$out"
 }
 
 if [ -n "$MODEL_FILES" ]; then
