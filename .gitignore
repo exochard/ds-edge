@@ -9,6 +9,8 @@
 /ds4_test
 /ds4flash.gguf
 /TODO.md
+/HANDOFF.md
+/.handoff/
 /gguf/
 /core
 /core.*
@@ -39,3 +41,7 @@ __pycache__/
 /misc/
 .*.swp
 .DS_Store
+/BENCHMARKS.md
+/BENCHMARKS.csv
+/PLAN.md
+/speed-bench/rtx_4060_ti_16gb.csv
