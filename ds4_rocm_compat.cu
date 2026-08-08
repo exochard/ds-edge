@@ -16,6 +16,13 @@ static int rocm_tier_valid(int tier) {
     return tier == 0 && g_n_gpus == 1;
 }
 
+/* Streamed-weight epoch maintenance is CUDA-only; the ROCm streaming path
+ * keeps its own bounded caches and never defers an eviction. */
+extern "C" int ds4_gpu_streaming_epoch_boundary(void) { return 1; }
+
+/* The parkable persistent routed-expert arena is CUDA-only. */
+extern "C" void ds4_gpu_stream_expert_cache_park_persistent(void) {}
+
 /* Decode-island graph capture is CUDA-only for now; ROCm decodes eagerly. */
 extern "C" int ds4_gpu_decode_graphs_supported(void) { return 0; }
 extern "C" int ds4_gpu_decode_graph_begin(const ds4_decode_graph_key *key) { (void)key; return -1; }

@@ -154,6 +154,11 @@ void ds4_gpu_release_zero_prefix_prefill_mask_cache(void);
 void ds4_gpu_set_streaming_expert_cache_budget(uint32_t experts);
 void ds4_gpu_set_streaming_expert_cache_expert_bytes(uint64_t bytes);
 uint64_t ds4_gpu_recommended_working_set_size(void);
+/* CUDA SSD streaming: at a layer boundary, reclaim transient overflow weight
+ * buffers and apply a deferred generic-weight epoch eviction. Callers must
+ * hold no resolved weight pointer across the call. Returns 0 only when the
+ * boundary synchronize fails. No-op (returns 1) on other backends. */
+int ds4_gpu_streaming_epoch_boundary(void);
 uint32_t ds4_gpu_stream_expert_cache_configured_count(void);
 uint32_t ds4_gpu_stream_expert_cache_current_count(void);
 typedef struct ds4_gpu_stream_expert_table {
@@ -171,6 +176,12 @@ typedef struct ds4_gpu_stream_expert_table {
  * cache itself is intentionally kept warm across sessions. */
 void ds4_gpu_stream_expert_cache_reset_route_hotness(void);
 void ds4_gpu_stream_expert_cache_release_resident(void);
+/* Park only the persistent routed-expert arena (statistics fold into the
+ * process totals; compact streaming continues to work). Called by the
+ * graph runtime before it reallocates the multi-GiB batch prefill
+ * workspace: on a co-fit VRAM budget both cannot be live. No-op on
+ * backends without the CUDA persistent cache. */
+void ds4_gpu_stream_expert_cache_park_persistent(void);
 uint32_t ds4_gpu_stream_expert_cache_budget_for_expert_size(
         uint64_t gate_expert_bytes,
         uint64_t down_expert_bytes);
