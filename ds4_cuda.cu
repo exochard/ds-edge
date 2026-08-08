@@ -127,6 +127,7 @@ static int g_xdev_force_cuda_peer;
 static int g_xdev_force_host_bounce;
 static int g_cuda_disable_qkv_rms_fused;
 static int g_cuda_no_window_attention;
+static int g_cuda_attn_tokentile;
 static int g_cuda_decode_heads8_online;
 static int g_cuda_decode_score4;
 static int g_cuda_decode_score8;
@@ -313,6 +314,7 @@ static void cuda_xdev_env_refresh(void) {
 static void cuda_decode_dispatch_env_refresh(void) {
     g_cuda_disable_qkv_rms_fused = getenv("DS4_CUDA_DISABLE_QKV_RMS_FUSED") != NULL;
     g_cuda_no_window_attention = getenv("DS4_CUDA_NO_WINDOW_ATTENTION") != NULL;
+    g_cuda_attn_tokentile = getenv("DS4_CUDA_ATTN_TOKENTILE") != NULL;
     g_cuda_decode_heads8_online = getenv("DS4_CUDA_DECODE_HEADS8_ONLINE") != NULL;
     g_cuda_decode_score4 = getenv("DS4_CUDA_DECODE_SCORE4") != NULL;
     g_cuda_decode_score8 = getenv("DS4_CUDA_DECODE_SCORE8") != NULL;
@@ -17744,7 +17746,7 @@ static int attention_decode_batch_launch(
     const float *sinks = (const float *)cuda_resolve_weight_ptr(
             model_map, sinks_offset, (uint64_t)n_head * sizeof(float), logical_tier, "attn_sinks");
     if (!sinks) return 0;
-    if (g_n_gpus == 1 && !use_comp_mask &&
+    if (g_cuda_attn_tokentile && g_n_gpus == 1 && !use_comp_mask &&
         n_tokens >= 128u && head_dim == kTTHeadDim && n_head == 64u &&
         window == kTTRawWindow && ratio != 0u && n_comp <= 32768u &&
         n_raw >= n_tokens &&
@@ -18035,7 +18037,8 @@ extern "C" int ds4_gpu_attention_indexed_mixed_batch_heads_tensor(
             model_map, sinks_offset, (uint64_t)n_head * sizeof(float), logical_tier, "attn_sinks");
     if (!sinks) return 0;
     const int32_t *topk_ptr = (const int32_t *)topk->ptr;
-    if (g_n_gpus == 1 && n_tokens >= 128u && head_dim == kTTHeadDim &&
+    if (g_cuda_attn_tokentile && g_n_gpus == 1 && n_tokens >= 128u &&
+        head_dim == kTTHeadDim &&
         n_head == 64u && top_k == 512u && window == kTTRawWindow &&
         ratio != 0u && n_comp <= 32768u &&
         n_raw >= n_tokens &&
@@ -18247,7 +18250,8 @@ static int attention_prefill_mixed_launch(
     const float *sinks = (const float *)cuda_resolve_weight_ptr(
             model_map, sinks_offset, (uint64_t)n_head * sizeof(float), logical_tier, "attn_sinks");
     if (!sinks) return 0;
-    if (!use_comp_mask && g_n_gpus == 1 && n_tokens >= 128u &&
+    if (!use_comp_mask && g_cuda_attn_tokentile && g_n_gpus == 1 &&
+        n_tokens >= 128u &&
         head_dim == kTTHeadDim && n_head == 64u &&
         window == kTTRawWindow && ratio != 0u && n_comp <= 32768u &&
         !g_cuda_no_window_attention && ds4_cuda_attn_tokentile_arch_ok()) {
