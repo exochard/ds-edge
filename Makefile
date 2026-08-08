@@ -430,15 +430,15 @@ endif
 test: ds4_test ds4_agent_test ds4-eval q4k-dot-test mxfp4-dot-test \
 	tests/test_layer_pack tests/test_engine_mgpu_placement tests/test_gpu_args \
 	$(SAMPLING_TEST) ds4 ds4-server ds4-bench ds4-agent
-	./ds4-eval --self-test-extractors
-	./ds4_agent_test
-	./ds4_test
-	./tests/test_layer_pack
-	./tests/test_engine_mgpu_placement
-	./tests/test_gpu_args
-	./tests/test_gpu_args_cli.sh
+	python3 tools/record_test.py --name eval-self-test -- ./ds4-eval --self-test-extractors
+	python3 tools/record_test.py --name agent-test -- ./ds4_agent_test
+	python3 tools/record_test.py --name ds4-test -- ./ds4_test
+	python3 tools/record_test.py --name layer-pack -- ./tests/test_layer_pack
+	python3 tools/record_test.py --name engine-mgpu-placement -- ./tests/test_engine_mgpu_placement
+	python3 tools/record_test.py --name gpu-args -- ./tests/test_gpu_args
+	python3 tools/record_test.py --name gpu-args-cli -- ./tests/test_gpu_args_cli.sh
 ifneq ($(UNAME_S),Darwin)
-	./tests/test_sampling
+	python3 tools/record_test.py --name sampling -- ./tests/test_sampling
 endif
 
 dspark-acceptance: ds4
@@ -468,11 +468,11 @@ mtp-verify-depth: ds4_test
 
 q4k-dot-test: tests/test_q4k_dot.c
 	$(CC) -O2 -Wall -Wextra -std=c99 -o tests/test_q4k_dot tests/test_q4k_dot.c -lm -pthread
-	./tests/test_q4k_dot
+	python3 tools/record_test.py --name q4k-dot -- ./tests/test_q4k_dot
 
 mxfp4-dot-test: tests/test_mxfp4_dot.c
 	$(CC) -O2 -Wall -Wextra -std=c99 -o tests/test_mxfp4_dot tests/test_mxfp4_dot.c -lm
-	./tests/test_mxfp4_dot
+	python3 tools/record_test.py --name mxfp4-dot -- ./tests/test_mxfp4_dot
 
 clean:
 	rm -f ds4 ds4-server ds4-bench ds4-eval ds4-agent ds4_cpu ds4_native ds4_server_test ds4_test ds4_agent_test gguf-tools/quality-testing/score_official gguf-tools/quality-testing/score_official.o tests/test_q4k_dot tests/test_mxfp4_dot tests/test_mxfp4_metal tests/test_mxfp4_cuda tests/test_metal_session_batch tests/test_llama_layout tests/test_gpu_xdev tests/test_gpu_model_cache tests/test_gpu_lookup_cache_strict tests/test_engine_mgpu_refusal tests/test_engine_mgpu_runtime tests/test_engine_correctness tests/test_sampling tests/test_cuda_session_batch tests/test_cuda_mixed_batch tests/*.o *.o tests/cuda_long_context_smoke tests/cuda_long_context_smoke.o

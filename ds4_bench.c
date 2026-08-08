@@ -51,6 +51,7 @@ typedef struct {
     double step_mul;
     const char *dump_frontier_logits_dir;
     ds4_dist_options dist;
+    bool csv_append;
     bool warm_weights;
     bool quality;
     bool ssd_streaming;
@@ -59,6 +60,17 @@ typedef struct {
     bool cuda_tensor_parallel;
     bool show_output;
 } bench_config;
+
+typedef struct {
+    FILE *csv;
+    FILE *md;
+} benchmark_ledger;
+
+static const char benchmark_ledger_csv_header[] =
+    "run_id,timestamp,kind,name,commit,model,backend,quality,ssd_streaming,"
+    "ctx_tokens,prefill_tokens,prefill_tps,gen_tokens,gen_tps,gen_first_ms,"
+    "gen_steady_tokens,gen_steady_tps,kvcache_bytes,status,elapsed_seconds,"
+    "command,notes\n";
 
 static double bench_now_sec(void) {
     struct timespec ts;
@@ -256,6 +268,9 @@ static bench_config parse_options(int argc, char **argv) {
             c.gen_tokens = parse_nonnegative_int(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--csv")) {
             c.csv_path = need_arg(&i, argc, argv, arg);
+        } else if (!strcmp(arg, "--csv-append")) {
+            c.csv_path = need_arg(&i, argc, argv, arg);
+            c.csv_append = true;
         } else if (!strcmp(arg, "--dump-frontier-logits-dir")) {
             c.dump_frontier_logits_dir = need_arg(&i, argc, argv, arg);
         } else if (!strcmp(arg, "--expert-profile")) {
@@ -392,6 +407,206 @@ static void json_write_string(FILE *fp, const char *s) {
         }
     }
     fputc('"', fp);
+}
+
+static void csv_write_field(FILE *fp, const char *s) {
+    fputc('"', fp);
+    if (s) {
+        for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+            if (*p == '"') fputc('"', fp);
+            fputc((char)*p, fp);
+        }
+    }
+    fputc('"', fp);
+}
+
+static void benchmark_run_id(char out[32]) {
+    const time_t now = time(NULL);
+    struct tm utc;
+    if (gmtime_r(&now, &utc) == NULL ||
+        strftime(out, 32, "%Y%m%dT%H%M%SZ", &utc) == 0) {
+        snprintf(out, 32, "unknown");
+    }
+}
+
+static int benchmark_csv_prepare(FILE *out, bool append) {
+    static const char header[] =
+        "run_id,model,backend,quality,ssd_streaming,ctx_tokens,prefill_tokens,"
+        "prefill_tps,gen_tokens,gen_tps,gen_first_ms,gen_steady_tokens,"
+        "gen_steady_tps,kvcache_bytes\n";
+    if (!append) {
+        fputs(header, out);
+        return ferror(out) ? 0 : 1;
+    }
+
+    if (fseek(out, 0, SEEK_END) != 0) return 0;
+    const long end = ftell(out);
+    if (end < 0) return 0;
+    if (end == 0) {
+        fputs(header, out);
+        return ferror(out) ? 0 : 1;
+    }
+
+    if (fseek(out, 0, SEEK_SET) != 0) return 0;
+    char existing[256];
+    if (!fgets(existing, sizeof(existing), out) ||
+        strncmp(existing, header, strlen("run_id,model,backend,quality")) != 0) {
+        fprintf(stderr,
+                "ds4-bench: refusing to append to a CSV with an old or incompatible header; "
+                "choose a new file or run without --csv-append\n");
+        return 0;
+    }
+    if (fseek(out, 0, SEEK_END) != 0) return 0;
+    return 1;
+}
+
+static int benchmark_ledger_open(benchmark_ledger *ledger,
+                                 const char *run_id,
+                                 const bench_config *cfg) {
+    const char *dir = getenv("DS4_BENCHMARK_LEDGER_DIR");
+    if (!dir || !dir[0]) dir = ".";
+    char csv_path[PATH_MAX];
+    char md_path[PATH_MAX];
+    const int csv_len = snprintf(csv_path, sizeof(csv_path),
+                                 "%s/BENCHMARKS.csv", dir);
+    const int md_len = snprintf(md_path, sizeof(md_path),
+                                "%s/BENCHMARKS.md", dir);
+    if (csv_len <= 0 || (size_t)csv_len >= sizeof(csv_path) ||
+        md_len <= 0 || (size_t)md_len >= sizeof(md_path)) {
+        fprintf(stderr, "ds4-bench: benchmark ledger path is too long\n");
+        return 0;
+    }
+
+    ledger->csv = fopen(csv_path, "a+");
+    if (!ledger->csv) {
+        fprintf(stderr, "ds4-bench: failed to open %s: %s\n",
+                csv_path, strerror(errno));
+        return 0;
+    }
+    if (fseek(ledger->csv, 0, SEEK_END) != 0) goto fail;
+    const long end = ftell(ledger->csv);
+    if (end < 0) goto fail;
+    if (end == 0) {
+        fputs(benchmark_ledger_csv_header, ledger->csv);
+    } else {
+        if (fseek(ledger->csv, 0, SEEK_SET) != 0) goto fail;
+        char existing[256];
+        if (!fgets(existing, sizeof(existing), ledger->csv) ||
+            strcmp(existing, benchmark_ledger_csv_header) != 0) {
+            fprintf(stderr,
+                    "ds4-bench: %s has an incompatible header\n", csv_path);
+            goto fail;
+        }
+        if (fseek(ledger->csv, 0, SEEK_END) != 0) goto fail;
+    }
+    fflush(ledger->csv);
+
+    ledger->md = fopen(md_path, "a");
+    if (!ledger->md) {
+        fprintf(stderr, "ds4-bench: failed to open %s: %s\n",
+                md_path, strerror(errno));
+        goto fail;
+    }
+    fprintf(ledger->md,
+            "\n## Automatic ds4-bench run %s\n\n"
+            "- model: %s\n"
+            "- backend: %s\n"
+            "- quality mode: %s\n"
+            "- SSD streaming: %s\n"
+            "- context sweep: %d to %d\n\n"
+            "| Context | Prefill t/s | Generation t/s | Generated tokens | KV bytes |\n"
+            "| ---: | ---: | ---: | ---: | ---: |\n",
+            run_id,
+            cfg->model_path,
+            ds4_backend_name(cfg->backend),
+            cfg->quality ? "on" : "off",
+            cfg->ssd_streaming ? "on" : "off",
+            cfg->ctx_start,
+            cfg->ctx_max);
+    fflush(ledger->md);
+    return 1;
+
+fail:
+    if (ledger->md) {
+        fclose(ledger->md);
+        ledger->md = NULL;
+    }
+    fclose(ledger->csv);
+    ledger->csv = NULL;
+    return 0;
+}
+
+static void benchmark_ledger_finish(benchmark_ledger *ledger, int rc) {
+    if (ledger->md) {
+        fprintf(ledger->md, "\nStatus: %s.\n", rc == 0 ? "completed" : "failed");
+        fclose(ledger->md);
+        ledger->md = NULL;
+    }
+    if (ledger->csv) {
+        fclose(ledger->csv);
+        ledger->csv = NULL;
+    }
+}
+
+static void benchmark_write_row(FILE *fp,
+                                const char *run_id,
+                                const bench_config *cfg,
+                                int frontier,
+                                int prefill_tokens,
+                                double prefill_tps,
+                                int gen_done,
+                                double gen_tps,
+                                double gen_first_ms,
+                                int gen_steady_tokens,
+                                double gen_steady_tps,
+                                uint64_t kvcache_bytes) {
+    csv_write_field(fp, run_id);
+    fputc(',', fp);
+    csv_write_field(fp, cfg->model_path);
+    fputc(',', fp);
+    csv_write_field(fp, ds4_backend_name(cfg->backend));
+    fprintf(fp,
+            ",%d,%d,%d,%d,%.2f,%d,%.2f,%.3f,%d,%.2f,%llu",
+            cfg->quality ? 1 : 0,
+            cfg->ssd_streaming ? 1 : 0,
+            frontier,
+            prefill_tokens,
+            prefill_tps,
+            gen_done,
+            gen_tps,
+            gen_first_ms,
+            gen_steady_tokens,
+            gen_steady_tps,
+            (unsigned long long)kvcache_bytes);
+    fputc('\n', fp);
+}
+
+static void benchmark_ledger_write_row(
+        FILE *fp,
+        const char *run_id,
+        const bench_config *cfg,
+        int frontier,
+        int prefill_tokens,
+        double prefill_tps,
+        int gen_done,
+        double gen_tps,
+        double gen_first_ms,
+        int gen_steady_tokens,
+        double gen_steady_tps,
+        uint64_t kvcache_bytes) {
+    csv_write_field(fp, run_id); fputc(',', fp);
+    csv_write_field(fp, run_id); fputc(',', fp);
+    csv_write_field(fp, "benchmark"); fputc(',', fp);
+    csv_write_field(fp, "ds4-bench"); fputc(',', fp);
+    fputc(',', fp); /* commit is filled by the generic test wrapper */
+    csv_write_field(fp, cfg->model_path); fputc(',', fp);
+    csv_write_field(fp, ds4_backend_name(cfg->backend));
+    fprintf(fp, ",%d,%d,%d,%d,%.2f,%d,%.2f,%.3f,%d,%.2f,%llu",
+            cfg->quality ? 1 : 0, cfg->ssd_streaming ? 1 : 0,
+            frontier, prefill_tokens, prefill_tps, gen_done, gen_tps,
+            gen_first_ms, gen_steady_tokens, gen_steady_tps,
+            (unsigned long long)kvcache_bytes);
+    fputs(",measured,,ds4-bench,\n", fp);
 }
 
 static int write_frontier_logits_json(
@@ -657,9 +872,11 @@ int main(int argc, char **argv) {
     }
     maybe_warn_distributed_step_shape(&cfg, session);
 
+    char run_id[32];
+    benchmark_run_id(run_id);
     FILE *out = stdout;
     if (cfg.csv_path) {
-        out = fopen(cfg.csv_path, "wb");
+        out = fopen(cfg.csv_path, cfg.csv_append ? "a+b" : "wb");
         if (!out) {
             fprintf(stderr, "ds4-bench: failed to open %s: %s\n", cfg.csv_path, strerror(errno));
             ds4_session_free(session);
@@ -668,8 +885,29 @@ int main(int argc, char **argv) {
             return 1;
         }
     }
-    fprintf(out, "ctx_tokens,prefill_tokens,prefill_tps,gen_tokens,gen_tps,gen_first_ms,gen_steady_tokens,gen_steady_tps,kvcache_bytes\n");
+    if (cfg.csv_path && !benchmark_csv_prepare(out, cfg.csv_append)) {
+        fclose(out);
+        ds4_session_free(session);
+        ds4_tokens_free(&prompt);
+        ds4_engine_close(engine);
+        return 1;
+    }
+    if (!cfg.csv_path) {
+        fprintf(out,
+                "run_id,model,backend,quality,ssd_streaming,ctx_tokens,"
+                "prefill_tokens,prefill_tps,gen_tokens,gen_tps,gen_first_ms,"
+                "gen_steady_tokens,gen_steady_tps,kvcache_bytes\n");
+    }
     fflush(out);
+
+    benchmark_ledger ledger = {0};
+    if (!benchmark_ledger_open(&ledger, run_id, &cfg)) {
+        if (out != stdout) fclose(out);
+        ds4_session_free(session);
+        ds4_tokens_free(&prompt);
+        ds4_engine_close(engine);
+        return 1;
+    }
 
     const int eos = ds4_token_eos(engine);
     const bool distributed = cfg.dist.role == DS4_DISTRIBUTED_COORDINATOR;
@@ -796,23 +1034,34 @@ int main(int argc, char **argv) {
 
         const double gen_sec = gen_t1 - gen_t0;
         const int gen_steady_tokens = gen_done > 1 ? gen_done - 1 : 0;
-        fprintf(out,
-                "%d,%d,%.2f,%d,%.2f,%.3f,%d,%.2f,%llu\n",
-                frontier,
-                prefill_tokens,
-                prefill_sec > 0.0 ? (double)prefill_tokens / prefill_sec : 0.0,
-                gen_done,
-                gen_sec > 0.0 ? (double)gen_done / gen_sec : 0.0,
-                gen_first_sec * 1000.0,
-                gen_steady_tokens,
-                gen_steady_sec > 0.0 ? (double)gen_steady_tokens / gen_steady_sec : 0.0,
-                (unsigned long long)(have_snapshot ? snap.len : 0));
+        const double prefill_tps = prefill_sec > 0.0 ?
+            (double)prefill_tokens / prefill_sec : 0.0;
+        const double gen_tps = gen_sec > 0.0 ?
+            (double)gen_done / gen_sec : 0.0;
+        const double gen_first_ms = gen_first_sec * 1000.0;
+        const double gen_steady_tps = gen_steady_sec > 0.0 ?
+            (double)gen_steady_tokens / gen_steady_sec : 0.0;
+        const uint64_t kvcache_bytes = have_snapshot ? snap.len : 0;
+        benchmark_write_row(out, run_id, &cfg, frontier,
+                            prefill_tokens, prefill_tps, gen_done, gen_tps,
+                            gen_first_ms, gen_steady_tokens, gen_steady_tps,
+                            kvcache_bytes);
+        benchmark_ledger_write_row(ledger.csv, run_id, &cfg, frontier,
+                                    prefill_tokens, prefill_tps, gen_done,
+                                    gen_tps, gen_first_ms, gen_steady_tokens,
+                                    gen_steady_tps, kvcache_bytes);
+        fprintf(ledger.md, "| %d | %.2f | %.2f | %d | %llu |\n",
+                frontier, prefill_tps, gen_tps, gen_done,
+                (unsigned long long)kvcache_bytes);
         fflush(out);
+        fflush(ledger.csv);
+        fflush(ledger.md);
 
         previous = frontier;
         if (frontier >= cfg.ctx_max) break;
     }
 
+    benchmark_ledger_finish(&ledger, rc);
     if (out != stdout) fclose(out);
     ds4_session_snapshot_free(&snap);
     ds4_session_free(session);
