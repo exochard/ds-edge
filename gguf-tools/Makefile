@@ -43,10 +43,13 @@ CPPFLAGS ?= -D_GNU_SOURCE
 
 .PHONY: all clean quality-score quality-llama-score
 
-all: deepseek4-quantize
+all: deepseek4-quantize deepseek4-pack-experts
 
 deepseek4-quantize: deepseek4-quantize.c quants.c quants.h
 	$(CC) $(CFLAGS) $(CPPFLAGS) -o $@ deepseek4-quantize.c quants.c -lm -pthread
+
+deepseek4-pack-experts: deepseek4-pack-experts.c ../ds4_expert_pack.c ../ds4_expert_pack.h
+	$(CC) $(filter-out -std=c11,$(CFLAGS)) -std=c99 $(CPPFLAGS) -I.. -o $@ deepseek4-pack-experts.c ../ds4_expert_pack.c -pthread
 
 quality-score:
 	$(MAKE) -C .. $(QUALITY_TARGETS)
@@ -56,4 +59,4 @@ quality-llama-score:
 	$(CXX) $(LLAMA_CPP_CXXFLAGS) -o quality-testing/score_llama quality-testing/score_llama.cpp $(LLAMA_CPP_LDLIBS)
 
 clean:
-	rm -f deepseek4-quantize quality-testing/score_official quality-testing/score_llama
+	rm -f deepseek4-quantize deepseek4-pack-experts quality-testing/score_official quality-testing/score_llama

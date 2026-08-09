@@ -6,6 +6,8 @@ V4 Flash GGUF files for `ds4`.
 The important pieces are:
 
 - `deepseek4-quantize.c`: C HF-safetensors to GGUF quantizer.
+- `deepseek4-pack-experts.c`: C exact-byte routed-expert sidecar packer and
+  verifier for one-read CUDA streaming.
 - `quants.[ch]`: the deliberately small local quantization implementation used
   by the quantizer.  It implements the DS4 output formats we actually ship:
   `q8_0`, `q8_K`, `q4_K`, `q2_K`, and `iq2_xxs`.
@@ -23,6 +25,38 @@ make -C gguf-tools
 The quantizer is plain C and does not link GGML.  GGUF metadata handling,
 safetensors loading, FP4/FP8 dequantization, and the quantizers used by our Q2
 and Q4 recipes live in this directory.
+
+## Pack Routed Experts For Streaming
+
+`deepseek4-pack-experts` creates the optional exact-byte sidecar used by the
+CUDA streaming engine. Each routed `(layer, expert)` becomes one
+4096-byte-aligned `[gate|up|down]` record, replacing three distant source-GGUF
+reads with one direct read. The source model stays authoritative and runs
+unchanged when the sidecar is absent or rejected.
+
+```sh
+make -C gguf-tools deepseek4-pack-experts
+gguf-tools/deepseek4-pack-experts \
+  --model /path/to/model.gguf \
+  --out /path/to/model.gguf.experts.ds4pack.gguf
+```
+
+The packer writes an `.incomplete.<pid>` sibling, verifies every packed span
+against the source, then atomically installs the final file. It needs enough
+free disk for a second copy of the routed-expert tensors, but never holds the
+complete artifact in RAM. Verify an existing artifact without writing:
+
+```sh
+gguf-tools/deepseek4-pack-experts \
+  --model /path/to/model.gguf \
+  --verify-only /path/to/model.gguf.experts.ds4pack.gguf
+```
+
+The CUDA runtime discovers that exact suffix automatically, validates the
+complete source SHA-256, and requires `O_DIRECT` for activation.
+`DS4_CUDA_NO_EXPERT_PACK=1` disables it. Absence, stale source identity,
+malformed metadata, direct-I/O refusal, short reads, or CRC failure leaves the
+existing source-GGUF three-read path in service.
 
 ## Generate An Imatrix
 

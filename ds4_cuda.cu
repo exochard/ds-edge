@@ -28,6 +28,7 @@
 
 #include "cuda/mmq/ds4_mmq.h"
 #include "cuda/mmq/ds4_repack.h"
+#include "ds4_expert_pack.h"
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -120,6 +121,19 @@ static int g_model_direct_fd = -1;
 static uint64_t g_model_direct_align = 1;
 static uint64_t g_model_file_size;
 static int g_model_cache_full;
+static ds4_expert_pack g_expert_pack = {-1, -1};
+static int g_expert_pack_disabled;
+static uint64_t g_expert_pack_reads;
+static uint64_t g_expert_pack_bytes;
+static uint64_t g_expert_pack_fallbacks;
+static uint64_t g_expert_pack_fallback_reads;
+static uint64_t g_expert_pack_fallback_bytes;
+static int g_expert_pack_failed_session;
+static dev_t g_expert_pack_source_dev;
+static ino_t g_expert_pack_source_ino;
+static off_t g_expert_pack_source_size;
+static int g_expert_pack_source_valid;
+static char *g_model_path_hint;
 /* Decode phase is completing the generic first-touch set; arena chunks
  * allocated now are decode-tagged and reclaimed at the prefill switch. */
 static int g_model_decode_phase_active;
@@ -355,6 +369,7 @@ typedef struct {
     uint64_t misses;
     uint64_t evictions;
     uint64_t fill_bytes;
+    int packed;
 } cuda_stream_expert_host_tier;
 
 static cuda_stream_expert_host_tier g_stream_expert_host_tier;
@@ -367,6 +382,53 @@ static uint32_t g_stream_host_peak_slots;
 
 static void cuda_stream_persistent_cache_release(void);
 static void cuda_stream_host_tier_release(void);
+
+static int cuda_expert_pack_active(void) {
+    return !g_expert_pack_disabled && g_expert_pack.fd >= 0 &&
+           g_expert_pack.direct_fd >= 0 && g_expert_pack.entries != NULL;
+}
+
+static uint64_t cuda_stream_io_alignment(void) {
+    uint64_t alignment = g_model_direct_align > 1 ?
+            g_model_direct_align : 1;
+    if (cuda_expert_pack_active() && g_expert_pack.alignment > alignment) {
+        alignment = g_expert_pack.alignment;
+    }
+    return alignment;
+}
+
+static void cuda_expert_pack_disable(const char *reason) {
+    if (!cuda_expert_pack_active()) return;
+    ds4_expert_pack_close(&g_expert_pack);
+    g_expert_pack_disabled = 1;
+    g_expert_pack_failed_session = 1;
+    g_expert_pack_fallbacks++;
+    fprintf(stderr,
+            "ds4: CUDA expert pack disabled%s%s; using source GGUF reads\n",
+            reason ? ": " : "", reason ? reason : "");
+}
+
+static const ds4_expert_pack_entry *cuda_expert_pack_entry(
+        const ds4_gpu_stream_expert_table *table, uint32_t expert) {
+    if (!cuda_expert_pack_active() || !table ||
+        expert >= table->n_total_expert) return NULL;
+    const ds4_expert_pack_entry *entry = ds4_expert_pack_lookup(
+            &g_expert_pack, table->layer, expert);
+    const uint64_t expert_u64 = expert;
+    if (!entry ||
+        entry->gate_source_offset != table->gate_offset +
+                expert_u64 * table->gate_expert_bytes ||
+        entry->up_source_offset != table->up_offset +
+                expert_u64 * table->gate_expert_bytes ||
+        entry->down_source_offset != table->down_offset +
+                expert_u64 * table->down_expert_bytes ||
+        entry->gate_bytes != table->gate_expert_bytes ||
+        entry->up_bytes != table->gate_expert_bytes ||
+        entry->down_bytes != table->down_expert_bytes) {
+        return NULL;
+    }
+    return entry;
+}
 
 static int cuda_stream_selected_cache_uses_persistent_weights(void) {
     const cuda_stream_expert_persistent_cache *cache =
@@ -764,6 +826,9 @@ struct cuda_stream_selected_copy {
     uint64_t    model_size;
     uint64_t    offset;
     uint64_t    bytes;
+    const ds4_expert_pack_entry *packed_entry;
+    char       *up_dst;
+    char       *down_dst;
 };
 
 struct cuda_stream_selected_read_batch {
@@ -2693,8 +2758,14 @@ static int cuda_stream_selected_stage_pool_alloc(uint64_t bytes) {
         (void)cudaGetLastError();
         return 0;
     }
+    const uint64_t alignment = cuda_stream_io_alignment();
+    if (bytes > UINT64_MAX - alignment || bytes + alignment > SIZE_MAX) {
+        cuda_stream_selected_stage_release();
+        return 0;
+    }
     for (size_t i = 0; i < depth; i++) {
-        err = cudaMallocHost(&g_stream_selected_stage_raw[i], (size_t)bytes);
+        err = cudaMallocHost(&g_stream_selected_stage_raw[i],
+                             (size_t)(bytes + alignment));
         if (err != cudaSuccess) {
             fprintf(stderr,
                     "ds4: CUDA streaming selected staging allocation failed: %s\n",
@@ -2704,7 +2775,8 @@ static int cuda_stream_selected_stage_pool_alloc(uint64_t bytes) {
             return 0;
         }
         g_stream_selected_stage[i] = cuda_align_ptr(
-                g_stream_selected_stage_raw[i], g_model_direct_align);
+                g_stream_selected_stage_raw[i],
+                alignment);
         err = cudaEventCreateWithFlags(&g_stream_selected_stage_event[i],
                                        cudaEventDisableTiming);
         if (err != cudaSuccess) {
@@ -2740,12 +2812,23 @@ static void cuda_stream_selected_read_worker(
 
         const cuda_stream_selected_copy &copy = copies[i];
         const char *payload = NULL;
-        const bool ok = cuda_model_stage_read_parallel(
-                g_stream_selected_stage[bi],
-                g_stream_selected_stage_bytes,
-                copy.offset,
-                copy.bytes,
-                &payload) != 0;
+        bool ok;
+        if (copy.packed_entry) {
+            char error[256] = {0};
+            ok = ds4_expert_pack_read_record(
+                    &g_expert_pack, copy.packed_entry,
+                    g_stream_selected_stage[bi],
+                    g_stream_selected_stage_bytes,
+                    error, sizeof(error)) != 0;
+            if (ok) payload = (const char *)g_stream_selected_stage[bi];
+        } else {
+            ok = cuda_model_stage_read_parallel(
+                    g_stream_selected_stage[bi],
+                    g_stream_selected_stage_bytes,
+                    copy.offset,
+                    copy.bytes,
+                    &payload) != 0;
+        }
         std::unique_lock<std::mutex> lock(batch->mutex);
         batch->states[i] = ok ? 1 : 2;
         if (ok) {
@@ -2773,10 +2856,23 @@ static int cuda_stream_selected_copy_blocks_readahead(
 
     const uint64_t chunk = cuda_model_copy_chunk_bytes();
     uint64_t max_copy = 0;
+    int has_packed = 0;
     for (const cuda_stream_selected_copy &copy : copies) {
-        if (!copy.dst || !copy.model_map || copy.bytes == 0 ||
-            copy.bytes > chunk || copy.offset > copy.model_size ||
-            copy.bytes > copy.model_size - copy.offset) {
+        if (copy.packed_entry) {
+            const ds4_expert_pack_entry *entry = copy.packed_entry;
+            if (!cuda_expert_pack_active() || !copy.dst || !copy.up_dst ||
+                !copy.down_dst || copy.bytes == 0 || copy.bytes > chunk ||
+                entry->record_bytes != copy.bytes ||
+                entry->payload_bytes > entry->record_bytes ||
+                entry->gate_bytes + entry->up_bytes > entry->payload_bytes ||
+                entry->gate_bytes + entry->up_bytes + entry->down_bytes !=
+                        entry->payload_bytes) {
+                return 0;
+            }
+            has_packed = 1;
+        } else if (!copy.dst || !copy.model_map || copy.bytes == 0 ||
+                   copy.bytes > chunk || copy.offset > copy.model_size ||
+                   copy.bytes > copy.model_size - copy.offset) {
             return 0;
         }
         if (copy.bytes > max_copy) max_copy = copy.bytes;
@@ -2786,8 +2882,7 @@ static int cuda_stream_selected_copy_blocks_readahead(
      * a gigabyte of host memory to move 2 MiB reads. Two alignment quanta
      * cover the O_DIRECT round-down of the offset plus the round-up of the
      * read size. */
-    const uint64_t stage_align = g_model_direct_align > 1 ?
-            g_model_direct_align : 1;
+    const uint64_t stage_align = cuda_stream_io_alignment();
     const uint64_t stage_bytes = max_copy + 2u * stage_align;
     if (!cuda_stream_selected_stage_pool_alloc(stage_bytes)) return 0;
 
@@ -2830,9 +2925,31 @@ static int cuda_stream_selected_copy_blocks_readahead(
         lock.unlock();
 
         const uint32_t bi = i % g_stream_selected_stage_count;
-        cudaError_t err = cudaMemcpyAsync(
-                copies[i].dst, payload, (size_t)copies[i].bytes,
-                cudaMemcpyHostToDevice, g_stream_selected_upload_stream);
+        const cuda_stream_selected_copy &copy = copies[i];
+        cudaError_t err;
+        if (copy.packed_entry) {
+            const ds4_expert_pack_entry *entry = copy.packed_entry;
+            err = cudaMemcpyAsync(copy.dst, payload,
+                                  (size_t)entry->gate_bytes,
+                                  cudaMemcpyHostToDevice,
+                                  g_stream_selected_upload_stream);
+            if (err == cudaSuccess) {
+                err = cudaMemcpyAsync(copy.up_dst,
+                        payload + entry->gate_bytes,
+                        (size_t)entry->up_bytes, cudaMemcpyHostToDevice,
+                        g_stream_selected_upload_stream);
+            }
+            if (err == cudaSuccess) {
+                err = cudaMemcpyAsync(copy.down_dst,
+                        payload + entry->gate_bytes + entry->up_bytes,
+                        (size_t)entry->down_bytes, cudaMemcpyHostToDevice,
+                        g_stream_selected_upload_stream);
+            }
+        } else {
+            err = cudaMemcpyAsync(copy.dst, payload, (size_t)copy.bytes,
+                                  cudaMemcpyHostToDevice,
+                                  g_stream_selected_upload_stream);
+        }
         if (err == cudaSuccess) {
             err = cudaEventRecord(g_stream_selected_stage_event[bi],
                                   g_stream_selected_upload_stream);
@@ -2846,11 +2963,20 @@ static int cuda_stream_selected_copy_blocks_readahead(
             break;
         }
         g_stream_selected_stage_recorded[bi] = 1;
-        cuda_model_drop_file_pages(copies[i].offset, copies[i].bytes);
-        cuda_model_discard_source_pages(copies[i].model_map,
-                                        copies[i].model_size,
-                                        copies[i].offset,
-                                        copies[i].bytes);
+        if (copy.packed_entry) {
+            g_expert_pack_reads++;
+            g_expert_pack_bytes += copy.bytes;
+        } else {
+            if (g_expert_pack_failed_session) {
+                g_expert_pack_fallback_reads++;
+                g_expert_pack_fallback_bytes += copy.bytes;
+            }
+            cuda_model_drop_file_pages(copy.offset, copy.bytes);
+            cuda_model_discard_source_pages(copy.model_map,
+                                            copy.model_size,
+                                            copy.offset,
+                                            copy.bytes);
+        }
         lock.lock();
         batch.consumed[i] = 1;
         lock.unlock();
@@ -2863,6 +2989,7 @@ static int cuda_stream_selected_copy_blocks_readahead(
     }
     batch.condition.notify_all();
     for (std::thread &worker : workers) worker.join();
+    if (!ok && has_packed) cuda_expert_pack_disable("packed read failed");
     return ok;
 }
 
@@ -3279,6 +3406,11 @@ static char *cuda_stream_host_tier_region(
         const cuda_stream_expert_host_tier *tier, uint32_t physical,
         uint32_t tensor_kind) {
     char *base = cuda_stream_host_tier_slot_base(tier, physical);
+    if (tier->packed) {
+        if (tensor_kind == 0u) return base;
+        if (tensor_kind == 1u) return base + tier->gate_expert_bytes;
+        return base + 2u * tier->gate_expert_bytes;
+    }
     if (tensor_kind == 0u) return base;
     if (tensor_kind == 1u) return base + tier->gate_region;
     return base + 2u * tier->gate_region;
@@ -3372,13 +3504,28 @@ static int cuda_stream_host_tier_init(
         tier->disabled = 1;
         return 0;
     }
-    const uint64_t align = g_model_direct_align > 1 ?
-            g_model_direct_align : 4096u;
-    const uint64_t gate_region =
+    int packed = cuda_expert_pack_active();
+    const ds4_expert_pack_entry *first_entry = NULL;
+    if (packed) {
+        first_entry = cuda_expert_pack_entry(table, 0);
+        packed = first_entry != NULL;
+        for (uint32_t expert = 1; packed &&
+             expert < table->n_total_expert; expert++) {
+            const ds4_expert_pack_entry *entry =
+                    cuda_expert_pack_entry(table, expert);
+            if (!entry || entry->record_bytes != first_entry->record_bytes) {
+                packed = 0;
+            }
+        }
+    }
+    const uint64_t align = packed ? g_expert_pack.alignment :
+            (g_model_direct_align > 1 ? g_model_direct_align : 4096u);
+    const uint64_t gate_region = packed ? table->gate_expert_bytes :
             cuda_round_up(table->gate_expert_bytes, align) + align;
-    const uint64_t down_region =
+    const uint64_t down_region = packed ? table->down_expert_bytes :
             cuda_round_up(table->down_expert_bytes, align) + align;
-    const uint64_t stride = 2u * gate_region + down_region;
+    const uint64_t stride = packed ? first_entry->record_bytes :
+            2u * gate_region + down_region;
     const uint64_t key_count =
             (uint64_t)DS4_CUDA_STREAM_CACHE_MAX_LAYERS *
             DS4_CUDA_STREAM_CACHE_MAX_EXPERTS;
@@ -3562,15 +3709,17 @@ static int cuda_stream_host_tier_init(
     tier->upload_event = upload_event;
     tier->upload_recorded = upload_recorded;
     tier->pinned = pinned;
+    tier->packed = packed;
     tier->initialized = 1;
     fprintf(stderr,
             "ds4: CUDA host expert tier: %u slots (%.2f GiB %s, %u chunks, "
-            "target %.2f GiB)\n",
+            "target %.2f GiB, %s fills)\n",
             capacity,
             (double)capacity * (double)stride / 1073741824.0,
             pinned ? "pinned" : "pageable+pinned-window",
             n_chunks,
-            (double)target / 1073741824.0);
+            (double)target / 1073741824.0,
+            packed ? "packed single-read" : "GGUF three-read");
     return 1;
 }
 
@@ -3682,6 +3831,8 @@ struct cuda_stream_host_fill_job {
     char *region;
     uint64_t region_bytes;
     char *gpu_dst;
+    const ds4_expert_pack_entry *packed_entry;
+    char *packed_gpu_dst[3];
 };
 
 struct cuda_stream_host_fill_batch {
@@ -3708,10 +3859,20 @@ static void cuda_stream_host_fill_worker(
         }
         const cuda_stream_host_fill_job &job = jobs[i];
         const char *payload = NULL;
-        const bool ok = cuda_model_stage_read_parallel(
-                job.region, job.region_bytes, job.src_offset, job.bytes,
-                &payload) != 0;
-        if (ok) {
+        bool ok;
+        if (job.packed_entry) {
+            char error[256] = {0};
+            ok = ds4_expert_pack_read_record(
+                    &g_expert_pack, job.packed_entry,
+                    job.region, job.region_bytes,
+                    error, sizeof(error)) != 0;
+            if (ok) payload = job.region;
+        } else {
+            ok = cuda_model_stage_read_parallel(
+                    job.region, job.region_bytes, job.src_offset, job.bytes,
+                    &payload) != 0;
+        }
+        if (ok && !job.packed_entry) {
             tier->payload_delta[(uint64_t)job.physical * 3u +
                                 job.tensor_kind] =
                     (uint32_t)(payload - job.region);
@@ -3748,8 +3909,7 @@ static int cuda_stream_host_tier_serve(
 
     /* The upload stream and the staging ring (pageable bounce plus the
      * fallback path) come from the same pool the readahead path sizes. */
-    const uint64_t stage_align = g_model_direct_align > 1 ?
-            g_model_direct_align : 1;
+    const uint64_t stage_align = cuda_stream_io_alignment();
     const uint64_t max_tensor =
             table->gate_expert_bytes > table->down_expert_bytes ?
             table->gate_expert_bytes : table->down_expert_bytes;
@@ -3858,36 +4018,71 @@ static int cuda_stream_host_tier_serve(
         host_slot[i] = physical;
     }
 
-    /* Pass 2: fill jobs tensor-major in ascending expert order, the same
-     * SSD-friendly shape as the staging path. */
+    /* Pass 2: the sidecar emits one record job per expert. The GGUF fallback
+     * keeps the established tensor-major, ascending-expert shape. */
     try {
-        for (uint32_t tensor_kind = 0; tensor_kind < 3u; tensor_kind++) {
+        if (tier->packed) {
             for (uint32_t order_i = 0; order_i < load_order.size();
                  order_i++) {
                 const uint32_t i = load_order[order_i];
                 if (!load_miss[i] || host_hit[i]) continue;
-                const uint64_t expert = (uint32_t)compact_ids[i];
+                const uint32_t expert = (uint32_t)compact_ids[i];
                 const uint32_t gpu_slot = physical_for_compact[i];
-                const uint64_t src_base = tensor_kind == 0u ?
-                        table->gate_offset :
-                        tensor_kind == 1u ? table->up_offset :
-                        table->down_offset;
-                const uint64_t bytes = tensor_kind == 2u ?
-                        table->down_expert_bytes : table->gate_expert_bytes;
-                char *gpu_base = tensor_kind == 0u ? cache->gate_ptr :
-                        tensor_kind == 1u ? cache->up_ptr : cache->down_ptr;
+                const ds4_expert_pack_entry *entry =
+                        cuda_expert_pack_entry(table, expert);
+                if (!entry || entry->record_bytes != tier->slot_stride) {
+                    return 0;
+                }
                 cuda_stream_host_fill_job job;
+                memset(&job, 0, sizeof(job));
                 job.compact_i = i;
                 job.physical = host_slot[i];
-                job.tensor_kind = tensor_kind;
-                job.src_offset = src_base + expert * bytes;
-                job.bytes = bytes;
-                job.region = cuda_stream_host_tier_region(
-                        tier, host_slot[i], tensor_kind);
-                job.region_bytes = tensor_kind == 2u ?
-                        tier->down_region : tier->gate_region;
-                job.gpu_dst = gpu_base + (uint64_t)gpu_slot * bytes;
+                job.src_offset = entry->record_file_offset;
+                job.bytes = entry->record_bytes;
+                job.region = cuda_stream_host_tier_slot_base(
+                        tier, host_slot[i]);
+                job.region_bytes = tier->slot_stride;
+                job.packed_entry = entry;
+                job.packed_gpu_dst[0] = cache->gate_ptr +
+                        (uint64_t)gpu_slot * table->gate_expert_bytes;
+                job.packed_gpu_dst[1] = cache->up_ptr +
+                        (uint64_t)gpu_slot * table->gate_expert_bytes;
+                job.packed_gpu_dst[2] = cache->down_ptr +
+                        (uint64_t)gpu_slot * table->down_expert_bytes;
                 jobs.push_back(job);
+            }
+        } else {
+            for (uint32_t tensor_kind = 0; tensor_kind < 3u;
+                 tensor_kind++) {
+                for (uint32_t order_i = 0; order_i < load_order.size();
+                     order_i++) {
+                    const uint32_t i = load_order[order_i];
+                    if (!load_miss[i] || host_hit[i]) continue;
+                    const uint64_t expert = (uint32_t)compact_ids[i];
+                    const uint32_t gpu_slot = physical_for_compact[i];
+                    const uint64_t src_base = tensor_kind == 0u ?
+                            table->gate_offset : tensor_kind == 1u ?
+                            table->up_offset : table->down_offset;
+                    const uint64_t bytes = tensor_kind == 2u ?
+                            table->down_expert_bytes :
+                            table->gate_expert_bytes;
+                    char *gpu_base = tensor_kind == 0u ? cache->gate_ptr :
+                            tensor_kind == 1u ? cache->up_ptr :
+                            cache->down_ptr;
+                    cuda_stream_host_fill_job job;
+                    memset(&job, 0, sizeof(job));
+                    job.compact_i = i;
+                    job.physical = host_slot[i];
+                    job.tensor_kind = tensor_kind;
+                    job.src_offset = src_base + expert * bytes;
+                    job.bytes = bytes;
+                    job.region = cuda_stream_host_tier_region(
+                            tier, host_slot[i], tensor_kind);
+                    job.region_bytes = tensor_kind == 2u ?
+                            tier->down_region : tier->gate_region;
+                    job.gpu_dst = gpu_base + (uint64_t)gpu_slot * bytes;
+                    jobs.push_back(job);
+                }
             }
         }
     } catch (...) {
@@ -3950,11 +4145,29 @@ static int cuda_stream_host_tier_serve(
             }
         }
         const cuda_stream_host_fill_job &job = jobs[i];
-        if (!cuda_stream_host_tier_enqueue(tier, job.physical,
-                                           job.tensor_kind, job.gpu_dst,
-                                           job.bytes)) {
-            ok = 0;
-            break;
+        if (job.packed_entry) {
+            const uint64_t component_bytes[3] = {
+                job.packed_entry->gate_bytes,
+                job.packed_entry->up_bytes,
+                job.packed_entry->down_bytes,
+            };
+            for (uint32_t kind = 0; kind < 3u; kind++) {
+                if (!cuda_stream_host_tier_enqueue(
+                            tier, job.physical, kind,
+                            job.packed_gpu_dst[kind],
+                            component_bytes[kind])) {
+                    ok = 0;
+                    break;
+                }
+            }
+            if (!ok) break;
+            g_expert_pack_reads++;
+            g_expert_pack_bytes += job.bytes;
+        } else if (!cuda_stream_host_tier_enqueue(
+                           tier, job.physical, job.tensor_kind,
+                           job.gpu_dst, job.bytes)) {
+                ok = 0;
+                break;
         }
         if (--remaining[job.physical] == 0 && tier->pinned) {
             if (!cuda_ok(cudaEventRecord(tier->upload_event[job.physical],
@@ -3965,9 +4178,16 @@ static int cuda_stream_host_tier_serve(
             }
             tier->upload_recorded[job.physical] = 1;
         }
-        cuda_model_drop_file_pages(job.src_offset, job.bytes);
-        cuda_model_discard_source_pages(table->model_map, table->model_size,
-                                        job.src_offset, job.bytes);
+        if (!job.packed_entry) {
+            if (g_expert_pack_failed_session) {
+                g_expert_pack_fallback_reads++;
+                g_expert_pack_fallback_bytes += job.bytes;
+            }
+            cuda_model_drop_file_pages(job.src_offset, job.bytes);
+            cuda_model_discard_source_pages(
+                    table->model_map, table->model_size,
+                    job.src_offset, job.bytes);
+        }
     }
 
     {
@@ -3976,6 +4196,9 @@ static int cuda_stream_host_tier_serve(
     }
     batch.condition.notify_all();
     for (std::thread &worker : workers) worker.join();
+    if (!ok && tier->packed) {
+        cuda_expert_pack_disable("packed host-tier fill failed");
+    }
     return ok;
 }
 
@@ -4264,7 +4487,8 @@ static int cuda_stream_persistent_cache_load_selected(
              * fallback reader; host-tier-served misses read O_DIRECT into
              * their host slot, so priming the page cache would double both
              * the IO and the RAM cost of every fill. */
-            if (!host_active) {
+            if (!host_active &&
+                !cuda_expert_pack_entry(table, expert)) {
                 const uint64_t expert_u64 = expert;
                 const uint64_t gate_src = table->gate_offset +
                         expert_u64 * table->gate_expert_bytes;
@@ -4318,28 +4542,62 @@ static int cuda_stream_persistent_cache_load_selected(
     std::vector<cuda_stream_selected_copy> copies;
     bool copies_built = host_served == 0;
     try {
-        if (copies_built) copies.reserve(compact_ids.size() * 3u);
-        for (uint32_t tensor_kind = 0; copies_built && tensor_kind < 3u;
-             tensor_kind++) {
+        bool packed_batch = copies_built && cuda_expert_pack_active();
+        for (uint32_t i = 0; packed_batch && i < compact_ids.size(); i++) {
+            if (load_miss[i] && !cuda_expert_pack_entry(
+                                      table, (uint32_t)compact_ids[i])) {
+                packed_batch = false;
+            }
+        }
+        if (packed_batch) {
+            copies.reserve(compact_ids.size());
             for (uint32_t order_i = 0; order_i < load_order.size(); order_i++) {
                 const uint32_t i = load_order[order_i];
                 if (!load_miss[i]) continue;
-                const uint64_t expert = (uint32_t)compact_ids[i];
+                const uint32_t expert = (uint32_t)compact_ids[i];
                 const uint32_t physical = physical_for_compact[i];
-                const uint64_t src_base = tensor_kind == 0u ?
-                    table->gate_offset :
-                    tensor_kind == 1u ? table->up_offset : table->down_offset;
-                const uint64_t expert_bytes = tensor_kind == 2u ?
-                    table->down_expert_bytes : table->gate_expert_bytes;
-                char *dst_base = tensor_kind == 0u ? cache->gate_ptr :
-                    tensor_kind == 1u ? cache->up_ptr : cache->down_ptr;
+                const ds4_expert_pack_entry *entry =
+                        cuda_expert_pack_entry(table, expert);
                 copies.push_back({
-                    dst_base + (uint64_t)physical * expert_bytes,
+                    cache->gate_ptr + (uint64_t)physical *
+                            table->gate_expert_bytes,
                     table->model_map,
                     table->model_size,
-                    src_base + expert * expert_bytes,
-                    expert_bytes
+                    entry->record_file_offset,
+                    entry->record_bytes,
+                    entry,
+                    cache->up_ptr + (uint64_t)physical *
+                            table->gate_expert_bytes,
+                    cache->down_ptr + (uint64_t)physical *
+                            table->down_expert_bytes
                 });
+            }
+        } else {
+            if (copies_built) copies.reserve(compact_ids.size() * 3u);
+            for (uint32_t tensor_kind = 0;
+                 copies_built && tensor_kind < 3u; tensor_kind++) {
+                for (uint32_t order_i = 0; order_i < load_order.size();
+                     order_i++) {
+                    const uint32_t i = load_order[order_i];
+                    if (!load_miss[i]) continue;
+                    const uint64_t expert = (uint32_t)compact_ids[i];
+                    const uint32_t physical = physical_for_compact[i];
+                    const uint64_t src_base = tensor_kind == 0u ?
+                        table->gate_offset : tensor_kind == 1u ?
+                        table->up_offset : table->down_offset;
+                    const uint64_t expert_bytes = tensor_kind == 2u ?
+                        table->down_expert_bytes : table->gate_expert_bytes;
+                    char *dst_base = tensor_kind == 0u ? cache->gate_ptr :
+                        tensor_kind == 1u ? cache->up_ptr : cache->down_ptr;
+                    copies.push_back({
+                        dst_base + (uint64_t)physical * expert_bytes,
+                        table->model_map,
+                        table->model_size,
+                        src_base + expert * expert_bytes,
+                        expert_bytes,
+                        NULL, NULL, NULL
+                    });
+                }
             }
         }
     } catch (...) {
@@ -4373,6 +4631,10 @@ static int cuda_stream_persistent_cache_load_selected(
                             dst, table->model_map, table->model_size,
                             src_offset, expert_bytes, label)) {
                     return 0;
+                }
+                if (g_expert_pack_failed_session) {
+                    g_expert_pack_fallback_reads++;
+                    g_expert_pack_fallback_bytes += expert_bytes;
                 }
             }
         }
@@ -5527,6 +5789,28 @@ extern "C" void ds4_gpu_cleanup(void) {
     g_model_device_owned = 0;
     g_model_range_mapping_supported = 1;
     g_model_hmm_direct = 0;
+    if (g_expert_pack_reads || g_expert_pack_fallbacks) {
+        fprintf(stderr,
+                "ds4: CUDA expert pack summary: reads=%llu bytes=%.2f GiB "
+                "disable-events=%llu fallback-reads=%llu "
+                "fallback-bytes=%.2f GiB\n",
+                (unsigned long long)g_expert_pack_reads,
+                (double)g_expert_pack_bytes / 1073741824.0,
+                (unsigned long long)g_expert_pack_fallbacks,
+                (unsigned long long)g_expert_pack_fallback_reads,
+                (double)g_expert_pack_fallback_bytes / 1073741824.0);
+    }
+    ds4_expert_pack_close(&g_expert_pack);
+    g_expert_pack_source_valid = 0;
+    g_expert_pack_disabled = 0;
+    g_expert_pack_reads = 0;
+    g_expert_pack_bytes = 0;
+    g_expert_pack_fallbacks = 0;
+    g_expert_pack_fallback_reads = 0;
+    g_expert_pack_fallback_bytes = 0;
+    g_expert_pack_failed_session = 0;
+    free(g_model_path_hint);
+    g_model_path_hint = NULL;
     g_model_fd = -1;
     if (g_model_direct_fd >= 0) {
         (void)close(g_model_direct_fd);
@@ -7007,6 +7291,103 @@ extern "C" int ds4_gpu_lookup_cache_strict(uint64_t source_offset,
     return 0;
 }
 
+static void cuda_expert_pack_configure(int model_fd,
+                                       const struct stat *model_stat) {
+    if (model_fd < 0 || !model_stat || model_stat->st_size <= 0) {
+        ds4_expert_pack_close(&g_expert_pack);
+        g_expert_pack_source_valid = 0;
+        g_expert_pack_disabled = 1;
+        return;
+    }
+    const int same_source = g_expert_pack_source_valid &&
+            g_expert_pack_source_dev == model_stat->st_dev &&
+            g_expert_pack_source_ino == model_stat->st_ino &&
+            g_expert_pack_source_size == model_stat->st_size;
+    if (same_source) return;
+
+    ds4_expert_pack_close(&g_expert_pack);
+    g_expert_pack_source_dev = model_stat->st_dev;
+    g_expert_pack_source_ino = model_stat->st_ino;
+    g_expert_pack_source_size = model_stat->st_size;
+    g_expert_pack_source_valid = 1;
+    g_expert_pack_disabled = getenv("DS4_CUDA_NO_EXPERT_PACK") != NULL;
+    g_expert_pack_failed_session = 0;
+    if (g_expert_pack_disabled) return;
+
+#if defined(__linux__)
+    auto try_model_path = [model_stat](const char *model_path) -> int {
+        if (!model_path || !model_path[0]) return 0;
+        struct stat candidate_stat;
+        if (stat(model_path, &candidate_stat) != 0 ||
+            candidate_stat.st_dev != model_stat->st_dev ||
+            candidate_stat.st_ino != model_stat->st_ino ||
+            candidate_stat.st_size != model_stat->st_size) {
+            return 0;
+        }
+        const char suffix[] = ".experts.ds4pack.gguf";
+        const size_t model_length = strlen(model_path);
+        if (model_length > SIZE_MAX - sizeof(suffix)) return 0;
+        char *pack_path = (char *)malloc(model_length + sizeof(suffix));
+        if (!pack_path) return 0;
+        memcpy(pack_path, model_path, model_length);
+        memcpy(pack_path + model_length, suffix, sizeof(suffix));
+        if (access(pack_path, R_OK) != 0) {
+            free(pack_path);
+            return 0;
+        }
+        fprintf(stderr,
+                "ds4: CUDA validating expert pack source identity "
+                "(one sequential model scan)\n");
+        char error[512] = {0};
+        const int ok = ds4_expert_pack_open(
+                &g_expert_pack, model_path, pack_path,
+                error, sizeof(error));
+        if (!ok) {
+            fprintf(stderr,
+                    "ds4: CUDA expert pack unavailable: %s; using source GGUF reads\n",
+                    error[0] ? error : "validation failed");
+            g_expert_pack_disabled = 1;
+            g_expert_pack_failed_session = 1;
+        } else {
+            fprintf(stderr,
+                    "ds4: CUDA expert pack enabled: %llu records, %.2f GiB\n",
+                    (unsigned long long)g_expert_pack.record_count,
+                    (double)g_expert_pack.file_size / 1073741824.0);
+        }
+        free(pack_path);
+        return ok ? 1 : -1;
+    };
+    const int hinted = try_model_path(g_model_path_hint);
+    if (hinted != 0) return;
+
+    char proc_path[64];
+    snprintf(proc_path, sizeof(proc_path), "/proc/self/fd/%d", model_fd);
+    char model_path[PATH_MAX + 1u];
+    const ssize_t length = readlink(proc_path, model_path, PATH_MAX);
+    if (length <= 0 || length >= PATH_MAX) return;
+    model_path[length] = '\0';
+    static const char deleted_suffix[] = " (deleted)";
+    const size_t model_length = (size_t)length;
+    if (model_length >= sizeof(deleted_suffix) - 1u &&
+        strcmp(model_path + model_length - (sizeof(deleted_suffix) - 1u),
+               deleted_suffix) == 0) {
+        return;
+    }
+    (void)try_model_path(model_path);
+#else
+    (void)model_fd;
+#endif
+}
+
+extern "C" int ds4_gpu_set_model_path(const char *model_path) {
+    if (!model_path || !model_path[0]) return 0;
+    char *copy = strdup(model_path);
+    if (!copy) return 0;
+    free(g_model_path_hint);
+    g_model_path_hint = copy;
+    return 1;
+}
+
 extern "C" int ds4_gpu_set_model_fd(int fd) {
     g_model_fd = fd;
     g_model_fd_host_base = g_model_host_base;
@@ -7018,7 +7399,8 @@ extern "C" int ds4_gpu_set_model_fd(int fd) {
     g_model_direct_align = 1;
     if (fd >= 0) {
         struct stat st;
-        if (fstat(fd, &st) == 0 && st.st_size > 0) {
+        const int stat_ok = fstat(fd, &st) == 0 && st.st_size > 0;
+        if (stat_ok) {
             g_model_file_size = (uint64_t)st.st_size;
             if (st.st_blksize > 1) g_model_direct_align = (uint64_t)st.st_blksize;
         }
@@ -7039,6 +7421,9 @@ extern "C" int ds4_gpu_set_model_fd(int fd) {
             }
         }
 #endif
+        cuda_expert_pack_configure(fd, stat_ok ? &st : NULL);
+    } else {
+        cuda_expert_pack_configure(fd, NULL);
     }
     return 1;
 }
@@ -29722,6 +30107,7 @@ static int cuda_stream_selected_cache_begin_load(
     const uint64_t down_bytes = compact_count * table->down_expert_bytes;
     for (uint32_t order_i = 0; order_i < load_order.size(); order_i++) {
         const uint64_t expert = (uint32_t)compact_ids[load_order[order_i]];
+        if (cuda_expert_pack_entry(table, (uint32_t)expert)) continue;
         cuda_model_willneed_file_pages(
             table->gate_offset + expert * table->gate_expert_bytes,
             table->gate_expert_bytes);
@@ -29799,27 +30185,63 @@ static int cuda_stream_selected_cache_begin_load(
         std::vector<cuda_stream_selected_copy> copies;
         bool copies_built = true;
         try {
-            copies.reserve(compact_ids.size() * 3u);
-            for (uint32_t tensor_kind = 0; tensor_kind < 3u; tensor_kind++) {
-                for (uint32_t order_i = 0; order_i < load_order.size(); order_i++) {
+            bool packed_batch = cuda_expert_pack_active();
+            for (uint32_t i = 0; packed_batch && i < compact_ids.size(); i++) {
+                if (!cuda_expert_pack_entry(
+                            table, (uint32_t)compact_ids[i])) {
+                    packed_batch = false;
+                }
+            }
+            if (packed_batch) {
+                copies.reserve(compact_ids.size());
+                for (uint32_t order_i = 0; order_i < load_order.size();
+                     order_i++) {
                     const uint32_t i = load_order[order_i];
-                    const uint64_t expert = (uint32_t)compact_ids[i];
-                    const uint64_t src_base = tensor_kind == 0u ?
-                        table->gate_offset :
-                        tensor_kind == 1u ? table->up_offset : table->down_offset;
-                    const uint64_t expert_bytes = tensor_kind == 2u ?
-                        table->down_expert_bytes : table->gate_expert_bytes;
-                    char *dst_base = tensor_kind == 0u ?
-                        g_stream_selected_cache.gate_ptr :
-                        tensor_kind == 1u ? g_stream_selected_cache.up_ptr :
-                        g_stream_selected_cache.down_ptr;
+                    const ds4_expert_pack_entry *entry =
+                            cuda_expert_pack_entry(
+                                    table, (uint32_t)compact_ids[i]);
                     copies.push_back({
-                        dst_base + (uint64_t)i * expert_bytes,
+                        g_stream_selected_cache.gate_ptr +
+                                (uint64_t)i * table->gate_expert_bytes,
                         table->model_map,
                         table->model_size,
-                        src_base + expert * expert_bytes,
-                        expert_bytes
+                        entry->record_file_offset,
+                        entry->record_bytes,
+                        entry,
+                        g_stream_selected_cache.up_ptr +
+                                (uint64_t)i * table->gate_expert_bytes,
+                        g_stream_selected_cache.down_ptr +
+                                (uint64_t)i * table->down_expert_bytes
                     });
+                }
+            } else {
+                copies.reserve(compact_ids.size() * 3u);
+                for (uint32_t tensor_kind = 0; tensor_kind < 3u;
+                     tensor_kind++) {
+                    for (uint32_t order_i = 0;
+                         order_i < load_order.size(); order_i++) {
+                        const uint32_t i = load_order[order_i];
+                        const uint64_t expert = (uint32_t)compact_ids[i];
+                        const uint64_t src_base = tensor_kind == 0u ?
+                            table->gate_offset : tensor_kind == 1u ?
+                            table->up_offset : table->down_offset;
+                        const uint64_t expert_bytes = tensor_kind == 2u ?
+                            table->down_expert_bytes :
+                            table->gate_expert_bytes;
+                        char *dst_base = tensor_kind == 0u ?
+                            g_stream_selected_cache.gate_ptr :
+                            tensor_kind == 1u ?
+                            g_stream_selected_cache.up_ptr :
+                            g_stream_selected_cache.down_ptr;
+                        copies.push_back({
+                            dst_base + (uint64_t)i * expert_bytes,
+                            table->model_map,
+                            table->model_size,
+                            src_base + expert * expert_bytes,
+                            expert_bytes,
+                            NULL, NULL, NULL
+                        });
+                    }
                 }
             }
         } catch (...) {
@@ -29855,6 +30277,10 @@ static int cuda_stream_selected_cache_begin_load(
                                 src_offset, expert_bytes, label)) {
                         cuda_stream_selected_cache_invalidate();
                         return 0;
+                    }
+                    if (g_expert_pack_failed_session) {
+                        g_expert_pack_fallback_reads++;
+                        g_expert_pack_fallback_bytes += expert_bytes;
                     }
                 }
             }
