@@ -7336,8 +7336,8 @@ static void cuda_expert_pack_configure(int model_fd,
             return 0;
         }
         fprintf(stderr,
-                "ds4: CUDA validating expert pack source identity "
-                "(one sequential model scan)\n");
+                "ds4: CUDA checking expert pack source identity "
+                "(persistent cache or full model scan)\n");
         char error[512] = {0};
         const int ok = ds4_expert_pack_open(
                 &g_expert_pack, model_path, pack_path,
@@ -7349,6 +7349,15 @@ static void cuda_expert_pack_configure(int model_fd,
             g_expert_pack_disabled = 1;
             g_expert_pack_failed_session = 1;
         } else {
+            if (g_expert_pack.source_identity_cache_hit) {
+                fprintf(stderr,
+                        "ds4: CUDA expert pack source identity cache hit "
+                        "(full model scan skipped)\n");
+            } else {
+                fprintf(stderr,
+                        "ds4: CUDA expert pack source identity validated "
+                        "(one sequential model scan)\n");
+            }
             fprintf(stderr,
                     "ds4: CUDA expert pack enabled: %llu records, %.2f GiB\n",
                     (unsigned long long)g_expert_pack.record_count,

@@ -31,6 +31,8 @@
 #define PACK_MAX_EXPERTS 1024u
 #define PACK_GGUF_DEFAULT_ALIGNMENT 32u
 #define PACK_HASH_BUFFER (8u * 1024u * 1024u)
+#define SOURCE_CACHE_MAGIC "DS4_EXPERT_PACK_SOURCE_CACHE_V1"
+#define SOURCE_CACHE_MAX_BYTES 512u
 
 enum {
     GGUF_UINT8 = 0,
@@ -103,6 +105,7 @@ typedef struct {
 typedef struct {
     int fd;
     uint64_t file_size;
+    struct stat file_stat;
     uint32_t gguf_version;
     uint32_t alignment;
     uint64_t data_offset;
@@ -578,6 +581,7 @@ static int catalog_open(source_catalog *catalog, const char *path,
     }
     catalog->fd = fd;
     catalog->file_size = cursor.size;
+    catalog->file_stat = st;
     catalog->gguf_version = version;
     catalog->alignment = alignment;
     catalog->data_offset = data_offset;
@@ -728,6 +732,314 @@ static int file_sha256(int fd, uint64_t size, char hex[65],
     (void)posix_fadvise(fd, 0, (off_t)size, POSIX_FADV_DONTNEED);
 #endif
     free(buffer);
+    return 1;
+}
+
+typedef struct {
+    uintmax_t device;
+    uintmax_t inode;
+    uintmax_t size;
+    intmax_t mtime;
+    intmax_t mtime_nsec;
+    intmax_t ctime;
+    intmax_t ctime_nsec;
+} source_cache_identity;
+
+static intmax_t stat_mtime_nsec(const struct stat *st) {
+#if defined(__APPLE__)
+    return (intmax_t)st->st_mtimespec.tv_nsec;
+#elif defined(__linux__)
+    return (intmax_t)st->st_mtim.tv_nsec;
+#else
+    (void)st;
+    return 0;
+#endif
+}
+
+static intmax_t stat_ctime_nsec(const struct stat *st) {
+#if defined(__APPLE__)
+    return (intmax_t)st->st_ctimespec.tv_nsec;
+#elif defined(__linux__)
+    return (intmax_t)st->st_ctim.tv_nsec;
+#else
+    (void)st;
+    return 0;
+#endif
+}
+
+static void source_cache_identity_from_stat(
+        const struct stat *st, source_cache_identity *identity) {
+    identity->device = (uintmax_t)st->st_dev;
+    identity->inode = (uintmax_t)st->st_ino;
+    identity->size = (uintmax_t)st->st_size;
+    identity->mtime = (intmax_t)st->st_mtime;
+    identity->mtime_nsec = stat_mtime_nsec(st);
+    identity->ctime = (intmax_t)st->st_ctime;
+    identity->ctime_nsec = stat_ctime_nsec(st);
+}
+
+static int source_cache_identity_equal(
+        const source_cache_identity *left,
+        const source_cache_identity *right) {
+    return left->device == right->device &&
+           left->inode == right->inode &&
+           left->size == right->size &&
+           left->mtime == right->mtime &&
+           left->mtime_nsec == right->mtime_nsec &&
+           left->ctime == right->ctime &&
+           left->ctime_nsec == right->ctime_nsec;
+}
+
+static int source_stat_equal(const struct stat *left,
+                             const struct stat *right) {
+    source_cache_identity left_identity, right_identity;
+    source_cache_identity_from_stat(left, &left_identity);
+    source_cache_identity_from_stat(right, &right_identity);
+    return source_cache_identity_equal(&left_identity, &right_identity);
+}
+
+static void string_sha256(const char *text, char hex[65]) {
+    sha256_ctx ctx;
+    sha256_init(&ctx);
+    sha256_update(&ctx, text, strlen(text));
+    uint8_t digest[32];
+    sha256_final(&ctx, digest);
+    digest_hex(digest, hex);
+}
+
+static int source_cache_paths(const char *model_path,
+                              char *directory, size_t directory_size,
+                              char *filename, size_t filename_size) {
+    if (!model_path || !model_path[0]) return 0;
+    const char *cache_home = getenv("XDG_CACHE_HOME");
+    const char *home = getenv("HOME");
+    char base[PATH_MAX + 1u];
+    int written;
+    if (cache_home && cache_home[0] == '/') {
+        written = snprintf(base, sizeof(base), "%s", cache_home);
+    } else if (home && home[0] == '/') {
+        written = snprintf(base, sizeof(base), "%s/.cache", home);
+    } else {
+        return 0;
+    }
+    if (written < 0 || (size_t)written >= sizeof(base)) return 0;
+    written = snprintf(directory, directory_size, "%s/ds4", base);
+    if (written < 0 || (size_t)written >= directory_size) return 0;
+    char key[65];
+    string_sha256(model_path, key);
+    written = snprintf(filename, filename_size,
+                       "source-v1-%s.cache", key);
+    return written >= 0 && (size_t)written < filename_size;
+}
+
+static int source_cache_make_parent(const char *directory) {
+    char parent[PATH_MAX + 1u];
+    const size_t length = strlen(directory);
+    if (length >= sizeof(parent)) return 0;
+    memcpy(parent, directory, length + 1u);
+    char *slash = strrchr(parent, '/');
+    if (!slash) return 0;
+    if (slash == parent) slash[1] = '\0';
+    else *slash = '\0';
+    if (mkdir(parent, 0700) != 0 && errno != EEXIST) return 0;
+    return 1;
+}
+
+static int source_cache_dir_open(const char *directory, int create) {
+    if (create && mkdir(directory, 0700) != 0) {
+        if (errno != ENOENT || !source_cache_make_parent(directory) ||
+            (mkdir(directory, 0700) != 0 && errno != EEXIST)) {
+            if (errno != EEXIST) return -1;
+        }
+    }
+    struct stat st;
+    if (lstat(directory, &st) != 0 || !S_ISDIR(st.st_mode) ||
+        st.st_uid != getuid() || (st.st_mode & 077u) != 0) {
+        return -1;
+    }
+    int flags = O_RDONLY | O_CLOEXEC | O_DIRECTORY;
+#if defined(O_NOFOLLOW)
+    flags |= O_NOFOLLOW;
+#endif
+    int fd = open(directory, flags);
+    if (fd < 0 || fstat(fd, &st) != 0 || !S_ISDIR(st.st_mode) ||
+        st.st_uid != getuid() || (st.st_mode & 077u) != 0) {
+        if (fd >= 0) close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static int source_cache_file_open(int directory_fd, const char *filename) {
+    int flags = O_RDONLY | O_CLOEXEC;
+#if defined(O_NOFOLLOW)
+    flags |= O_NOFOLLOW;
+#endif
+    int fd = openat(directory_fd, filename, flags);
+    if (fd < 0) return -1;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+        st.st_uid != getuid() || (st.st_mode & 077u) != 0 ||
+        st.st_size <= 0 || (uintmax_t)st.st_size > SOURCE_CACHE_MAX_BYTES) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static int source_cache_lookup(const char *model_path,
+                               const struct stat *source_stat,
+                               const char *expected_sha256,
+                               char source_sha256[65]) {
+    char directory[PATH_MAX + 1u], filename[128];
+    if (!source_cache_paths(model_path, directory, sizeof(directory),
+                            filename, sizeof(filename))) {
+        return 0;
+    }
+    int directory_fd = source_cache_dir_open(directory, 0);
+    if (directory_fd < 0) return 0;
+    int fd = source_cache_file_open(directory_fd, filename);
+    if (fd < 0) {
+        close(directory_fd);
+        return 0;
+    }
+    struct stat cache_stat;
+    int hit = 0;
+    if (fstat(fd, &cache_stat) == 0) {
+        char record[SOURCE_CACHE_MAX_BYTES + 1u];
+        if (pread_full(fd, record, (uint64_t)cache_stat.st_size, 0)) {
+            record[cache_stat.st_size] = '\0';
+            uintmax_t device, inode, size;
+            intmax_t mtime, mtime_nsec, ctime, ctime_nsec;
+            char cached_sha256[65] = {0};
+            const int fields = sscanf(
+                    record, SOURCE_CACHE_MAGIC "\n%" SCNuMAX
+                    " %" SCNuMAX " %" SCNuMAX " %" SCNdMAX
+                    " %" SCNdMAX " %" SCNdMAX " %" SCNdMAX " %64s",
+                    &device, &inode, &size, &mtime, &mtime_nsec,
+                    &ctime, &ctime_nsec, cached_sha256);
+            if (fields == 8) {
+                char canonical[SOURCE_CACHE_MAX_BYTES];
+                const int written = snprintf(
+                        canonical, sizeof(canonical),
+                        SOURCE_CACHE_MAGIC "\n%" PRIuMAX
+                        " %" PRIuMAX " %" PRIuMAX " %" PRIdMAX
+                        " %" PRIdMAX " %" PRIdMAX " %" PRIdMAX
+                        " %s\n",
+                        device, inode, size, mtime, mtime_nsec,
+                        ctime, ctime_nsec, cached_sha256);
+                source_cache_identity cached_identity = {
+                    device, inode, size, mtime, mtime_nsec,
+                    ctime, ctime_nsec
+                };
+                source_cache_identity current_identity;
+                source_cache_identity_from_stat(source_stat,
+                                                &current_identity);
+                hit = written > 0 && (size_t)written == (size_t)cache_stat.st_size &&
+                      memcmp(record, canonical, (size_t)written) == 0 &&
+                      source_cache_identity_equal(&cached_identity,
+                                                  &current_identity) &&
+                      strcmp(cached_sha256, expected_sha256) == 0;
+                if (hit) memcpy(source_sha256, cached_sha256, 65);
+            }
+        }
+    }
+    close(fd);
+    close(directory_fd);
+    return hit;
+}
+
+static void source_cache_store(const char *model_path,
+                               const struct stat *source_stat,
+                               const char *source_sha256) {
+    char directory[PATH_MAX + 1u], filename[128];
+    if (!source_cache_paths(model_path, directory, sizeof(directory),
+                            filename, sizeof(filename))) {
+        return;
+    }
+    int directory_fd = source_cache_dir_open(directory, 1);
+    if (directory_fd < 0) return;
+    source_cache_identity identity;
+    source_cache_identity_from_stat(source_stat, &identity);
+    char record[SOURCE_CACHE_MAX_BYTES];
+    const int written = snprintf(
+            record, sizeof(record), SOURCE_CACHE_MAGIC "\n%" PRIuMAX
+            " %" PRIuMAX " %" PRIuMAX " %" PRIdMAX " %" PRIdMAX
+            " %" PRIdMAX " %" PRIdMAX " %s\n",
+            identity.device, identity.inode, identity.size,
+            identity.mtime, identity.mtime_nsec, identity.ctime,
+            identity.ctime_nsec, source_sha256);
+    if (written <= 0 || (size_t)written >= sizeof(record)) {
+        close(directory_fd);
+        return;
+    }
+    char temporary[96];
+    int temporary_fd = -1;
+    for (unsigned attempt = 0; attempt < 4; attempt++) {
+        const int name_written = snprintf(
+                temporary, sizeof(temporary), ".source-v1-%ld-%u.tmp",
+                (long)getpid(), attempt);
+        if (name_written <= 0 || (size_t)name_written >= sizeof(temporary))
+            break;
+        temporary_fd = openat(directory_fd, temporary,
+                               O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC,
+                               0600);
+        if (temporary_fd >= 0) break;
+        if (errno != EEXIST) break;
+    }
+    if (temporary_fd < 0) {
+        close(directory_fd);
+        return;
+    }
+    int ok = write_full(temporary_fd, record, (uint64_t)written) &&
+             fsync(temporary_fd) == 0;
+    if (close(temporary_fd) != 0) ok = 0;
+    if (!ok || renameat(directory_fd, temporary,
+                        directory_fd, filename) != 0) {
+        (void)unlinkat(directory_fd, temporary, 0);
+    } else {
+        (void)fsync(directory_fd);
+    }
+    close(directory_fd);
+}
+
+static int source_sha256_runtime(const source_catalog *source,
+                                 const char *model_path,
+                                 const char *expected_sha256,
+                                 char source_sha256[65],
+                                 int *cache_hit,
+                                 char *error, size_t error_size) {
+    if (cache_hit) *cache_hit = 0;
+    struct stat current_stat;
+    if (fstat(source->fd, &current_stat) != 0 ||
+        !source_stat_equal(&source->file_stat, &current_stat)) {
+        set_error(error, error_size,
+                  "source GGUF changed while preparing expert-pack validation");
+        return 0;
+    }
+    if (source_cache_lookup(model_path, &current_stat, expected_sha256,
+                             source_sha256)) {
+        struct stat final_stat;
+        if (fstat(source->fd, &final_stat) != 0 ||
+            !source_stat_equal(&source->file_stat, &final_stat)) {
+            set_error(error, error_size,
+                      "source GGUF changed while preparing expert-pack validation");
+            return 0;
+        }
+        if (cache_hit) *cache_hit = 1;
+        return 1;
+    }
+    if (!file_sha256(source->fd, source->file_size, source_sha256,
+                     error, error_size)) {
+        return 0;
+    }
+    struct stat final_stat;
+    if (fstat(source->fd, &final_stat) != 0 ||
+        !source_stat_equal(&source->file_stat, &final_stat)) {
+        set_error(error, error_size,
+                  "source GGUF changed while hashing expert-pack identity");
+        return 0;
+    }
     return 1;
 }
 
@@ -1163,6 +1475,7 @@ static int expert_pack_open_impl(ds4_expert_pack *pack,
                                  const char *model_path,
                                  const char *pack_path,
                                  int require_direct,
+                                 int use_source_cache,
                                  char *error,
                                  size_t error_size) {
     if (!pack || !model_path || !pack_path) {
@@ -1191,12 +1504,17 @@ static int expert_pack_open_impl(ds4_expert_pack *pack,
         return 0;
     }
     char source_sha[65];
+    int source_cache_hit = 0;
     if (manifest.source_size != source.file_size ||
         manifest.source_gguf_version != source.gguf_version ||
         manifest.source_alignment != source.alignment ||
         manifest.source_data_offset != source.data_offset ||
-        !file_sha256(source.fd, source.file_size, source_sha,
-                     error, error_size) ||
+        (use_source_cache ?
+            !source_sha256_runtime(&source, model_path,
+                                   manifest.source_sha256, source_sha,
+                                   &source_cache_hit, error, error_size) :
+            !file_sha256(source.fd, source.file_size, source_sha,
+                         error, error_size)) ||
         strcmp(source_sha, manifest.source_sha256) != 0) {
         if (!error || !error[0]) {
             set_error(error, error_size,
@@ -1205,6 +1523,9 @@ static int expert_pack_open_impl(ds4_expert_pack *pack,
         close(fd);
         catalog_close(&source);
         return 0;
+    }
+    if (use_source_cache && !source_cache_hit) {
+        source_cache_store(model_path, &source.file_stat, source_sha);
     }
     ds4_expert_pack_entry *entries = NULL;
     if (!entries_load(&manifest, &source, fd, &entries,
@@ -1270,6 +1591,7 @@ static int expert_pack_open_impl(ds4_expert_pack *pack,
     pack->path = path_copy;
     memcpy(pack->source_sha256, manifest.source_sha256,
            sizeof(pack->source_sha256));
+    pack->source_identity_cache_hit = source_cache_hit;
     catalog_close(&source);
     return 1;
 }
@@ -1279,7 +1601,7 @@ int ds4_expert_pack_open(ds4_expert_pack *pack,
                          const char *pack_path,
                          char *error,
                          size_t error_size) {
-    return expert_pack_open_impl(pack, model_path, pack_path, 1,
+    return expert_pack_open_impl(pack, model_path, pack_path, 1, 1,
                                  error, error_size);
 }
 
@@ -1329,7 +1651,7 @@ static int verify_records(const char *model_path, const char *pack_path,
                           ds4_expert_pack_summary *summary,
                           char *error, size_t error_size) {
     ds4_expert_pack pack;
-    if (!expert_pack_open_impl(&pack, model_path, pack_path, 0,
+    if (!expert_pack_open_impl(&pack, model_path, pack_path, 0, 0,
                                error, error_size)) return 0;
     source_catalog source;
     if (!catalog_open(&source, model_path, error, error_size)) {

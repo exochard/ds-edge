@@ -2,6 +2,7 @@
 
 #include "ds4_expert_pack.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
@@ -113,6 +114,67 @@ static int restore_byte(const char *path, uint64_t offset, uint8_t value) {
     return ok;
 }
 
+static int cache_file_path(const char *cache_root, char *path,
+                           size_t path_size) {
+    char cache_directory[512];
+    int written = snprintf(cache_directory, sizeof(cache_directory),
+                           "%s/ds4", cache_root);
+    if (written < 0 || (size_t)written >= sizeof(cache_directory)) return 0;
+    DIR *directory = opendir(cache_directory);
+    if (!directory) return 0;
+    int found = 0;
+    struct dirent *entry;
+    while ((entry = readdir(directory)) != NULL) {
+        if (strncmp(entry->d_name, "source-v1-", 10) != 0) continue;
+        written = snprintf(path, path_size, "%s/%s", cache_directory,
+                           entry->d_name);
+        if (written > 0 && (size_t)written < path_size) {
+            found = 1;
+            break;
+        }
+    }
+    closedir(directory);
+    return found;
+}
+
+static int corrupt_cache(const char *cache_root) {
+    char path[512];
+    if (!cache_file_path(cache_root, path, sizeof(path))) return 0;
+    int fd = open(path, O_WRONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    const uint8_t marker = 'X';
+    int ok = pwrite(fd, &marker, 1, 0) == 1 && fsync(fd) == 0;
+    close(fd);
+    return ok;
+}
+
+static void remove_cache_tree(const char *cache_root) {
+    char cache_directory[512];
+    int written = snprintf(cache_directory, sizeof(cache_directory),
+                           "%s/ds4", cache_root);
+    if (written > 0 && (size_t)written < sizeof(cache_directory)) {
+        DIR *directory = opendir(cache_directory);
+        if (directory) {
+            struct dirent *entry;
+            while ((entry = readdir(directory)) != NULL) {
+                if (entry->d_name[0] == '.' &&
+                    (entry->d_name[1] == '\0' ||
+                     (entry->d_name[1] == '.' && entry->d_name[2] == '\0'))) {
+                    continue;
+                }
+                char path[512];
+                written = snprintf(path, sizeof(path), "%s/%s",
+                                   cache_directory, entry->d_name);
+                if (written > 0 && (size_t)written < sizeof(path))
+                    (void)unlink(path);
+            }
+            closedir(directory);
+            (void)rmdir(cache_directory);
+        }
+    }
+    (void)rmdir(cache_root);
+}
+
 static int fail(const char *message, const char *detail) {
     fprintf(stderr, "test_expert_pack: %s%s%s\n", message,
             detail && detail[0] ? ": " : "", detail ? detail : "");
@@ -129,6 +191,8 @@ int main(void) {
     snprintf(source, sizeof(source), "%s/source.gguf", directory);
     snprintf(pack_path, sizeof(pack_path), "%s/source.gguf.experts.ds4pack.gguf",
              directory);
+    char cache_root[512] = {0};
+    int cache_env_set = 0;
     uint64_t source_data_offset = 0;
     char error[512] = {0};
     ds4_expert_pack_summary summary;
@@ -168,9 +232,23 @@ int main(void) {
     uint64_t record_offset = 2u * DS4_EXPERT_PACK_ALIGNMENT;
 #if defined(__linux__)
     ds4_expert_pack pack;
+    int cache_written = snprintf(cache_root, sizeof(cache_root),
+                                 "%s/cache", directory);
+    if (cache_written <= 0 || (size_t)cache_written >= sizeof(cache_root) ||
+        mkdir(cache_root, 0700) != 0 ||
+        setenv("XDG_CACHE_HOME", cache_root, 1) != 0) {
+        result = fail("source identity cache setup failed", strerror(errno));
+        goto cleanup;
+    }
+    cache_env_set = 1;
     if (!ds4_expert_pack_open(&pack, source, pack_path,
                               error, sizeof(error))) {
         result = fail("runtime open failed", error);
+        goto cleanup;
+    }
+    if (pack.source_identity_cache_hit) {
+        result = fail("first runtime open unexpectedly used cache", NULL);
+        ds4_expert_pack_close(&pack);
         goto cleanup;
     }
     if (ds4_expert_pack_lookup(&pack, 0, 0) != NULL ||
@@ -200,6 +278,29 @@ int main(void) {
     free(record);
     ds4_expert_pack_close(&pack);
     if (result) goto cleanup;
+    if (!ds4_expert_pack_open(&pack, source, pack_path,
+                              error, sizeof(error))) {
+        result = fail("cached runtime open failed", error);
+        goto cleanup;
+    }
+    if (!pack.source_identity_cache_hit) {
+        result = fail("unchanged runtime open missed source cache", NULL);
+        ds4_expert_pack_close(&pack);
+        goto cleanup;
+    }
+    ds4_expert_pack_close(&pack);
+    if (!corrupt_cache(cache_root) ||
+        !ds4_expert_pack_open(&pack, source, pack_path,
+                              error, sizeof(error))) {
+        result = fail("corrupted source cache was not recoverable", error);
+        goto cleanup;
+    }
+    if (pack.source_identity_cache_hit) {
+        result = fail("corrupted source cache was accepted", NULL);
+        ds4_expert_pack_close(&pack);
+        goto cleanup;
+    }
+    ds4_expert_pack_close(&pack);
 #endif
 
     uint8_t saved;
@@ -256,6 +357,12 @@ int main(void) {
     }
 
 cleanup:
+#if defined(__linux__)
+    if (cache_env_set) {
+        (void)unsetenv("XDG_CACHE_HOME");
+        remove_cache_tree(cache_root);
+    }
+#endif
     (void)unlink(pack_path);
     (void)unlink(source);
     (void)rmdir(directory);

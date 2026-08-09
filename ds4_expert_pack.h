@@ -37,6 +37,7 @@ typedef struct {
     ds4_expert_pack_entry *entries;
     char *path;
     char source_sha256[65];
+    int source_identity_cache_hit;
 } ds4_expert_pack;
 
 typedef struct {
@@ -69,8 +70,10 @@ int ds4_expert_pack_verify(const char *model_path,
                            char *error,
                            size_t error_size);
 
-/* Runtime activation performs the same structural and complete-source hash
- * validation as the offline verifier, but does not scan every record. */
+/* Runtime activation validates the sidecar structure on every open and uses
+ * a stat-keyed source digest cache when the source identity is unchanged.
+ * Cache misses perform a complete source hash; offline verification always
+ * performs that complete hash. */
 int ds4_expert_pack_open(ds4_expert_pack *pack,
                          const char *model_path,
                          const char *pack_path,
