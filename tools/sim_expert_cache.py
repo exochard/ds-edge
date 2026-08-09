@@ -14,9 +14,24 @@ set, which no residency policy can beat at one-token capacity.
 Usage:
   python3 tools/sim_expert_cache.py trace.txt [capacity ...]
 Default capacities: 320 400 480 512 554 587 640 720 960.
+
+Two-tier usage:
+  python3 tools/sim_expert_cache.py trace.txt \
+      --gpu-slots 560 --host-slots 1900 --policy exclusive
+
+Repeat --host-slots and --policy to print a comparison matrix. The service
+model charges PCIe time for host hits and SSD plus PCIe time for SSD fills.
+The requested 560-slot comparison is:
+  python3 tools/sim_expert_cache.py trace.txt --gpu-slots 560 \
+      --host-slots 1900 --host-slots 2850 --host-slots 4750 \
+      --policy exclusive --policy inclusive
 """
+import argparse
 import sys
 from collections import OrderedDict
+
+
+PROJECTED_REQUESTS_PER_TOKEN = 258
 
 
 def parse(path):
@@ -85,9 +100,153 @@ def replay(tokens, capacity):
     return hits, misses, evictions, same_token_evict, total
 
 
+def lru_insert(lru, key, capacity):
+    """Insert key as MRU and return the evicted key, if any."""
+    if key in lru:
+        lru.move_to_end(key)
+        return None
+    lru[key] = None
+    if len(lru) > capacity:
+        victim, _ = lru.popitem(last=False)
+        return victim
+    return None
+
+
+def replay_two_tier(tokens, gpu_slots, host_slots, policy):
+    gpu = OrderedDict()
+    host = OrderedDict()
+    gpu_hits = host_hits = ssd_fills = 0
+
+    for tok in tokens:
+        for key in tok:
+            if key in gpu:
+                gpu_hits += 1
+                gpu.move_to_end(key)
+                if policy == "inclusive":
+                    if key not in host:
+                        raise AssertionError("inclusive host tier lost a GPU key")
+                    host.move_to_end(key)
+                continue
+
+            if key in host:
+                host_hits += 1
+                if policy == "exclusive":
+                    del host[key]
+                    victim = lru_insert(gpu, key, gpu_slots)
+                    if victim is not None:
+                        lru_insert(host, victim, host_slots)
+                else:
+                    host.move_to_end(key)
+                    lru_insert(gpu, key, gpu_slots)
+                continue
+
+            ssd_fills += 1
+            if policy == "inclusive":
+                host_victim = lru_insert(host, key, host_slots)
+                if host_victim is not None and host_victim in gpu:
+                    del gpu[host_victim]
+                lru_insert(gpu, key, gpu_slots)
+            else:
+                victim = lru_insert(gpu, key, gpu_slots)
+                if victim is not None:
+                    lru_insert(host, victim, host_slots)
+
+    total = gpu_hits + host_hits + ssd_fills
+    return gpu_hits, host_hits, ssd_fills, total
+
+
+def projected_service(gpu_hits, host_hits, ssd_fills, total,
+                      ssd_us, pcie_us, compute_ms):
+    if total == 0:
+        return compute_ms, 1000.0 / compute_ms
+    service_us_per_request = (
+        host_hits * pcie_us + ssd_fills * (ssd_us + pcie_us)
+    ) / total
+    ms_per_token = compute_ms + (
+        PROJECTED_REQUESTS_PER_TOKEN * service_us_per_request / 1000.0
+    )
+    return ms_per_token, 1000.0 / ms_per_token
+
+
+def two_tier_args(argv):
+    parser = argparse.ArgumentParser(
+        description="Replay a routed-expert trace through GPU and host LRUs.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""560-slot comparison:
+  python3 tools/sim_expert_cache.py TRACE --gpu-slots 560 \\
+      --host-slots 1900 --host-slots 2850 --host-slots 4750 \\
+      --policy exclusive --policy inclusive""")
+    parser.add_argument("trace")
+    parser.add_argument("--gpu-slots", type=int, required=True)
+    parser.add_argument("--host-slots", type=int, action="append", required=True)
+    parser.add_argument("--policy", choices=("exclusive", "inclusive"),
+                        action="append")
+    parser.add_argument("--ssd-us", type=float, default=450.0,
+                        help="SSD service time per expert copy (default: 450)")
+    parser.add_argument("--pcie-us", type=float, default=200.0,
+                        help="PCIe upload time per expert copy (default: 200)")
+    parser.add_argument("--compute-ms", type=float, default=60.0,
+                        help="fixed non-I/O time per token (default: 60)")
+    args = parser.parse_args(argv)
+    if args.gpu_slots <= 0:
+        parser.error("--gpu-slots must be positive")
+    if any(slots <= 0 for slots in args.host_slots):
+        parser.error("--host-slots must be positive")
+    if args.ssd_us < 0 or args.pcie_us < 0:
+        parser.error("--ssd-us and --pcie-us must be non-negative")
+    if args.compute_ms <= 0:
+        parser.error("--compute-ms must be positive")
+    args.host_slots = list(dict.fromkeys(args.host_slots))
+    args.policy = list(dict.fromkeys(args.policy or ["exclusive"]))
+    if "inclusive" in args.policy and any(
+            slots < args.gpu_slots for slots in args.host_slots):
+        parser.error("inclusive policy requires host slots >= GPU slots")
+    return args
+
+
+def print_trace_summary(tokens):
+    per_tok = [len(t) for t in tokens]
+    uniq = len({k for t in tokens for k in t})
+    ceil, _ = overlap_ceiling(tokens)
+    print(f"decode tokens: {len(tokens)}  requests/token avg "
+          f"{sum(per_tok)/len(per_tok):.1f}  min {min(per_tok)}  "
+          f"max {max(per_tok)}  unique (layer,expert) keys: {uniq}")
+    print(f"prev-token overlap ceiling: {100.0*ceil:.1f}% "
+          f"(hit-rate bound for one-token-scale caches)\n")
+
+
+def two_tier_main(argv):
+    args = two_tier_args(argv)
+    tokens = parse(args.trace)
+    print_trace_summary(tokens)
+    print(f"service model: {PROJECTED_REQUESTS_PER_TOKEN} requests/token, "
+          f"ssd={args.ssd_us:g} us, pcie={args.pcie_us:g} us, "
+          f"compute={args.compute_ms:g} ms\n")
+    print(f"{'gpu':>6} {'host':>7} {'policy':>10} {'gpu-hit%':>9} "
+          f"{'host-hit%':>10} {'ssd-fill%':>10} {'ms/token':>10} {'tok/s':>8}")
+    for policy in args.policy:
+        for host_slots in args.host_slots:
+            gh, hh, sf, total = replay_two_tier(
+                tokens, args.gpu_slots, host_slots, policy)
+            ms_per_token, tokens_per_sec = projected_service(
+                gh, hh, sf, total,
+                args.ssd_us, args.pcie_us, args.compute_ms)
+            print(f"{args.gpu_slots:>6} {host_slots:>7} {policy:>10} "
+                  f"{100.0*gh/total:>8.1f}% {100.0*hh/total:>9.1f}% "
+                  f"{100.0*sf/total:>9.1f}% {ms_per_token:>10.1f} "
+                  f"{tokens_per_sec:>8.2f}")
+
+
 def main():
     if len(sys.argv) < 2:
         sys.exit(__doc__)
+    two_tier_flags = {
+        "--gpu-slots", "--host-slots", "--policy",
+        "--ssd-us", "--pcie-us", "--compute-ms", "--help",
+    }
+    if any(arg.split("=", 1)[0] in two_tier_flags for arg in sys.argv[1:]):
+        two_tier_main(sys.argv[1:])
+        return
     tokens = parse(sys.argv[1])
     caps = [int(a) for a in sys.argv[2:]] or \
         [320, 400, 480, 512, 554, 587, 640, 720, 960]

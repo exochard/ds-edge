@@ -14,6 +14,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#if defined(__linux__)
+#include <sys/resource.h>
+#endif
 #include <time.h>
 #include <unistd.h>
 #include <unordered_map>
@@ -306,7 +309,64 @@ static uint64_t g_stream_persistent_total_evictions;
 static uint64_t g_stream_persistent_total_loaded_bytes;
 static uint32_t g_stream_persistent_peak_slots;
 
+/* Exact-Q2 pinned-host expert tier (PLAN step 4). Original file bytes for
+ * recently-missed (layer, expert) records live in a chunked pinned host
+ * arena between the SSD and the GPU cache: a GPU-cache miss whose bytes are
+ * host-resident uploads at PCIe speed instead of paying an SSD random read;
+ * a host miss O_DIRECT-reads the SSD straight into the host slot, which
+ * then doubles as the upload staging buffer (write-through fill, zero extra
+ * copies). Same laws as the GPU tier: LRU, (layer, expert) keying, fills
+ * and evictions only inside the per-layer load call, event-fenced slot
+ * reuse, kernels see device pointers only. The tier survives batch-prefill
+ * parks -- that is its value in mixed multi-session topology -- and is
+ * released with the persistent cache. Host LRU recency is updated on every
+ * request (GPU hits included), so LRU stack inclusion makes the combined
+ * hit rate equal a single LRU of the host capacity over the full request
+ * stream, which is exactly what the trace replayer projects. */
+#define DS4_CUDA_HOST_TIER_CHUNK_SLOTS 64u
+#define DS4_CUDA_HOST_TIER_MIN_SLOTS 512u
+#define DS4_CUDA_HOST_TIER_DEFAULT_GB 8ull
+
+typedef struct {
+    int initialized;
+    int disabled;
+    int pinned; /* 0: pageable arena, uploads bounce via the pinned ring */
+    const void *model_map;
+    uint64_t model_size;
+    uint32_t n_total_expert;
+    uint64_t gate_expert_bytes;
+    uint64_t down_expert_bytes;
+    uint64_t gate_region;  /* per-tensor region sizes inside one slot,     */
+    uint64_t down_region;  /* aligned so O_DIRECT can land in place        */
+    uint64_t slot_stride;
+    uint32_t capacity;
+    uint32_t count;
+    uint32_t n_chunks;
+    void **chunk_raw;
+    char **chunk_base;
+    uint32_t *key_for_physical;
+    uint32_t *physical_for_key;
+    uint64_t *last_used;
+    uint32_t *payload_delta;   /* 3 per slot: O_DIRECT round-down shifts   */
+    cudaEvent_t *upload_event; /* per-slot H2D fence (pinned mode)         */
+    uint8_t *upload_recorded;
+    uint64_t use_tick;
+    uint64_t hits;
+    uint64_t misses;
+    uint64_t evictions;
+    uint64_t fill_bytes;
+} cuda_stream_expert_host_tier;
+
+static cuda_stream_expert_host_tier g_stream_expert_host_tier;
+
+static uint64_t g_stream_host_total_hits;
+static uint64_t g_stream_host_total_misses;
+static uint64_t g_stream_host_total_evictions;
+static uint64_t g_stream_host_total_fill_bytes;
+static uint32_t g_stream_host_peak_slots;
+
 static void cuda_stream_persistent_cache_release(void);
+static void cuda_stream_host_tier_release(void);
 
 static int cuda_stream_selected_cache_uses_persistent_weights(void) {
     const cuda_stream_expert_persistent_cache *cache =
@@ -3083,6 +3143,7 @@ static void cuda_stream_persistent_cache_fold_stats(void) {
 static void cuda_stream_persistent_cache_release(void) {
     cuda_stream_expert_persistent_cache *cache =
             &g_stream_expert_persistent_cache;
+    cuda_stream_host_tier_release();
     cuda_stream_persistent_cache_fold_stats();
     const uint64_t requests =
             g_stream_persistent_total_hits + g_stream_persistent_total_misses;
@@ -3098,11 +3159,36 @@ static void cuda_stream_persistent_cache_release(void) {
                 hit_rate,
                 (unsigned long long)g_stream_persistent_total_evictions,
                 (double)g_stream_persistent_total_loaded_bytes / 1073741824.0);
+        const uint64_t host_requests =
+                g_stream_host_total_hits + g_stream_host_total_misses;
+        if (g_stream_host_peak_slots != 0 || host_requests != 0) {
+            const double host_rate = host_requests != 0 ?
+                    100.0 * (double)g_stream_host_total_hits /
+                    (double)host_requests : 0.0;
+            const double combined_rate = requests != 0 ?
+                    100.0 * (double)(g_stream_persistent_total_hits +
+                                     g_stream_host_total_hits) /
+                    (double)requests : 0.0;
+            fprintf(stderr,
+                    "ds4: CUDA host expert tier summary: slots=%u host-hits=%llu host-misses=%llu host-hit-rate=%.1f%% combined-hit-rate=%.1f%% evictions=%llu ssd-fills=%.2f GiB\n",
+                    g_stream_host_peak_slots,
+                    (unsigned long long)g_stream_host_total_hits,
+                    (unsigned long long)g_stream_host_total_misses,
+                    host_rate,
+                    combined_rate,
+                    (unsigned long long)g_stream_host_total_evictions,
+                    (double)g_stream_host_total_fill_bytes / 1073741824.0);
+        }
         g_stream_persistent_total_hits = 0;
         g_stream_persistent_total_misses = 0;
         g_stream_persistent_total_evictions = 0;
         g_stream_persistent_total_loaded_bytes = 0;
         g_stream_persistent_peak_slots = 0;
+        g_stream_host_total_hits = 0;
+        g_stream_host_total_misses = 0;
+        g_stream_host_total_evictions = 0;
+        g_stream_host_total_fill_bytes = 0;
+        g_stream_host_peak_slots = 0;
     }
     if (cache->arena) (void)cudaFree(cache->arena);
     free(cache->key_for_physical);
@@ -3169,6 +3255,728 @@ static uint32_t cuda_stream_persistent_cache_key(
         return UINT32_MAX;
     }
     return table->layer * DS4_CUDA_STREAM_CACHE_MAX_EXPERTS + expert;
+}
+
+static uint64_t cuda_stream_host_tier_target_bytes(void) {
+    uint64_t gb = DS4_CUDA_HOST_TIER_DEFAULT_GB;
+    const char *env = getenv("DS4_CUDA_HOST_EXPERT_TIER_GB");
+    if (env && env[0]) {
+        char *end = NULL;
+        unsigned long long v = strtoull(env, &end, 10);
+        if (end != env) gb = (uint64_t)v;
+    }
+    return gb * 1073741824ull;
+}
+
+static char *cuda_stream_host_tier_slot_base(
+        const cuda_stream_expert_host_tier *tier, uint32_t physical) {
+    return tier->chunk_base[physical / DS4_CUDA_HOST_TIER_CHUNK_SLOTS] +
+           (uint64_t)(physical % DS4_CUDA_HOST_TIER_CHUNK_SLOTS) *
+                   tier->slot_stride;
+}
+
+static char *cuda_stream_host_tier_region(
+        const cuda_stream_expert_host_tier *tier, uint32_t physical,
+        uint32_t tensor_kind) {
+    char *base = cuda_stream_host_tier_slot_base(tier, physical);
+    if (tensor_kind == 0u) return base;
+    if (tensor_kind == 1u) return base + tier->gate_region;
+    return base + 2u * tier->gate_region;
+}
+
+static void cuda_stream_host_tier_fold_stats(void) {
+    cuda_stream_expert_host_tier *tier = &g_stream_expert_host_tier;
+    if (!tier->initialized) return;
+    g_stream_host_total_hits += tier->hits;
+    g_stream_host_total_misses += tier->misses;
+    g_stream_host_total_evictions += tier->evictions;
+    g_stream_host_total_fill_bytes += tier->fill_bytes;
+    if (tier->capacity > g_stream_host_peak_slots) {
+        g_stream_host_peak_slots = tier->capacity;
+    }
+    tier->hits = 0;
+    tier->misses = 0;
+    tier->evictions = 0;
+    tier->fill_bytes = 0;
+}
+
+static void cuda_stream_host_tier_release(void) {
+    cuda_stream_expert_host_tier *tier = &g_stream_expert_host_tier;
+    if (!tier->initialized) return;
+    cuda_stream_host_tier_fold_stats();
+    /* The arena backs in-flight H2D copies; drain them before freeing any
+     * pinned region a DMA descriptor might still reference. */
+    if (g_stream_selected_upload_stream) {
+        (void)cudaStreamSynchronize(g_stream_selected_upload_stream);
+    }
+    if (tier->upload_event) {
+        for (uint32_t i = 0; i < tier->capacity; i++) {
+            if (tier->upload_event[i]) {
+                (void)cudaEventDestroy(tier->upload_event[i]);
+            }
+        }
+        free(tier->upload_event);
+    }
+    if (tier->chunk_raw) {
+        for (uint32_t i = 0; i < tier->n_chunks; i++) {
+            if (!tier->chunk_raw[i]) continue;
+            if (tier->pinned) {
+                (void)cudaFreeHost(tier->chunk_raw[i]);
+            } else {
+                free(tier->chunk_raw[i]);
+            }
+        }
+        free(tier->chunk_raw);
+    }
+    free(tier->chunk_base);
+    free(tier->key_for_physical);
+    free(tier->physical_for_key);
+    free(tier->last_used);
+    free(tier->payload_delta);
+    free(tier->upload_recorded);
+    memset(tier, 0, sizeof(*tier));
+}
+
+static int cuda_stream_host_tier_init(
+        const ds4_gpu_stream_expert_table *table) {
+    cuda_stream_expert_host_tier *tier = &g_stream_expert_host_tier;
+    if (tier->disabled) return 0;
+    if (tier->initialized) {
+        if (tier->model_map == table->model_map &&
+            tier->model_size == table->model_size &&
+            tier->n_total_expert == table->n_total_expert &&
+            tier->gate_expert_bytes == table->gate_expert_bytes &&
+            tier->down_expert_bytes == table->down_expert_bytes) {
+            return 1;
+        }
+        cuda_stream_host_tier_release();
+        tier->disabled = 1;
+        return 0;
+    }
+    if (!table || table->layer >= DS4_CUDA_STREAM_CACHE_MAX_LAYERS ||
+        table->n_total_expert == 0 ||
+        table->n_total_expert > DS4_CUDA_STREAM_CACHE_MAX_EXPERTS ||
+        table->gate_expert_bytes == 0 || table->down_expert_bytes == 0) {
+        return 0;
+    }
+    /* The tier reads the model through the streaming fd; a table that maps
+     * a different file than the fd would silently cache wrong bytes. */
+    if (g_model_fd < 0 ||
+        (g_model_fd_host_base != NULL &&
+         table->model_map != g_model_fd_host_base)) {
+        tier->disabled = 1;
+        return 0;
+    }
+    const uint64_t target = cuda_stream_host_tier_target_bytes();
+    if (target == 0) {
+        tier->disabled = 1;
+        return 0;
+    }
+    const uint64_t align = g_model_direct_align > 1 ?
+            g_model_direct_align : 4096u;
+    const uint64_t gate_region =
+            cuda_round_up(table->gate_expert_bytes, align) + align;
+    const uint64_t down_region =
+            cuda_round_up(table->down_expert_bytes, align) + align;
+    const uint64_t stride = 2u * gate_region + down_region;
+    const uint64_t key_count =
+            (uint64_t)DS4_CUDA_STREAM_CACHE_MAX_LAYERS *
+            DS4_CUDA_STREAM_CACHE_MAX_EXPERTS;
+    uint64_t capacity64 = target / stride;
+    if (capacity64 > key_count) capacity64 = key_count;
+    if (capacity64 < DS4_CUDA_HOST_TIER_MIN_SLOTS) {
+        fprintf(stderr,
+                "ds4: CUDA host expert tier disabled: %.2f GiB target holds "
+                "%llu slots, below the %u-slot floor\n",
+                (double)target / 1073741824.0,
+                (unsigned long long)capacity64,
+                DS4_CUDA_HOST_TIER_MIN_SLOTS);
+        tier->disabled = 1;
+        return 0;
+    }
+    const uint32_t capacity_target = (uint32_t)capacity64;
+    const uint32_t n_chunks_target =
+            (capacity_target + DS4_CUDA_HOST_TIER_CHUNK_SLOTS - 1u) /
+            DS4_CUDA_HOST_TIER_CHUNK_SLOTS;
+
+    void **chunk_raw = (void **)calloc(n_chunks_target, sizeof(*chunk_raw));
+    char **chunk_base = (char **)calloc(n_chunks_target, sizeof(*chunk_base));
+    if (!chunk_raw || !chunk_base) {
+        free(chunk_raw);
+        free(chunk_base);
+        tier->disabled = 1;
+        return 0;
+    }
+    /* Two passes down the degradation ladder: pinned chunks first, then the
+     * whole arena pageable with uploads bounced through the pinned staging
+     * ring. Chunked allocation keeps a partial pinned arena usable instead
+     * of betting 8-20 GiB on one cudaMallocHost against a fragmented
+     * address space. */
+    int pinned = 1;
+    uint32_t capacity = 0;
+    uint32_t n_chunks = 0;
+    for (int attempt = 0; attempt < 2; attempt++) {
+        pinned = attempt == 0;
+        capacity = 0;
+        n_chunks = 0;
+        for (uint32_t c = 0; c < n_chunks_target; c++) {
+            const uint32_t slots_left = capacity_target - capacity;
+            const uint32_t slots_this =
+                    slots_left < DS4_CUDA_HOST_TIER_CHUNK_SLOTS ?
+                    slots_left : DS4_CUDA_HOST_TIER_CHUNK_SLOTS;
+            const size_t chunk_bytes =
+                    (size_t)slots_this * stride + (size_t)align;
+            void *raw = NULL;
+            if (pinned) {
+                if (cudaMallocHost(&raw, chunk_bytes) != cudaSuccess) {
+                    (void)cudaGetLastError();
+                    raw = NULL;
+                }
+            } else {
+                raw = malloc(chunk_bytes);
+            }
+            if (!raw) break;
+            chunk_raw[c] = raw;
+            chunk_base[c] = (char *)cuda_align_ptr(raw, align);
+            capacity += slots_this;
+            n_chunks++;
+        }
+        if (capacity >= DS4_CUDA_HOST_TIER_MIN_SLOTS) break;
+        for (uint32_t c = 0; c < n_chunks; c++) {
+            if (pinned) {
+                (void)cudaFreeHost(chunk_raw[c]);
+            } else {
+                free(chunk_raw[c]);
+            }
+            chunk_raw[c] = NULL;
+            chunk_base[c] = NULL;
+        }
+        if (attempt == 0) {
+            fprintf(stderr,
+                    "ds4: CUDA host expert tier: pinned allocation stopped at "
+                    "%u of %u slots; retrying pageable with pinned-window "
+                    "uploads\n",
+                    capacity, capacity_target);
+#if defined(__linux__)
+            struct rlimit lock_limit;
+            if (getrlimit(RLIMIT_MEMLOCK, &lock_limit) == 0) {
+                fprintf(stderr,
+                        "ds4: RLIMIT_MEMLOCK cur=%llu max=%llu\n",
+                        (unsigned long long)lock_limit.rlim_cur,
+                        (unsigned long long)lock_limit.rlim_max);
+            }
+#endif
+        }
+    }
+    if (capacity < DS4_CUDA_HOST_TIER_MIN_SLOTS) {
+        for (uint32_t c = 0; c < n_chunks; c++) {
+            if (pinned) {
+                (void)cudaFreeHost(chunk_raw[c]);
+            } else {
+                free(chunk_raw[c]);
+            }
+        }
+        free(chunk_raw);
+        free(chunk_base);
+        fprintf(stderr,
+                "ds4: CUDA host expert tier disabled: allocation reached "
+                "%u slots, below the %u-slot floor\n",
+                capacity, DS4_CUDA_HOST_TIER_MIN_SLOTS);
+        tier->disabled = 1;
+        return 0;
+    }
+
+    uint32_t *key_for_physical = (uint32_t *)malloc(
+            (size_t)capacity * sizeof(*key_for_physical));
+    uint32_t *physical_for_key = (uint32_t *)malloc(
+            (size_t)key_count * sizeof(*physical_for_key));
+    uint64_t *last_used = (uint64_t *)calloc(
+            (size_t)key_count, sizeof(*last_used));
+    uint32_t *payload_delta = (uint32_t *)calloc(
+            (size_t)capacity * 3u, sizeof(*payload_delta));
+    cudaEvent_t *upload_event = (cudaEvent_t *)calloc(
+            (size_t)capacity, sizeof(*upload_event));
+    uint8_t *upload_recorded = (uint8_t *)calloc(
+            (size_t)capacity, sizeof(*upload_recorded));
+    int meta_ok = key_for_physical && physical_for_key && last_used &&
+                  payload_delta && upload_event && upload_recorded;
+    if (meta_ok && pinned) {
+        for (uint32_t i = 0; i < capacity; i++) {
+            if (cudaEventCreateWithFlags(&upload_event[i],
+                                         cudaEventDisableTiming) !=
+                cudaSuccess) {
+                (void)cudaGetLastError();
+                meta_ok = 0;
+                break;
+            }
+        }
+    }
+    if (!meta_ok) {
+        if (upload_event) {
+            for (uint32_t i = 0; i < capacity; i++) {
+                if (upload_event[i]) (void)cudaEventDestroy(upload_event[i]);
+            }
+        }
+        free(key_for_physical);
+        free(physical_for_key);
+        free(last_used);
+        free(payload_delta);
+        free(upload_event);
+        free(upload_recorded);
+        for (uint32_t c = 0; c < n_chunks; c++) {
+            if (pinned) {
+                (void)cudaFreeHost(chunk_raw[c]);
+            } else {
+                free(chunk_raw[c]);
+            }
+        }
+        free(chunk_raw);
+        free(chunk_base);
+        tier->disabled = 1;
+        return 0;
+    }
+    for (uint32_t i = 0; i < capacity; i++) {
+        key_for_physical[i] = UINT32_MAX;
+    }
+    for (uint64_t i = 0; i < key_count; i++) {
+        physical_for_key[i] = UINT32_MAX;
+    }
+
+    tier->model_map = table->model_map;
+    tier->model_size = table->model_size;
+    tier->n_total_expert = table->n_total_expert;
+    tier->gate_expert_bytes = table->gate_expert_bytes;
+    tier->down_expert_bytes = table->down_expert_bytes;
+    tier->gate_region = gate_region;
+    tier->down_region = down_region;
+    tier->slot_stride = stride;
+    tier->capacity = capacity;
+    tier->count = 0;
+    tier->n_chunks = n_chunks;
+    tier->chunk_raw = chunk_raw;
+    tier->chunk_base = chunk_base;
+    tier->key_for_physical = key_for_physical;
+    tier->physical_for_key = physical_for_key;
+    tier->last_used = last_used;
+    tier->payload_delta = payload_delta;
+    tier->upload_event = upload_event;
+    tier->upload_recorded = upload_recorded;
+    tier->pinned = pinned;
+    tier->initialized = 1;
+    fprintf(stderr,
+            "ds4: CUDA host expert tier: %u slots (%.2f GiB %s, %u chunks, "
+            "target %.2f GiB)\n",
+            capacity,
+            (double)capacity * (double)stride / 1073741824.0,
+            pinned ? "pinned" : "pageable+pinned-window",
+            n_chunks,
+            (double)target / 1073741824.0);
+    return 1;
+}
+
+static int cuda_stream_host_tier_ready(
+        const ds4_gpu_stream_expert_table *table) {
+    if (g_stream_expert_host_tier.disabled) return 0;
+    return cuda_stream_host_tier_init(table);
+}
+
+static void cuda_stream_host_tier_touch(uint32_t key) {
+    cuda_stream_expert_host_tier *tier = &g_stream_expert_host_tier;
+    if (!tier->initialized) return;
+    if (tier->physical_for_key[key] != UINT32_MAX) {
+        tier->last_used[key] = ++tier->use_tick;
+    }
+}
+
+/* Enqueue one tensor's H2D copy out of a host slot. Pinned arenas feed the
+ * copy engine directly from the slot region; the pageable fallback bounces
+ * through the pinned staging ring so the DMA still reads pinned memory
+ * (after the synchronous memcpy returns, the slot region is no longer
+ * referenced, so pageable mode needs no per-slot fence). */
+static int cuda_stream_host_tier_enqueue(
+        cuda_stream_expert_host_tier *tier, uint32_t physical,
+        uint32_t tensor_kind, char *gpu_dst, uint64_t bytes) {
+    const char *payload =
+            cuda_stream_host_tier_region(tier, physical, tensor_kind) +
+            tier->payload_delta[(uint64_t)physical * 3u + tensor_kind];
+    if (tier->pinned) {
+        return cuda_ok(cudaMemcpyAsync(gpu_dst, payload, (size_t)bytes,
+                                       cudaMemcpyHostToDevice,
+                                       g_stream_selected_upload_stream),
+                       "host tier expert upload");
+    }
+    if (g_stream_selected_stage_count == 0 ||
+        bytes > g_stream_selected_stage_bytes) {
+        return 0;
+    }
+    const uint32_t bi =
+            (uint32_t)(g_stream_selected_stage_next %
+                       g_stream_selected_stage_count);
+    g_stream_selected_stage_next =
+            (g_stream_selected_stage_next + 1u) %
+            g_stream_selected_stage_count;
+    if (g_stream_selected_stage_recorded[bi] &&
+        !cuda_ok(cudaEventSynchronize(g_stream_selected_stage_event[bi]),
+                 "host tier stage reuse wait")) {
+        return 0;
+    }
+    memcpy(g_stream_selected_stage[bi], payload, (size_t)bytes);
+    if (!cuda_ok(cudaMemcpyAsync(gpu_dst, g_stream_selected_stage[bi],
+                                 (size_t)bytes, cudaMemcpyHostToDevice,
+                                 g_stream_selected_upload_stream),
+                 "host tier bounced expert upload") ||
+        !cuda_ok(cudaEventRecord(g_stream_selected_stage_event[bi],
+                                 g_stream_selected_upload_stream),
+                 "host tier stage record")) {
+        return 0;
+    }
+    g_stream_selected_stage_recorded[bi] = 1;
+    return 1;
+}
+
+/* Validation-only diagnostic (DS4_CUDA_DIAG_HOST_TIER_VERIFY=1): on every
+ * host hit, re-read the file bytes and compare against the host slot before
+ * the upload. Defeats the tier's purpose while enabled; it exists to prove
+ * slot staleness impossible during bring-up, like the q8_f16 verifier. */
+static int cuda_stream_host_tier_verify(
+        cuda_stream_expert_host_tier *tier, uint32_t physical,
+        uint32_t tensor_kind, uint64_t src_offset, uint64_t bytes) {
+    static char *verify_raw;
+    static uint64_t verify_bytes;
+    if (!getenv("DS4_CUDA_DIAG_HOST_TIER_VERIFY")) return 1;
+    const uint64_t align = g_model_direct_align > 1 ?
+            g_model_direct_align : 4096u;
+    const uint64_t need = cuda_round_up(bytes, align) + 2u * align;
+    if (need > verify_bytes) {
+        free(verify_raw);
+        verify_raw = (char *)malloc((size_t)need + (size_t)align);
+        verify_bytes = verify_raw ? need : 0;
+        if (!verify_raw) return 1;
+    }
+    char *buf = (char *)cuda_align_ptr(verify_raw, align);
+    const char *fresh = NULL;
+    if (!cuda_model_stage_read_parallel(buf, verify_bytes, src_offset, bytes,
+                                        &fresh)) {
+        return 1;
+    }
+    const char *cached =
+            cuda_stream_host_tier_region(tier, physical, tensor_kind) +
+            tier->payload_delta[(uint64_t)physical * 3u + tensor_kind];
+    if (memcmp(fresh, cached, (size_t)bytes) != 0) {
+        fprintf(stderr,
+                "ds4: CUDA host expert tier VERIFY MISMATCH slot=%u kind=%u "
+                "offset=%llu bytes=%llu\n",
+                physical, tensor_kind,
+                (unsigned long long)src_offset, (unsigned long long)bytes);
+        return 0;
+    }
+    return 1;
+}
+
+struct cuda_stream_host_fill_job {
+    uint32_t compact_i;
+    uint32_t physical;   /* host slot */
+    uint32_t tensor_kind;
+    uint64_t src_offset;
+    uint64_t bytes;
+    char *region;
+    uint64_t region_bytes;
+    char *gpu_dst;
+};
+
+struct cuda_stream_host_fill_batch {
+    const std::vector<cuda_stream_host_fill_job> *jobs;
+    std::mutex mutex;
+    std::condition_variable condition;
+    std::vector<uint8_t> states; /* 0 pending, 1 ok, 2 failed */
+    bool failed;
+};
+
+/* Host-fill reads have no ring dependency: every destination region is
+ * distinct host memory, so the workers read at full queue depth without
+ * waiting for any consumer or event. */
+static void cuda_stream_host_fill_worker(
+        cuda_stream_host_fill_batch *batch,
+        cuda_stream_expert_host_tier *tier,
+        uint32_t worker_id,
+        uint32_t worker_count) {
+    const std::vector<cuda_stream_host_fill_job> &jobs = *batch->jobs;
+    for (uint32_t i = worker_id; i < jobs.size(); i += worker_count) {
+        {
+            std::lock_guard<std::mutex> lock(batch->mutex);
+            if (batch->failed) return;
+        }
+        const cuda_stream_host_fill_job &job = jobs[i];
+        const char *payload = NULL;
+        const bool ok = cuda_model_stage_read_parallel(
+                job.region, job.region_bytes, job.src_offset, job.bytes,
+                &payload) != 0;
+        if (ok) {
+            tier->payload_delta[(uint64_t)job.physical * 3u +
+                                job.tensor_kind] =
+                    (uint32_t)(payload - job.region);
+        }
+        std::lock_guard<std::mutex> lock(batch->mutex);
+        batch->states[i] = ok ? 1 : 2;
+        if (!ok) batch->failed = true;
+        batch->condition.notify_all();
+        if (!ok) return;
+    }
+}
+
+/* Serve one layer's GPU-cache misses from the host tier: host hits upload
+ * straight out of their slot, host misses acquire a slot (LRU victim,
+ * event-fenced), read the SSD into it in parallel, and upload from it.
+ * Returns 0 on any failure; the caller falls back to the untouched staging
+ * path for the whole miss batch (same bytes, loaded once more). */
+static int cuda_stream_host_tier_serve(
+        const ds4_gpu_stream_expert_table *table,
+        const std::vector<int32_t> &compact_ids,
+        const std::vector<uint8_t> &load_miss,
+        const std::vector<uint32_t> &physical_for_compact,
+        const std::vector<uint32_t> &load_order) {
+    cuda_stream_expert_host_tier *tier = &g_stream_expert_host_tier;
+    cuda_stream_expert_persistent_cache *cache =
+            &g_stream_expert_persistent_cache;
+    if (!tier->initialized) return 0;
+
+    uint32_t miss_count = 0;
+    for (uint32_t i = 0; i < compact_ids.size(); i++) {
+        if (load_miss[i]) miss_count++;
+    }
+    if (miss_count == 0) return 1;
+
+    /* The upload stream and the staging ring (pageable bounce plus the
+     * fallback path) come from the same pool the readahead path sizes. */
+    const uint64_t stage_align = g_model_direct_align > 1 ?
+            g_model_direct_align : 1;
+    const uint64_t max_tensor =
+            table->gate_expert_bytes > table->down_expert_bytes ?
+            table->gate_expert_bytes : table->down_expert_bytes;
+    if (!cuda_stream_selected_stage_pool_alloc(
+                max_tensor + 2u * stage_align)) {
+        return 0;
+    }
+
+    std::vector<uint8_t> host_hit;
+    std::vector<uint32_t> host_slot;
+    std::vector<cuda_stream_host_fill_job> jobs;
+    try {
+        host_hit.assign(compact_ids.size(), 0);
+        host_slot.assign(compact_ids.size(), UINT32_MAX);
+        jobs.reserve((size_t)miss_count * 3u);
+    } catch (...) {
+        return 0;
+    }
+
+    /* Pass 1, compact order: classify each GPU miss, acquire slots for host
+     * misses, and enqueue host-hit uploads immediately so PCIe overlaps the
+     * SSD reads below. */
+    for (uint32_t i = 0; i < compact_ids.size(); i++) {
+        if (!load_miss[i]) continue;
+        const uint32_t expert = (uint32_t)compact_ids[i];
+        const uint32_t key = cuda_stream_persistent_cache_key(table, expert);
+        if (key == UINT32_MAX) return 0;
+        uint32_t physical = tier->physical_for_key[key];
+        if (physical != UINT32_MAX) {
+            host_hit[i] = 1;
+            host_slot[i] = physical;
+            tier->hits++;
+            const uint32_t gpu_slot = physical_for_compact[i];
+            const uint64_t expert_u64 = expert;
+            const uint64_t srcs[3] = {
+                table->gate_offset + expert_u64 * table->gate_expert_bytes,
+                table->up_offset + expert_u64 * table->gate_expert_bytes,
+                table->down_offset + expert_u64 * table->down_expert_bytes
+            };
+            for (uint32_t kind = 0; kind < 3u; kind++) {
+                const uint64_t bytes = kind == 2u ?
+                        table->down_expert_bytes : table->gate_expert_bytes;
+                char *gpu_dst = kind == 0u ?
+                        cache->gate_ptr +
+                                (uint64_t)gpu_slot * table->gate_expert_bytes :
+                        kind == 1u ?
+                        cache->up_ptr +
+                                (uint64_t)gpu_slot * table->gate_expert_bytes :
+                        cache->down_ptr +
+                                (uint64_t)gpu_slot * table->down_expert_bytes;
+                if (!cuda_stream_host_tier_verify(tier, physical, kind,
+                                                  srcs[kind], bytes) ||
+                    !cuda_stream_host_tier_enqueue(tier, physical, kind,
+                                                   gpu_dst, bytes)) {
+                    return 0;
+                }
+            }
+            if (tier->pinned) {
+                if (!cuda_ok(cudaEventRecord(
+                                     tier->upload_event[physical],
+                                     g_stream_selected_upload_stream),
+                             "host tier hit fence record")) {
+                    return 0;
+                }
+                tier->upload_recorded[physical] = 1;
+            }
+            continue;
+        }
+        /* Host miss: acquire a slot before any I/O so the LRU metadata is
+         * settled for the whole batch, mirroring the GPU tier. */
+        if (tier->count < tier->capacity) {
+            physical = tier->count++;
+        } else {
+            uint64_t oldest = UINT64_MAX;
+            physical = UINT32_MAX;
+            for (uint32_t candidate = 0; candidate < tier->capacity;
+                 candidate++) {
+                const uint32_t candidate_key =
+                        tier->key_for_physical[candidate];
+                if (candidate_key != UINT32_MAX &&
+                    tier->last_used[candidate_key] < oldest) {
+                    oldest = tier->last_used[candidate_key];
+                    physical = candidate;
+                }
+            }
+            if (physical == UINT32_MAX) return 0;
+            /* Event fence: never recycle a host slot while an H2D copy still
+             * references its bytes. */
+            if (tier->upload_recorded[physical] &&
+                !cuda_ok(cudaEventSynchronize(tier->upload_event[physical]),
+                         "host tier victim fence")) {
+                return 0;
+            }
+            tier->upload_recorded[physical] = 0;
+            const uint32_t victim_key = tier->key_for_physical[physical];
+            tier->physical_for_key[victim_key] = UINT32_MAX;
+            tier->key_for_physical[physical] = UINT32_MAX;
+            tier->evictions++;
+        }
+        tier->key_for_physical[physical] = key;
+        tier->physical_for_key[key] = physical;
+        tier->last_used[key] = ++tier->use_tick;
+        tier->misses++;
+        tier->fill_bytes += 2u * table->gate_expert_bytes +
+                            table->down_expert_bytes;
+        host_slot[i] = physical;
+    }
+
+    /* Pass 2: fill jobs tensor-major in ascending expert order, the same
+     * SSD-friendly shape as the staging path. */
+    try {
+        for (uint32_t tensor_kind = 0; tensor_kind < 3u; tensor_kind++) {
+            for (uint32_t order_i = 0; order_i < load_order.size();
+                 order_i++) {
+                const uint32_t i = load_order[order_i];
+                if (!load_miss[i] || host_hit[i]) continue;
+                const uint64_t expert = (uint32_t)compact_ids[i];
+                const uint32_t gpu_slot = physical_for_compact[i];
+                const uint64_t src_base = tensor_kind == 0u ?
+                        table->gate_offset :
+                        tensor_kind == 1u ? table->up_offset :
+                        table->down_offset;
+                const uint64_t bytes = tensor_kind == 2u ?
+                        table->down_expert_bytes : table->gate_expert_bytes;
+                char *gpu_base = tensor_kind == 0u ? cache->gate_ptr :
+                        tensor_kind == 1u ? cache->up_ptr : cache->down_ptr;
+                cuda_stream_host_fill_job job;
+                job.compact_i = i;
+                job.physical = host_slot[i];
+                job.tensor_kind = tensor_kind;
+                job.src_offset = src_base + expert * bytes;
+                job.bytes = bytes;
+                job.region = cuda_stream_host_tier_region(
+                        tier, host_slot[i], tensor_kind);
+                job.region_bytes = tensor_kind == 2u ?
+                        tier->down_region : tier->gate_region;
+                job.gpu_dst = gpu_base + (uint64_t)gpu_slot * bytes;
+                jobs.push_back(job);
+            }
+        }
+    } catch (...) {
+        return 0;
+    }
+    if (jobs.empty()) return 1;
+
+    cuda_stream_host_fill_batch batch;
+    batch.jobs = &jobs;
+    batch.states.assign(jobs.size(), 0);
+    batch.failed = false;
+    const uint32_t worker_count =
+            jobs.size() < g_stream_selected_stage_count ?
+            (uint32_t)jobs.size() : g_stream_selected_stage_count;
+    std::vector<std::thread> workers;
+    try {
+        workers.reserve(worker_count);
+        for (uint32_t worker_id = 0; worker_id < worker_count; worker_id++) {
+            workers.emplace_back(cuda_stream_host_fill_worker,
+                                 &batch, tier, worker_id, worker_count);
+        }
+    } catch (...) {
+        {
+            std::lock_guard<std::mutex> lock(batch.mutex);
+            batch.failed = true;
+        }
+        batch.condition.notify_all();
+        for (std::thread &worker : workers) worker.join();
+        return 0;
+    }
+
+    /* Per-slot countdown: record the slot's fence after its third tensor
+     * upload is on the stream. */
+    std::vector<uint8_t> remaining;
+    try {
+        remaining.assign((size_t)tier->capacity, 0);
+    } catch (...) {
+        {
+            std::lock_guard<std::mutex> lock(batch.mutex);
+            batch.failed = true;
+        }
+        batch.condition.notify_all();
+        for (std::thread &worker : workers) worker.join();
+        return 0;
+    }
+    for (const cuda_stream_host_fill_job &job : jobs) {
+        remaining[job.physical]++;
+    }
+
+    int ok = 1;
+    for (uint32_t i = 0; i < jobs.size(); i++) {
+        {
+            std::unique_lock<std::mutex> lock(batch.mutex);
+            batch.condition.wait(lock, [&batch, i] {
+                return batch.states[i] != 0 || batch.failed;
+            });
+            if (batch.failed || batch.states[i] != 1) {
+                ok = 0;
+                break;
+            }
+        }
+        const cuda_stream_host_fill_job &job = jobs[i];
+        if (!cuda_stream_host_tier_enqueue(tier, job.physical,
+                                           job.tensor_kind, job.gpu_dst,
+                                           job.bytes)) {
+            ok = 0;
+            break;
+        }
+        if (--remaining[job.physical] == 0 && tier->pinned) {
+            if (!cuda_ok(cudaEventRecord(tier->upload_event[job.physical],
+                                         g_stream_selected_upload_stream),
+                         "host tier fill fence record")) {
+                ok = 0;
+                break;
+            }
+            tier->upload_recorded[job.physical] = 1;
+        }
+        cuda_model_drop_file_pages(job.src_offset, job.bytes);
+        cuda_model_discard_source_pages(table->model_map, table->model_size,
+                                        job.src_offset, job.bytes);
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(batch.mutex);
+        if (!ok) batch.failed = true;
+    }
+    batch.condition.notify_all();
+    for (std::thread &worker : workers) worker.join();
+    return ok;
 }
 
 static int cuda_stream_persistent_cache_init(
@@ -3401,6 +4209,13 @@ static int cuda_stream_persistent_cache_load_selected(
         return 0;
     }
 
+    /* The host tier ages by the full request stream, GPU hits included:
+     * with recency updates on every request, LRU stack inclusion keeps the
+     * GPU tier's contents a subset of the host tier's, so the combined hit
+     * rate equals a single host-sized LRU over the stream -- the quantity
+     * the trace replayer projects. Touches are metadata only. */
+    const int host_active = cuda_stream_host_tier_ready(table);
+
     /* Reserve all selected cache slots before issuing any I/O. This keeps
      * the LRU metadata coherent while the three source tensors are read in
      * source-offset order below. */
@@ -3408,6 +4223,7 @@ static int cuda_stream_persistent_cache_load_selected(
         const uint32_t expert = (uint32_t)compact_ids[i];
         const uint32_t key = cuda_stream_persistent_cache_key(table, expert);
         if (key == UINT32_MAX) return 0;
+        if (host_active) cuda_stream_host_tier_touch(key);
         uint32_t physical = cache->physical_for_key[key];
         const int hit = physical != UINT32_MAX;
         if (hit) {
@@ -3444,19 +4260,25 @@ static int cuda_stream_persistent_cache_load_selected(
             }
             if (physical == UINT32_MAX || physical >= cache->capacity) return 0;
 
-            const uint64_t expert_u64 = expert;
-            const uint64_t gate_src = table->gate_offset +
-                    expert_u64 * table->gate_expert_bytes;
-            const uint64_t up_src = table->up_offset +
-                    expert_u64 * table->gate_expert_bytes;
-            const uint64_t down_src = table->down_offset +
-                    expert_u64 * table->down_expert_bytes;
-            cuda_model_willneed_file_pages(gate_src,
-                                            table->gate_expert_bytes);
-            cuda_model_willneed_file_pages(up_src,
-                                            table->gate_expert_bytes);
-            cuda_model_willneed_file_pages(down_src,
-                                            table->down_expert_bytes);
+            /* willneed pulls the bytes into the page cache for the mmap
+             * fallback reader; host-tier-served misses read O_DIRECT into
+             * their host slot, so priming the page cache would double both
+             * the IO and the RAM cost of every fill. */
+            if (!host_active) {
+                const uint64_t expert_u64 = expert;
+                const uint64_t gate_src = table->gate_offset +
+                        expert_u64 * table->gate_expert_bytes;
+                const uint64_t up_src = table->up_offset +
+                        expert_u64 * table->gate_expert_bytes;
+                const uint64_t down_src = table->down_offset +
+                        expert_u64 * table->down_expert_bytes;
+                cuda_model_willneed_file_pages(gate_src,
+                                                table->gate_expert_bytes);
+                cuda_model_willneed_file_pages(up_src,
+                                                table->gate_expert_bytes);
+                cuda_model_willneed_file_pages(down_src,
+                                                table->down_expert_bytes);
+            }
             cache->key_for_physical[physical] = key;
             cache->physical_for_key[key] = physical;
             cache->last_used[key] = ++cache->use_tick;
@@ -3467,14 +4289,38 @@ static int cuda_stream_persistent_cache_load_selected(
         }
     }
 
+    /* Host tier first: hits skip the SSD entirely, misses fill their host
+     * slot and upload from it. A host-tier failure degrades the host tier
+     * only -- the staging path below then loads the whole miss batch, and
+     * the GPU tier never takes collateral damage. */
+    int host_served = 0;
+    if (host_active) {
+        host_served = cuda_stream_host_tier_serve(
+                table, compact_ids, load_miss, physical_for_compact,
+                load_order);
+        if (!host_served) {
+            if (g_stream_selected_upload_stream &&
+                !cuda_ok(cudaStreamSynchronize(g_stream_selected_upload_stream),
+                         "host tier fallback wait")) {
+                return 0;
+            }
+            cuda_stream_host_tier_release();
+            g_stream_expert_host_tier.disabled = 1;
+            fprintf(stderr,
+                    "ds4: CUDA host expert tier disabled after a load "
+                    "failure; continuing on the two-tier path\n");
+        }
+    }
+
     /* Gate, up, and down are separate large regions in the GGUF. Keeping
      * each region monotonic is materially friendlier to SSD request merging
      * than issuing three distant reads for every expert in route order. */
     std::vector<cuda_stream_selected_copy> copies;
-    bool copies_built = true;
+    bool copies_built = host_served == 0;
     try {
-        copies.reserve(compact_ids.size() * 3u);
-        for (uint32_t tensor_kind = 0; tensor_kind < 3u; tensor_kind++) {
+        if (copies_built) copies.reserve(compact_ids.size() * 3u);
+        for (uint32_t tensor_kind = 0; copies_built && tensor_kind < 3u;
+             tensor_kind++) {
             for (uint32_t order_i = 0; order_i < load_order.size(); order_i++) {
                 const uint32_t i = load_order[order_i];
                 if (!load_miss[i]) continue;
@@ -3503,7 +4349,7 @@ static int cuda_stream_persistent_cache_load_selected(
         !cuda_stream_selected_copy_blocks_readahead(copies)) {
         copies_built = false;
     }
-    if (!copies_built) {
+    if (!host_served && !copies_built) {
         for (uint32_t tensor_kind = 0; tensor_kind < 3u; tensor_kind++) {
             for (uint32_t order_i = 0; order_i < load_order.size(); order_i++) {
                 const uint32_t i = load_order[order_i];
@@ -6383,11 +7229,14 @@ extern "C" void ds4_gpu_print_memory_report(const char *label) {
                                    sc->slot_selected_capacity;
     const uint64_t persistent_bytes =
             pc->initialized ? (uint64_t)pc->capacity * pc->slot_bytes : 0;
+    const cuda_stream_expert_host_tier *ht = &g_stream_expert_host_tier;
+    const uint64_t host_tier_bytes =
+            ht->initialized ? (uint64_t)ht->capacity * ht->slot_stride : 0;
     fprintf(stderr,
             "ds4: CUDA memory report %s: free %.2f MiB total %.2f MiB | "
             "generic %.2f MiB (arenas %.2f) q8_f16 %.2f q8_f32 %.2f "
             "transient %.2f scratch %.2f tt %.2f derived %.2f "
-            "compact %.2f persistent %.2f\n",
+            "compact %.2f persistent %.2f host-tier %.2f (%s)\n",
             label ? label : "",
             (double)free_b / 1048576.0,
             (double)total_b / 1048576.0,
@@ -6400,7 +7249,10 @@ extern "C" void ds4_gpu_print_memory_report(const char *label) {
             (double)g_tt_scratch_bytes / 1048576.0,
             (double)g_derived_artifact_bytes / 1048576.0,
             (double)compact_bytes / 1048576.0,
-            (double)persistent_bytes / 1048576.0);
+            (double)persistent_bytes / 1048576.0,
+            (double)host_tier_bytes / 1048576.0,
+            !ht->initialized ? "off" :
+                    ht->pinned ? "pinned" : "pageable");
 }
 
 extern "C" void ds4_gpu_set_quality(bool quality) {
