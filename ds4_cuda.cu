@@ -238,10 +238,9 @@ static cudaStream_t g_stream_selected_upload_stream;
 static uint32_t g_stream_selected_last_layer;
 static int g_stream_selected_route_seen;
 static uint32_t g_stream_selected_route_wraps;
-/* Set by the batch (prefill) selected-load wrapper, consumed by the decode
- * wrapper: the first decode after a batch prefill drops the chunk-sized
- * compact expert buffers so the persistent expert cache can claim the freed
- * VRAM. */
+/* Set by the batch (prefill) selected-load wrapper and consumed by the decode
+ * wrapper to gate batch-to-decode cleanup. Non-batch selected loads establish
+ * decode ownership independently. */
 static int g_stream_prefill_phase_seen;
 /* Streamed-MoE phase controller. VRAM that only one phase can use is traded
  * at the two phase switches: entering decode releases the batch-only derived
@@ -34794,8 +34793,6 @@ extern "C" int ds4_gpu_stream_expert_cache_begin_selected_load(
          * growth allocates are decode-tagged so the next prefill switch
          * can reclaim exactly them. */
         g_model_cache_full = 0;
-        g_model_decode_phase_active = 1;
-        g_model_first_decode_seen = 1;
         /* The batch transient float shrinks to the decode target at the
          * next layer boundary; freeing it here could invalidate pointers
          * the first decode layer already resolved. */
@@ -34804,6 +34801,8 @@ extern "C" int ds4_gpu_stream_expert_cache_begin_selected_load(
             ds4_gpu_print_memory_report("decode switch after release");
         }
     }
+    g_model_decode_phase_active = 1;
+    g_model_first_decode_seen = 1;
     return cuda_stream_selected_cache_begin_load(table, selected_ids,
                                                  n_selected);
 }
