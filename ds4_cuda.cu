@@ -137,15 +137,15 @@ static char *g_model_path_hint;
 /* Decode phase is completing the generic first-touch set; arena chunks
  * allocated now are decode-tagged and reclaimed at the prefill switch. */
 static int g_model_decode_phase_active;
-/* Set at the session's first decode switch and never cleared while the
- * model stays registered. The prefill-core working set is exactly the
- * chunks grown before this point; anything allocated later is
- * phase-transient growth. Without this, growth that a decode clamp pushed
- * into the next batch walk landed in permanent chunks and the resident set
- * ratcheted up case over case (measured 20260808: the mixed-context vector
- * suite climbed to 7.43 GiB of arenas and OOMed the long-case prefill once
- * the expert cache started engaging). */
+/* Set before the first non-batch selected load and never cleared while the
+ * model stays registered. Chunks grown from this point are reclaimable at a
+ * later batch-prefill boundary; g_model_decode_phase_active separately owns
+ * decode-specific arena and transient sizing. */
 static int g_model_first_decode_seen;
+/* A short prefill can use the non-batch path before a real batch marker. Its
+ * first-touch core is reclaimable, but optional derived caches must not claim
+ * that newly freed phase budget before the resumed batch can use it. */
+static int g_model_early_core_reclaim_pending;
 static uint64_t g_model_transient_bytes;
 /* Pre-owned transient slab: the transient float is a budgeted co-tenant of
  * the VRAM controller, so its core is carved out up front instead of being
@@ -1979,6 +1979,7 @@ static void cuda_q8_f16_cache_disable_after_failure(const char *what, uint64_t r
 static int cuda_q8_f16_cache_allowed(const char *label, uint64_t in_dim, uint64_t out_dim) {
     if (g_quality_mode) return 0;
     if (g_q8_cache_suppressed) return 0;
+    if (g_q8_cache_disabled_after_pressure) return 0;
     if (g_q8_f16_disabled_after_oom) return 0;
     if (getenv("DS4_CUDA_NO_Q8_F16_CACHE") != NULL) return 0;
     if (cuda_q8_f16_cache_limit_bytes() == 0) return 0;
@@ -5273,6 +5274,7 @@ static void cuda_model_range_release_all(void) {
     g_model_range_bytes = 0;
     g_model_first_decode_seen = 0;
     g_model_decode_phase_active = 0;
+    g_model_early_core_reclaim_pending = 0;
     cuda_model_load_progress_reset();
 }
 
@@ -5359,14 +5361,10 @@ extern "C" int ds4_gpu_streaming_epoch_boundary(void) {
     return 1;
 }
 
-/* Reclaim the decode-phase generic tail at the prefill switch. Decode
- * completes the first-touch set into fresh decode-tagged arena chunks;
- * the next batch prefill needs that VRAM for its workspace and chunk-union
- * buffers, and prefill's own headroom clamp would never have admitted
- * those ranges. Freeing exactly the decode-tagged chunks plus the
- * transient float is the one bounded rebalance per phase switch; the
- * prefill-phase first-touch core stays resident, and the tail re-forms
- * over the next decode's first walks. */
+/* Reclaim decode-owned generic chunks at the prefill switch. A real batch
+ * prefill keeps its first-touch core resident; an initial short prefill can
+ * use the non-batch path, so its core is reclaimed once before a resumed
+ * batch. The tail then re-forms over the next decode walks. */
 static void cuda_model_decode_tail_reclaim(void) {
     if (!g_ssd_streaming_mode ||
         (!g_model_decode_phase_active && !g_model_first_decode_seen)) {
@@ -5425,6 +5423,13 @@ static void cuda_model_decode_tail_reclaim(void) {
         g_model_arenas.swap(kept_arenas);
         g_model_range_bytes = g_model_range_bytes >= dropped_range_bytes ?
                 g_model_range_bytes - dropped_range_bytes : 0;
+    }
+    if (g_model_early_core_reclaim_pending && dropped_chunk_bytes != 0) {
+        g_model_early_core_reclaim_pending = 0;
+        g_q8_cache_disabled_after_pressure = 1;
+        fprintf(stderr,
+                "ds4: CUDA reserved reclaimed short-prefill core for the "
+                "resumed batch; optional q8 cache growth disabled\n");
     }
     cuda_model_transient_release_all();
     cuda_model_transient_slab_ensure();
@@ -34770,6 +34775,7 @@ extern "C" int ds4_gpu_stream_expert_cache_begin_selected_load(
         const ds4_gpu_stream_expert_table *table,
         const int32_t                     *selected_ids,
         uint32_t                           n_selected) {
+    const int follows_batch_prefill = g_stream_prefill_phase_seen;
     if (g_stream_prefill_phase_seen) {
         g_stream_prefill_phase_seen = 0;
         g_stream_batch_phase = 0;
@@ -34793,6 +34799,7 @@ extern "C" int ds4_gpu_stream_expert_cache_begin_selected_load(
          * growth allocates are decode-tagged so the next prefill switch
          * can reclaim exactly them. */
         g_model_cache_full = 0;
+        g_model_decode_phase_active = 1;
         /* The batch transient float shrinks to the decode target at the
          * next layer boundary; freeing it here could invalidate pointers
          * the first decode layer already resolved. */
@@ -34801,7 +34808,9 @@ extern "C" int ds4_gpu_stream_expert_cache_begin_selected_load(
             ds4_gpu_print_memory_report("decode switch after release");
         }
     }
-    g_model_decode_phase_active = 1;
+    if (!follows_batch_prefill && !g_model_first_decode_seen) {
+        g_model_early_core_reclaim_pending = 1;
+    }
     g_model_first_decode_seen = 1;
     return cuda_stream_selected_cache_begin_load(table, selected_ids,
                                                  n_selected);

@@ -52,6 +52,8 @@ grep -aq 'processing 29 input tokens' "$tmpdir/stderr.txt" || \
     fail "the 29-token resumed prefill was not observed"
 grep -aq 'CUDA phase switch to prefill reclaimed decode weight tail' \
     "$tmpdir/stderr.txt" || fail "decode-tail reclamation was not observed"
+grep -aq 'CUDA reserved reclaimed short-prefill core for the resumed batch' \
+    "$tmpdir/stderr.txt" || fail "reclaimed core was not reserved from optional cache growth"
 if grep -aiEq 'allocation failed|allocation failure|out of memory|resumed prefill failed' \
     "$tmpdir/stderr.txt"; then
     fail "an allocation or resumed-prefill failure was reported"
@@ -61,6 +63,9 @@ fi
 summary=$(grep -a '^ds4: prefill:' "$tmpdir/stderr.txt" | tail -n 1)
 reclaim=$(grep -a 'CUDA phase switch to prefill reclaimed decode weight tail' \
     "$tmpdir/stderr.txt" | tail -n 1)
+reserve=$(grep -a 'CUDA reserved reclaimed short-prefill core for the resumed batch' \
+    "$tmpdir/stderr.txt" | tail -n 1)
 echo "cuda-resumed-prefill: PASS"
+echo "cuda-resumed-prefill: $reserve"
 echo "cuda-resumed-prefill: $reclaim"
 echo "cuda-resumed-prefill: $summary"
