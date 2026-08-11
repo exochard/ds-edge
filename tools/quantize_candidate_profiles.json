@@ -1,0 +1,38 @@
+{
+  "schema_version": 1,
+  "profiles": [
+    {
+      "name": "current-q2",
+      "purpose": "Current Flash routed Q2 accounting baseline",
+      "experts": "iq2_xxs",
+      "routed_w2": "q2_k",
+      "attention_proj": "q8_0",
+      "attention": "q8_0",
+      "shared": "q8_0",
+      "output": "q8_0",
+      "dense": "q4_k"
+    },
+    {
+      "name": "q2-q4-down",
+      "purpose": "Current gate/up IQ2 with higher precision routed down experts",
+      "experts": "iq2_xxs",
+      "routed_w2": "q4_k",
+      "attention_proj": "q8_0",
+      "attention": "q8_0",
+      "shared": "q8_0",
+      "output": "q8_0",
+      "dense": "q4_k"
+    },
+    {
+      "name": "q4-routed",
+      "purpose": "Whole routed-expert Q4 candidate",
+      "experts": "q4_k",
+      "routed_w2": "q4_k",
+      "attention_proj": "q8_0",
+      "attention": "q8_0",
+      "shared": "q8_0",
+      "output": "q8_0",
+      "dense": "q4_k"
+    }
+  ]
+}

@@ -2,6 +2,58 @@
   <img src="logo.svg" alt="DwarfStar logo" width="220">
 </p>
 
+# ds-edge — DeepSeek V4 Flash for modest hardware
+
+`ds-edge` is a downstream fork of [DwarfStar (`ds4`)](https://github.com/antirez/ds4),
+Salvatore “antirez” Sanfilippo’s specialized engine for making demanding
+models usable on ordinary hardware.
+
+The upstream project and its authors remain credited. The DwarfStar
+documentation is retained below because its architecture and design goals
+are the foundation of this fork.
+
+## Fork goal
+
+This fork focuses on making the official DeepSeek-V4-Flash-0731 Q2 imatrix
+GGUF useful on one RTX 4060 Ti with 16 GiB of VRAM and approximately 30 GiB
+of system RAM, and on similar common hardware.
+
+The priority is reliable, quality-preserving daily use:
+
+* bounded SSD → pinned-host → GPU movement;
+* automatic low-memory budgeting and recovery;
+* preserved answer quality;
+* measured quality-adjusted throughput rather than headline numbers.
+
+## Current branch status
+
+The active branch is `deepseek-v4-flash-0731`.
+
+The 8 GiB pinned-host expert tier and the exact-byte routed-expert sidecar
+are implemented. The Flash-0731 vector and 100-case scorer gates matched the
+baseline, including `avg_nll=0.401186382`. The strongest observed same-text
+`ctx8192/gen512` comparison was approximately 4.58 tok/s without the packed
+sidecar and 5.34 tok/s with it.
+
+That comparison used different observed slot counts, so it is not a fixed
+capacity or universal percentage claim. Source-identity caching is also
+implemented.
+
+The repeated short-prefill allocation blocker is fixed: the persistent-cache
+guard and generic arena now preserve a 768 MiB working-set reservation, and
+the focused CUDA regression passes repeatedly. The exact tool-call quality
+path also passes end-to-end, while the official vectors and 100-case scorer
+remain bit-identical. The remaining work is artifact-gated: a new NLL/byte
+quantization candidate needs the original higher-precision source, MLA state
+reduction needs a CUDA latent-cache parity design, and DSpark throughput needs
+its checkpoint-specific support GGUF. The offline candidate planner and DSpark
+support auditor are now present; GPU/runtime validation is intentionally paused
+while the card is in use. This branch is still active engineering work and does
+not have release signoff.
+
+The upstream DwarfStar documentation follows. Fork-specific status in this
+section and in `HANDOFF.md` takes precedence over inherited status text.
+
 **DwarfStar** is a small native inference engine optimized first for
 **DeepSeek V4 Flash**. It also supports **GLM 5.2** and, on very high-memory
 machines, **DeepSeek V4 PRO**. It is self-contained and deliberately narrow,

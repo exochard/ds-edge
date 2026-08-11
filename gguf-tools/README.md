@@ -153,6 +153,69 @@ gguf-tools/deepseek4-quantize \
 `--compare-tensor` regenerates a single tensor and byte-compares it against the
 template or `--compare-gguf`.  `--threads N` controls routed-expert workers.
 
+`--dry-run` also emits a deterministic `precision_manifest` containing the
+imatrix provenance, per-format tensor counts and byte totals, routed-layer
+expert-slot bytes, and padded output size.  The manifest is stored in generated
+GGUF metadata under `quantize.ds4.precision_manifest` and the two
+`quantize.ds4.tensor_bytes_*` keys.  It can be attached to an offline route
+replay so cache capacities are reported in physical bytes rather than only
+abstract slot counts:
+
+```sh
+gguf-tools/deepseek4-quantize \
+  --hf ../deepseek-v4-quants/hf/DeepSeek-V4-Flash \
+  --template MODEL.gguf \
+  --dry-run --experts iq2_xxs --routed-w2 q2_k \
+  > /tmp/ds4-precision-plan.log
+
+python3 tools/sim_expert_cache.py route-trace.txt 560 640 \
+  --precision-manifest /tmp/ds4-precision-plan.log
+```
+
+This is accounting and cache-planning instrumentation; it does not claim that
+static byte accounting is an activation-aware NLL/error-budget search.  A real
+error-budget candidate still requires the original higher-precision source and
+calibration measurements.
+
+The repository also carries a deterministic candidate planner. It generates
+the exact dry-run and future materialization argv vectors without invoking a
+shell, and it can later classify JSONL quality/speed results only when all
+required runtime fields are present:
+
+```sh
+python3 tools/quantize_candidate_search.py plan \
+  --profile-file tools/quantize_candidate_profiles.json \
+  --hf /path/to/DeepSeek-V4-Flash \
+  --template MODEL.gguf \
+  --imatrix /path/to/flash-routed-moe.dat \
+  --output-dir /tmp/ds4-candidates \
+  --json-out /tmp/ds4-candidate-plan.json
+```
+
+Add `--run-dry-run` only when the source and template are available. For a
+normal candidate it reads the template metadata and computes the quantizer
+plan without converting tensor payloads; DSpark support mode is the separate
+path that reads safetensors shard headers. Neither path runs inference.
+Candidate acceptance is a separate, explicit step using the recorded `avg_nll`,
+`first_match`, `avg_lcp`, `prefill_tps`, and `gen_tps` values:
+
+```sh
+python3 tools/quantize_candidate_search.py evaluate \
+  --results /tmp/ds4-candidate-results.jsonl \
+  --baseline /tmp/ds4-baseline.json \
+  --max-nll-delta 0.005 \
+  --min-first-match 55 \
+  --min-avg-lcp 4.760 \
+  --min-prefill-ratio 0.95 \
+  --min-gen-ratio 0.95 \
+  --json-out /tmp/ds4-candidate-evaluation.json
+```
+
+Missing evidence is reported as `incomplete`, never interpreted as a zero or
+as acceptance. The shipped `tools/quantize_candidate_profiles.json` contains
+the current Q2 accounting baseline, a higher-precision routed-down candidate,
+and a whole-routed-Q4 candidate; these are search inputs, not quality claims.
+
 ## Convert A DSpark Support Checkpoint
 
 The DSpark Flash checkpoint is published as Hugging Face safetensors and stores
@@ -187,6 +250,22 @@ defaults match the published Flash DSpark config: block size 5, target layers
 40,41,42, Markov rank 256, and noise token 128799.  Override them with
 `--dspark-block-size`, `--dspark-target-layers`, `--dspark-markov-rank`, and
 `--dspark-noise-token-id` if converting a different checkpoint.
+
+Before using a support GGUF in a runtime gate, audit its metadata and tensor
+directory without loading CUDA:
+
+```sh
+python3 tools/audit_dspark_support.py \
+  gguf/DeepSeek-V4-Flash-DSpark-support-0731.gguf
+```
+
+The auditor requires the DSpark architecture metadata, three stages, target
+layers 40/41/42, the published block/rank/noise values, stage-correct `mtp.*`
+tensor families, runtime-compatible ranks/shapes/types, 256 experts per routed
+tensor, aligned non-overlapping payload ranges, and a complete file-bounds
+check. Structural metadata acceptance is only the artifact gate;
+`make dspark-acceptance` and `make dspark-verify-depth` remain required before
+claiming output identity or effective throughput.
 
 Before a full write, regenerate one support tensor and record its checksum:
 
