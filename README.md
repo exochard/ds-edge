@@ -55,9 +55,9 @@ MLA-specific state representation is retained after evaluation. DSpark is
 also deliberately deferred from baseline closure: its support audit,
 stage-wise residency, exact-output, and depth checks pass, but measured
 effective throughput is below ordinary target-only decoding. It remains
-experimental and opt-in, not a production requirement. The current worktree
-still contains uncommitted integration changes; no release commit or push has
-been made.
+experimental and opt-in, not a production requirement. The accepted
+integration changes are preserved in local commit `bfe815d`; nothing has been
+pushed or released upstream.
 
 The upstream DwarfStar documentation follows. Fork-specific status in this
 section and in `HANDOFF.md` takes precedence over inherited status text.
