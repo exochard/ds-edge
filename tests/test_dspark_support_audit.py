@@ -7,9 +7,11 @@ import unittest
 
 from tools.audit_dspark_support import (
     AuditError,
+    TensorInfo,
     audit_support,
     parse_target_layers,
     required_suffixes_for_stage,
+    stage_payload_bytes,
     tensor_size,
 )
 
@@ -28,6 +30,18 @@ class DSparkSupportAuditTests(unittest.TestCase):
         self.assertNotIn("norm.weight", middle)
         with self.assertRaises(AuditError):
             parse_target_layers("40,40")
+
+    def test_stage_payload_bytes_preserves_stage_boundaries(self):
+        stages = {
+            0: {
+                "small": TensorInfo("mtp.0.small", (1,), 0, 0, 11),
+                "large": TensorInfo("mtp.0.large", (1,), 0, 32, 29),
+            },
+            1: {
+                "middle": TensorInfo("mtp.1.middle", (1,), 0, 0, 17),
+            },
+        }
+        self.assertEqual(stage_payload_bytes(stages), {0: 40, 1: 17})
 
     def test_malformed_or_missing_support_is_rejected(self):
         with tempfile.TemporaryDirectory() as directory:

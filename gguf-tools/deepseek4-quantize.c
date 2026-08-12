@@ -35,6 +35,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdarg.h>
 #include <pthread.h>
 
 #if defined(_WIN32)
@@ -45,6 +46,9 @@
 #define DS4_KV_QUANTIZE_IMATRIX_DATASET   "quantize.imatrix.dataset"
 #define DS4_KV_QUANTIZE_IMATRIX_N_ENTRIES "quantize.imatrix.entries_count"
 #define DS4_KV_QUANTIZE_IMATRIX_N_CHUNKS  "quantize.imatrix.chunks_count"
+#define DS4_KV_QUANTIZE_PRECISION_MANIFEST "quantize.ds4.precision_manifest"
+#define DS4_KV_QUANTIZE_TENSOR_BYTES       "quantize.ds4.tensor_bytes_unpadded"
+#define DS4_KV_QUANTIZE_TENSOR_BYTES_PADDED "quantize.ds4.tensor_bytes_padded"
 #define DS4_GGUF_DEFAULT_ALIGNMENT 32
 
 typedef enum {
@@ -1564,7 +1568,9 @@ typedef struct {
     size_t meta_size;
     size_t data_offset;
     size_t tensor_bytes;
+    size_t tensor_bytes_unpadded;
     size_t alignment;
+    char *precision_manifest;
 } output_context;
 
 static size_t gguf_scalar_size(uint32_t type) {
@@ -1640,8 +1646,8 @@ static void write_gguf_string(FILE *fp, const char *s) {
     if (n && fwrite(s, 1, (size_t)n, fp) != (size_t)n) die("write string failed");
 }
 
-static bool is_imatrix_kv_key(const char *key) {
-    return str_starts(key, "quantize.imatrix.");
+static bool is_quantize_generated_kv_key(const char *key) {
+    return str_starts(key, "quantize.imatrix.") || str_starts(key, "quantize.ds4.");
 }
 
 static size_t extra_imatrix_kv_size(const imatrix_store *im) {
@@ -1679,6 +1685,50 @@ static void write_imatrix_kvs(FILE *fp, const imatrix_store *im) {
         write_u32(fp, GGUF_TYPE_UINT64);
         write_u64(fp, (uint64_t)im->chunks);
     }
+}
+
+static void manifest_append(char **buf, size_t *len, size_t *cap, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    int needed = vsnprintf(NULL, 0, fmt, ap);
+    va_end(ap);
+    if (needed < 0) die("formatting precision manifest failed");
+    size_t required = *len + (size_t)needed + 1;
+    if (required > *cap) {
+        size_t next = *cap ? *cap : 256;
+        while (next < required) next *= 2;
+        *buf = xrealloc(*buf, next);
+        *cap = next;
+    }
+    va_start(ap, fmt);
+    vsnprintf(*buf + *len, *cap - *len, fmt, ap);
+    va_end(ap);
+    *len += (size_t)needed;
+}
+
+static size_t extra_precision_kv_size(const output_context *out) {
+    return gguf_string_size(DS4_KV_QUANTIZE_PRECISION_MANIFEST) + 4 +
+               gguf_string_size(out->precision_manifest) +
+           gguf_string_size(DS4_KV_QUANTIZE_TENSOR_BYTES) + 4 + 8 +
+           gguf_string_size(DS4_KV_QUANTIZE_TENSOR_BYTES_PADDED) + 4 + 8;
+}
+
+static uint64_t extra_precision_kv_count(void) {
+    return 3;
+}
+
+static void write_precision_kvs(FILE *fp, const output_context *out) {
+    write_gguf_string(fp, DS4_KV_QUANTIZE_PRECISION_MANIFEST);
+    write_u32(fp, GGUF_TYPE_STRING);
+    write_gguf_string(fp, out->precision_manifest);
+
+    write_gguf_string(fp, DS4_KV_QUANTIZE_TENSOR_BYTES);
+    write_u32(fp, GGUF_TYPE_UINT64);
+    write_u64(fp, (uint64_t)out->tensor_bytes_unpadded);
+
+    write_gguf_string(fp, DS4_KV_QUANTIZE_TENSOR_BYTES_PADDED);
+    write_u32(fp, GGUF_TYPE_UINT64);
+    write_u64(fp, (uint64_t)out->tensor_bytes);
 }
 
 static gguf_file load_gguf_metadata(const char *path) {
@@ -1725,7 +1775,7 @@ static gguf_file load_gguf_metadata(const char *path) {
          * otherwise the output can contain duplicate GGUF metadata with stale
          * and new values.
          */
-        if (!is_imatrix_kv_key(key)) {
+        if (!is_quantize_generated_kv_key(key)) {
             kv_keep[n_kv_keep++] = (byte_span){
                 .start = (size_t)(rec_start - kv_start),
                 .end = (size_t)(rec_end - kv_start),
@@ -1800,12 +1850,21 @@ static uint64_t fnv1a64_bytes(const uint8_t *data, size_t n) {
     return h;
 }
 
-static output_context build_output_context(const gguf_file *tmpl, const quant_policy *policy, const imatrix_store *im) {
+static output_context build_output_context(const gguf_file *tmpl,
+                                           const quant_policy *policy,
+                                           const imatrix_store *im,
+                                           int n_experts) {
     output_context out = {0};
     out.n_tensors = tmpl->n_tensors;
-    out.n_kv_extra = extra_imatrix_kv_count(im);
     out.alignment = tmpl->alignment;
     out.tensors = xcalloc((size_t)out.n_tensors, sizeof(out.tensors[0]));
+    uint64_t type_counts[DS4Q_TYPE_COUNT] = {0};
+    uint64_t type_bytes[DS4Q_TYPE_COUNT] = {0};
+    uint64_t type_padded[DS4Q_TYPE_COUNT] = {0};
+    uint64_t routed_bytes = 0;
+    uint64_t routed_padded = 0;
+    int *routed_layer_ids = NULL;
+    size_t n_routed_layers = 0;
     size_t tensor_info = 0;
     size_t off = 0;
     for (uint64_t i = 0; i < out.n_tensors; i++) {
@@ -1827,12 +1886,69 @@ static output_context build_output_context(const gguf_file *tmpl, const quant_po
         dst->type = type;
         dst->size = tensor_nbytes(type, src->ne, src->n_dims);
         dst->new_offset = off;
-        off += ds4q_pad(dst->size, tmpl->alignment);
+        size_t padded = ds4q_pad(dst->size, tmpl->alignment);
+        off += padded;
+        out.tensor_bytes_unpadded += dst->size;
+        if (type >= 0 && type < DS4Q_TYPE_COUNT) {
+            type_counts[type]++;
+            type_bytes[type] += dst->size;
+            type_padded[type] += padded;
+        }
+        expert_tensor expert = parse_expert_tensor(src->name);
+        if (expert.is_expert && expert.scope == EXP_SCOPE_LAYER && n_experts > 0) {
+            bool seen = false;
+            for (size_t j = 0; j < n_routed_layers; j++) {
+                if (routed_layer_ids[j] == expert.layer) {
+                    seen = true;
+                    break;
+                }
+            }
+            if (!seen) {
+                routed_layer_ids = xrealloc(routed_layer_ids,
+                                            (n_routed_layers + 1) * sizeof(routed_layer_ids[0]));
+                routed_layer_ids[n_routed_layers++] = expert.layer;
+            }
+            routed_bytes += dst->size / (uint64_t)n_experts;
+            routed_padded += ds4q_pad(dst->size / (size_t)n_experts, tmpl->alignment);
+        }
         tensor_info += gguf_string_size(dst->name) + 4 + (size_t)dst->n_dims * 8 + 4 + 8;
     }
     out.tensor_bytes = off;
-    out.meta_size = 4 + 4 + 8 + 8 + tmpl->kv_raw_len + extra_imatrix_kv_size(im) + tensor_info;
+    const bool has_iq2 = type_counts[DS4Q_TYPE_IQ2_XXS] != 0;
+    const char *imatrix_mode = imatrix_enabled(im)
+        ? "external"
+        : (has_iq2 ? "synthetic-energy-fallback" : "none");
+    size_t manifest_len = 0;
+    size_t manifest_cap = 0;
+    manifest_append(&out.precision_manifest, &manifest_len, &manifest_cap,
+                    "version=1;imatrix=%s;experts=%d;routed_layers=%zu;"
+                    "routed_slot_bytes_unpadded=%" PRIu64 ";"
+                    "routed_slot_bytes_padded=%" PRIu64 ";"
+                    "bytes_unpadded=%zu;bytes_padded=%zu;groups=",
+                    imatrix_mode,
+                    n_experts,
+                    n_routed_layers,
+                    n_routed_layers ? routed_bytes / n_routed_layers : 0,
+                    n_routed_layers ? routed_padded / n_routed_layers : 0,
+                    out.tensor_bytes_unpadded,
+                    out.tensor_bytes);
+    bool first_group = true;
+    for (int type = 0; type < DS4Q_TYPE_COUNT; type++) {
+        if (!type_counts[type]) continue;
+        manifest_append(&out.precision_manifest, &manifest_len, &manifest_cap,
+                        "%s%s:%" PRIu64 ":%" PRIu64 ":%" PRIu64,
+                        first_group ? "" : "|",
+                        ds4q_type_name((ds4q_type)type),
+                        type_counts[type],
+                        type_bytes[type],
+                        type_padded[type]);
+        first_group = false;
+    }
+    out.n_kv_extra = extra_imatrix_kv_count(im) + extra_precision_kv_count();
+    out.meta_size = 4 + 4 + 8 + 8 + tmpl->kv_raw_len +
+                    extra_imatrix_kv_size(im) + extra_precision_kv_size(&out) + tensor_info;
     out.data_offset = ds4q_pad(out.meta_size, tmpl->alignment);
+    free(routed_layer_ids);
     return out;
 }
 
@@ -1856,6 +1972,7 @@ static void write_full_gguf(st_db *db, const gguf_file *tmpl, const output_conte
     write_u64(fp, tmpl->n_kv + out_ctx->n_kv_extra);
     if (fwrite(tmpl->kv_raw, 1, tmpl->kv_raw_len, fp) != tmpl->kv_raw_len) die("write GGUF KV failed");
     write_imatrix_kvs(fp, imatrix);
+    write_precision_kvs(fp, out_ctx);
     for (uint64_t i = 0; i < out_ctx->n_tensors; i++) {
         const tensor_meta *t = &out_ctx->tensors[i];
         write_gguf_string(fp, t->name);
@@ -1903,8 +2020,10 @@ static void print_plan(const gguf_file *tmpl, const output_context *out_ctx) {
     printf("n_tensors: %" PRIu64 "\n", out_ctx->n_tensors);
     printf("meta_bytes: %zu\n", out_ctx->data_offset);
     printf("tensor_bytes_unpadded: %zu\n", tensor_bytes);
+    printf("tensor_bytes_padded: %zu\n", out_ctx->tensor_bytes);
     printf("approx_file_bytes: %zu\n", out_ctx->data_offset + out_ctx->tensor_bytes);
     printf("type_changes: %zu\n", changed);
+    printf("precision_manifest: %s\n", out_ctx->precision_manifest);
 }
 
 /* =====
@@ -2651,7 +2770,7 @@ static void usage(const char *argv0) {
     printf("  --compare-gguf FILE    reference GGUF for --compare-tensor; normal mode defaults to template\n");
     printf("  --compare-tensor NAME  regenerate one tensor, checksum, optionally byte-compare, and exit\n");
     printf("  --overwrite            replace --out if it already exists\n");
-    printf("  --dry-run              print output plan; DSpark support mode reads shard headers only\n");
+    printf("  --dry-run              print output plan and precision manifest; DSpark support mode reads shard headers only\n");
     printf("  --dspark-manifest      print DSpark HF->GGUF tensor-name manifest and exit\n");
     printf("  --dspark-support       write a standalone DSpark support GGUF from mtp.* tensors\n");
     printf("  --dspark-block-size N  DSpark draft block size metadata, default 5\n");
@@ -2980,9 +3099,17 @@ int main(int argc, char **argv) {
     } else {
         fprintf(stderr, "using %d routed experts from --n-experts\n", p.n_experts);
     }
-    output_context out_ctx = build_output_context(&tmpl, &p.policy, &imatrix);
+    output_context out_ctx = build_output_context(&tmpl, &p.policy, &imatrix, p.n_experts);
     print_plan(&tmpl, &out_ctx);
-    if (p.dry_run) return 0;
+    if (p.dry_run) {
+        free(out_ctx.precision_manifest);
+        free(out_ctx.tensors);
+        free_gguf_file(&tmpl);
+        imatrix_free(&imatrix);
+        for (int i = 0; i < p.policy.n_overrides; i++) free(p.policy.overrides[i].prefix);
+        free(p.policy.overrides);
+        return 0;
+    }
 
     st_db db;
     db_open(&db, p.hf_dir);
@@ -2991,6 +3118,7 @@ int main(int argc, char **argv) {
         db_close(&db);
         imatrix_free(&imatrix);
         free_gguf_file(&tmpl);
+        free(out_ctx.precision_manifest);
         free(out_ctx.tensors);
         return 0;
     }
@@ -3000,6 +3128,7 @@ int main(int argc, char **argv) {
     db_close(&db);
     imatrix_free(&imatrix);
     free_gguf_file(&tmpl);
+    free(out_ctx.precision_manifest);
     free(out_ctx.tensors);
     for (int i = 0; i < p.policy.n_overrides; i++) free(p.policy.overrides[i].prefix);
     free(p.policy.overrides);

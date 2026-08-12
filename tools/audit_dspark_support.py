@@ -25,6 +25,7 @@ MAX_ARRAY_ITEMS = 1 << 20
 MAX_TENSORS = 1 << 20
 MAX_DIMS = 8
 MAX_METADATA_DEPTH = 8
+UINT64_MAX = (1 << 64) - 1
 
 GGUF_TYPE_UINT8 = 0
 GGUF_TYPE_INT8 = 1
@@ -284,6 +285,21 @@ def required_suffixes_for_stage(stage: int, stage_count: int) -> frozenset[str]:
     if stage == stage_count - 1:
         required.update(FINAL_ONLY_SUFFIXES)
     return frozenset(required)
+
+
+def stage_payload_bytes(
+    stages: Mapping[int, Mapping[str, TensorInfo]],
+) -> dict[int, int]:
+    """Return the validated payload total for each independently loadable stage."""
+    totals: dict[int, int] = {}
+    for stage, tensors_for_stage in stages.items():
+        total = 0
+        for tensor in tensors_for_stage.values():
+            if tensor.size < 0 or total > UINT64_MAX - tensor.size:
+                raise AuditError(f"DSpark stage {stage} payload size overflows")
+            total += tensor.size
+        totals[stage] = total
+    return totals
 
 
 def _tensor(stage: Mapping[str, TensorInfo], suffix: str) -> TensorInfo:
@@ -567,6 +583,7 @@ def audit_support(path: Path, target_layers: tuple[int, ...], experts: int) -> d
             experts,
             int(metadata["dspark.markov_rank"]),
         )
+        stage_bytes = stage_payload_bytes(stage_tensors)
 
         return {
             "status": "accepted_metadata",
@@ -581,6 +598,11 @@ def audit_support(path: Path, target_layers: tuple[int, ...], experts: int) -> d
             "stage_tensor_counts": {
                 str(stage): len(suffixes) for stage, suffixes in per_stage.items()
             },
+            "stage_tensor_bytes": {
+                str(stage): stage_bytes[stage]
+                for stage in sorted(stage_bytes)
+            },
+            "max_stage_tensor_bytes": max(stage_bytes.values()),
             "expert_tensor_families": sorted(EXPERT_SUFFIXES),
             "layout_validated": True,
         }

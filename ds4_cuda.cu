@@ -30,6 +30,8 @@
 #include "cuda/mmq/ds4_repack.h"
 #include "ds4_expert_pack.h"
 
+extern "C" void ds4_gpu_print_memory_report(const char *label);
+
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
 #endif
@@ -271,6 +273,20 @@ static int g_stream_selected_direct_logged;
 #define DS4_CUDA_STREAM_CACHE_MIN_WORKING_SLOTS 320u
 /* Bounds the transient overflow buffers held between epoch boundaries. */
 #define DS4_CUDA_MODEL_TRANSIENT_CAP (2ull << 30)
+/* Exact quality kernels need a larger within-layer working set, but release
+ * it at every safe boundary instead of retaining it for throughput reuse. */
+static uint64_t cuda_model_transient_cap(void) {
+    return g_quality_mode ? (3ull << 30) : DS4_CUDA_MODEL_TRANSIENT_CAP;
+}
+/* Extra live-free headroom for a non-batch short prefill after the first
+ * streamed decode walk. The next token may need the measured 536 MiB q8_0
+ * transient while generic and persistent caches are already resident. */
+#define DS4_CUDA_SHORT_PREFILL_RESERVE_BYTES (768ull * 1024ull * 1024ull)
+/* Batch prefill grows the selected-expert compact buffers after the generic
+ * range walk has already settled. Reserve one bounded growth quantum for
+ * that co-tenant; otherwise the 1.5 GiB prefill headroom is consumed by the
+ * compact union and the later q8_0 transient has no physical fit. */
+#define DS4_CUDA_PREFILL_COMPACT_RESERVE_BYTES (1024ull * 1024ull * 1024ull)
 
 typedef struct ds4_gpu_stream_expert_table {
     const void *model_map;
@@ -311,6 +327,12 @@ typedef struct {
 } cuda_stream_expert_persistent_cache;
 
 static cuda_stream_expert_persistent_cache g_stream_expert_persistent_cache;
+
+static uint64_t cuda_model_short_prefill_reserve_bytes(void) {
+    return g_model_first_decode_seen && !g_model_decode_phase_active &&
+                   !g_stream_batch_phase ?
+            DS4_CUDA_SHORT_PREFILL_RESERVE_BYTES : 0;
+}
 
 /* Whole-process persistent-cache statistics. The arena itself is parked
  * while a batch prefill owns its VRAM, so per-instance counters fold in
@@ -712,6 +734,17 @@ struct cache_range_entry {
 };
 static std::vector<cache_range_entry> g_cache_ranges;
 
+/* Auxiliary slabs own their allocation separately from the main selective
+ * cache.  Keep ownership explicit so support-model residency is released on
+ * every engine teardown instead of leaving a device allocation behind. */
+struct cuda_support_cache_slab {
+    void *base;
+    size_t bytes;
+    int device_id;
+    uint64_t key_bias;
+};
+static std::vector<cuda_support_cache_slab> g_support_cache_slabs;
+
 struct cuda_model_range {
     const void *host_base;
     uint64_t offset;
@@ -798,6 +831,7 @@ static int g_model_load_progress_started;
 static int g_model_load_progress_tty;
 static void *g_cuda_tmp;
 static uint64_t g_cuda_tmp_bytes;
+static uint64_t g_cuda_tensor_bytes[DS4_MAX_GPUS];
 static void *g_tt_scratch;
 static uint64_t g_tt_scratch_bytes;
 static int g_tt_scratch_device = -1;
@@ -1680,6 +1714,50 @@ static const void *g_support_host_base = NULL;
 static uint64_t g_support_host_size = 0;
 static uint64_t g_support_offset_bias = 0;
 
+static void cuda_support_cache_release(bool clear_map) {
+    std::vector<cuda_support_cache_slab> survivors;
+    if (!clear_map) survivors.reserve(g_support_cache_slabs.size());
+    for (size_t i = 0; i < g_support_cache_slabs.size(); i++) {
+        if (!clear_map && g_support_cache_slabs[i].key_bias == 0) {
+            survivors.push_back(g_support_cache_slabs[i]);
+            continue;
+        }
+        int prev = -1;
+        (void)cudaGetDevice(&prev);
+        (void)cudaSetDevice(g_support_cache_slabs[i].device_id);
+        if (g_support_cache_slabs[i].base) {
+            (void)cudaFree(g_support_cache_slabs[i].base);
+        }
+        if (prev >= 0) (void)cudaSetDevice(prev);
+    }
+    if (!clear_map) g_support_cache_slabs.swap(survivors);
+
+    /* Main-model cache entries use offsets below the support bias.  Remove
+     * only entries created from the support map so a stage transition never
+     * invalidates the primary model's selective cache. */
+    if (g_support_offset_bias != 0 && g_support_host_size != 0) {
+        const uint64_t bias = g_support_offset_bias;
+        const uint64_t size = g_support_host_size;
+        g_cache_ranges.erase(
+            std::remove_if(g_cache_ranges.begin(), g_cache_ranges.end(),
+                           [bias, size](const cache_range_entry &entry) {
+                               return entry.source_offset >= bias &&
+                                      entry.source_offset - bias < size;
+                           }),
+            g_cache_ranges.end());
+    }
+    if (clear_map) g_support_cache_slabs.clear();
+    if (clear_map) {
+        g_support_host_base = NULL;
+        g_support_host_size = 0;
+        g_support_offset_bias = 0;
+    }
+}
+
+extern "C" void ds4_gpu_clear_support_cache(void) {
+    cuda_support_cache_release(false);
+}
+
 extern "C" uint64_t ds4_gpu_tier_free_vram(int logical_tier) {
     if (logical_tier < 0 || logical_tier >= g_n_gpus) return 0;
     int prev = -1;
@@ -1705,11 +1783,42 @@ static const char *cuda_resolve_weight_ptr(const void *model_map,
                                             uint64_t bytes,
                                             int logical_tier,
                                             const char *label) {
-    if (g_n_gpus <= 1) {
-        return cuda_model_range_ptr(model_map, offset, bytes, label);
-    }
-    if (g_support_host_base && model_map == g_support_host_base) {
+    const bool support_map =
+        g_support_host_base && model_map == g_support_host_base;
+    if (support_map) {
+        if (offset > g_support_host_size ||
+            bytes > g_support_host_size - offset ||
+            offset > UINT64_MAX - g_support_offset_bias) {
+            fprintf(stderr,
+                    "ds4: DSpark support-cache request out of bounds "
+                    "offset=%llu bytes=%llu size=%llu label=%s\n",
+                    (unsigned long long)offset,
+                    (unsigned long long)bytes,
+                    (unsigned long long)g_support_host_size,
+                    label ? label : "?");
+            return NULL;
+        }
         offset += g_support_offset_bias;
+    }
+    if (g_n_gpus <= 1) {
+        if (support_map) {
+            const int physical_device =
+                g_n_gpus == 1 ? g_gpu[0].device_id : 0;
+            void *dev_ptr = NULL;
+            if (ds4_gpu_lookup_cache_strict(offset, bytes, physical_device,
+                                             &dev_ptr) && dev_ptr) {
+                return (const char *)dev_ptr;
+            }
+            fprintf(stderr,
+                    "ds4: DSpark support-cache miss for offset=%llu "
+                    "bytes=%llu on physical_device=%d label=%s\n",
+                    (unsigned long long)offset,
+                    (unsigned long long)bytes,
+                    physical_device,
+                    label ? label : "?");
+            return NULL;
+        }
+        return cuda_model_range_ptr(model_map, offset, bytes, label);
     }
     if (logical_tier < 0 || logical_tier >= g_n_gpus) {
         fprintf(stderr,
@@ -4255,7 +4364,14 @@ static int cuda_stream_persistent_cache_init(
      * 1 GiB left 65536-context sessions 29 slots under the working-set
      * floor and decode on compact streaming for no protective gain. */
     const uint64_t vram_guard = 768ull * 1024ull * 1024ull;
-    if (free_vram <= vram_guard) return 0;
+    /* A short non-batch prefill can size this cache before its later tokens
+     * request the large q8_0 transient. Keep that working set outside the
+     * persistent arena; real batch-to-decode sizing already owns its phase
+     * transition and does not need this extra reservation. */
+    const uint64_t short_prefill_reserve =
+            cuda_model_short_prefill_reserve_bytes();
+    const uint64_t total_guard = vram_guard + short_prefill_reserve;
+    if (free_vram <= total_guard) return 0;
     /* Under the deferred-eviction policy the generic range cache is a
      * stable first-touch set: its future need is its current allocation
      * plus the bounded transient overflow float, not the unused remainder
@@ -4276,7 +4392,7 @@ static int cuda_stream_persistent_cache_init(
      * overflows on every walk and keeps the half-cap float that the
      * boundary trim enforces. */
     const uint64_t transient_float = g_model_cache_full ?
-            DS4_CUDA_MODEL_TRANSIENT_CAP / 2u : 256ull * 1048576ull;
+            cuda_model_transient_cap() / 2u : 256ull * 1048576ull;
     uint64_t generic_reserve = transient_float;
     /* The slab and any overflow mallocs are already-allocated VRAM and thus
      * already excluded from free_vram; reserve only the unfilled remainder
@@ -4290,10 +4406,10 @@ static int cuda_stream_persistent_cache_init(
         generic_reserve = 0;
     }
     if (generic_reserve > free_vram ||
-        free_vram - generic_reserve <= vram_guard) {
+        free_vram - generic_reserve <= total_guard) {
         return 0;
     }
-    const uint64_t budget = free_vram - generic_reserve - vram_guard;
+    const uint64_t budget = free_vram - generic_reserve - total_guard;
     uint64_t capacity64 = budget / slot_bytes;
     if (capacity64 > key_count) capacity64 = key_count;
     if (getenv("DS4_CUDA_WEIGHT_CACHE_VERBOSE")) {
@@ -4301,7 +4417,8 @@ static int cuda_stream_persistent_cache_init(
                 "ds4: CUDA persistent cache sizing wraps=%u "
                 "free=%.2f GiB generic_limit=%.2f GiB "
                 "generic_logical=%.2f GiB q8_f16=%.2f GiB q8_f32=%.2f GiB "
-                "generic_reserve=%.2f GiB expert_budget=%.2f GiB slots=%llu\n",
+                "generic_reserve=%.2f GiB guard=%.2f GiB "
+                "short_prefill_reserve=%.2f GiB expert_budget=%.2f GiB slots=%llu\n",
                 g_stream_selected_route_wraps,
                 (double)free_vram / 1073741824.0,
                 (double)generic_limit / 1073741824.0,
@@ -4309,6 +4426,8 @@ static int cuda_stream_persistent_cache_init(
                 (double)g_q8_f16_bytes / 1073741824.0,
                 (double)g_q8_f32_bytes / 1073741824.0,
                 (double)generic_reserve / 1073741824.0,
+                (double)total_guard / 1073741824.0,
+                (double)short_prefill_reserve / 1073741824.0,
                 (double)budget / 1073741824.0,
                 (unsigned long long)capacity64);
     }
@@ -4391,12 +4510,13 @@ static int cuda_stream_persistent_cache_init(
     cache->last_used = last_used;
     cache->initialized = 1;
     fprintf(stderr,
-            "ds4: CUDA persistent routed-expert cache: %u slots (%.2f GiB; %.2f GiB free at alloc; generic budget %.2f GiB; guard %.2f GiB)\n",
+            "ds4: CUDA persistent routed-expert cache: %u slots (%.2f GiB; %.2f GiB free at alloc; generic budget %.2f GiB; guard %.2f GiB; short-prefill reserve %.2f GiB)\n",
             cache->capacity,
             (double)cache->capacity * cache->slot_bytes / 1073741824.0,
             (double)cache->free_vram_at_alloc / 1073741824.0,
             (double)generic_reserve / 1073741824.0,
-            (double)vram_guard / 1073741824.0);
+            (double)total_guard / 1073741824.0,
+            (double)short_prefill_reserve / 1073741824.0);
     return 1;
 }
 
@@ -4827,7 +4947,8 @@ static void cuda_model_transient_slab_ensure(void) {
         g_model_transient_slab_used = 0;
     }
     void *dev = NULL;
-    if (cudaMalloc(&dev, (size_t)target) != cudaSuccess) {
+    const cudaError_t err = cudaMalloc(&dev, (size_t)target);
+    if (err != cudaSuccess) {
         (void)cudaGetLastError();
         static int slab_fail_reported;
         if (!slab_fail_reported) {
@@ -4836,6 +4957,9 @@ static void cuda_model_transient_slab_ensure(void) {
                     "ds4: CUDA transient slab reservation failed (%.2f MiB); "
                     "transients fall back to per-range allocations\n",
                     (double)target / 1048576.0);
+        }
+        if (getenv("DS4_CUDA_WEIGHT_CACHE_VERBOSE")) {
+            ds4_gpu_print_memory_report("transient slab allocation failure");
         }
         return;
     }
@@ -4881,8 +5005,9 @@ static char *cuda_model_transient_alloc(uint64_t offset, uint64_t bytes, const c
      * an illegal access. */
     const uint64_t pad = 1024u;
     const uint64_t aligned = (bytes + 255u) & ~255ull;
-    if (bytes == 0 || aligned > DS4_CUDA_MODEL_TRANSIENT_CAP - pad ||
-        g_model_transient_bytes > DS4_CUDA_MODEL_TRANSIENT_CAP - (aligned + pad)) {
+    const uint64_t transient_cap = cuda_model_transient_cap();
+    if (bytes == 0 || aligned > transient_cap - pad ||
+        g_model_transient_bytes > transient_cap - (aligned + pad)) {
         fprintf(stderr,
                 "ds4: CUDA SSD streaming transient weight budget exhausted for %s "
                 "(%.2f MiB requested, %.2f GiB held)\n",
@@ -4910,6 +5035,9 @@ static char *cuda_model_transient_alloc(uint64_t offset, uint64_t bytes, const c
                     what ? what : "weights",
                     (double)bytes / 1048576.0,
                     cudaGetErrorString(err));
+            if (getenv("DS4_CUDA_WEIGHT_CACHE_VERBOSE")) {
+                ds4_gpu_print_memory_report("transient allocation failure");
+            }
             return NULL;
         }
     }
@@ -5002,13 +5130,35 @@ static char *cuda_model_arena_alloc(uint64_t bytes, const char *what) {
      * grow arenas to 7.37 GiB, and the 536 MiB output-head transient then
      * failed at 0.09 GiB free. */
     {
+        /* Quality mode disables the derived q8 cache and uses the exact
+         * kernels, whose streamed MoE step can hold two 528 MiB transients
+         * before requesting a 672 MiB third weight. Keep enough live VRAM
+         * for that working set instead of spending it on generic ranges. */
         const uint64_t headroom = g_stream_batch_phase ?
-                1536ull * 1048576ull : 384ull * 1048576ull;
+                1536ull * 1048576ull +
+                        DS4_CUDA_PREFILL_COMPACT_RESERVE_BYTES :
+                (g_quality_mode ? 2048ull : 384ull) * 1048576ull +
+                cuda_model_short_prefill_reserve_bytes();
         size_t free_b = 0, total_b = 0;
         if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
             const uint64_t free_now = (uint64_t)free_b;
             if (free_now <= headroom || free_now - headroom < aligned) {
                 g_model_cache_full = 1;
+                if (getenv("DS4_CUDA_WEIGHT_CACHE_VERBOSE")) {
+                    fprintf(stderr,
+                            "ds4: CUDA model arena growth deferred in %s: "
+                            "requested=%.2f MiB free=%.2f MiB headroom=%.2f MiB "
+                            "logical=%.2f GiB physical=%.2f GiB limit=%.2f GiB\n",
+                            g_stream_batch_phase ? "prefill" : "decode",
+                            (double)aligned / 1048576.0,
+                            (double)free_now / 1048576.0,
+                            (double)headroom / 1048576.0,
+                            (double)g_model_range_bytes / 1073741824.0,
+                            (double)physical / 1073741824.0,
+                            (double)limit / 1073741824.0);
+                    ds4_gpu_print_memory_report(
+                            "model arena growth deferred by headroom");
+                }
                 return NULL;
             }
             if (chunk > free_now - headroom) chunk = free_now - headroom;
@@ -5030,6 +5180,20 @@ static char *cuda_model_arena_alloc(uint64_t bytes, const char *what) {
         (void)cudaGetLastError();
         cuda_model_epoch_evict_request("physical allocation");
         g_model_cache_full = 1;
+        if (getenv("DS4_CUDA_WEIGHT_CACHE_VERBOSE")) {
+            fprintf(stderr,
+                    "ds4: CUDA model arena allocation failed in %s: "
+                    "requested=%.2f MiB chunk=%.2f MiB logical=%.2f GiB "
+                    "physical=%.2f GiB limit=%.2f GiB error=%s\n",
+                    g_stream_batch_phase ? "prefill" : "decode",
+                    (double)aligned / 1048576.0,
+                    (double)chunk / 1048576.0,
+                    (double)g_model_range_bytes / 1073741824.0,
+                    (double)physical / 1073741824.0,
+                    (double)limit / 1073741824.0,
+                    cudaGetErrorString(err));
+            ds4_gpu_print_memory_report("model arena allocation failure");
+        }
         return NULL;
     }
     g_model_arenas.push_back({(char *)dev, chunk, aligned,
@@ -5334,8 +5498,13 @@ extern "C" int ds4_gpu_streaming_epoch_boundary(void) {
      * active layer may hold resolved transient pointers, while a layer
      * boundary holds none. The flush also lets the slab resize to the new
      * phase's target. */
+    /* Exact quality mode favors a bounded working set over transient reuse.
+     * Its un-derived kernels can accumulate several streamed temporaries
+     * within a layer sequence, while the throughput path benefits from
+     * retaining them across boundaries. */
     const int trim =
-        g_model_transient_bytes > (DS4_CUDA_MODEL_TRANSIENT_CAP / 2u) ||
+        g_quality_mode ||
+        g_model_transient_bytes > (cuda_model_transient_cap() / 2u) ||
         g_model_transient_phase_flush_pending;
     if (!evict && !trim) return 1;
     if (!cuda_ok(cudaDeviceSynchronize(), "streaming epoch boundary synchronize")) {
@@ -5733,6 +5902,7 @@ extern "C" void ds4_gpu_cleanup(void) {
     }
     g_n_gpus = 0;
     g_cublas_ready = 0;
+    memset(g_cuda_tensor_bytes, 0, sizeof(g_cuda_tensor_bytes));
 
     /* Per-device selective cache teardown (selective model cache). */
     for (int d = 0; d < DS4_MAX_GPUS; d++) {
@@ -5746,6 +5916,7 @@ extern "C" void ds4_gpu_cleanup(void) {
         g_dev_cache[d].present = 0;
         if (prev >= 0) (void)cudaSetDevice(prev);
     }
+    cuda_support_cache_release(true);
     g_cache_ranges.clear();
 
     /* Continue with legacy global teardown below. */
@@ -5845,6 +6016,7 @@ extern "C" int ds4_gpu_tensor_alloc_on(ds4_gpu_tensor *t, int device_id,
     t->bytes = bytes;
     t->owner = 1;
     t->device_id = device_id;
+    g_cuda_tensor_bytes[device_id] += bytes;
     g_gpu[device_id].used_bytes += bytes;
     return 0;
 }
@@ -5879,9 +6051,13 @@ extern "C" void ds4_gpu_tensor_free_in_place(ds4_gpu_tensor *t) {
     if (!t) return;
     int d = ds4_tensor_device_idx(t);
     if (t->owner && t->ptr) {
+        const uint64_t bytes = t->bytes;
         WITH_DEVICE(g_gpu[d].device_id) {
             (void)cudaFree(t->ptr);
         }
+        g_cuda_tensor_bytes[d] =
+                g_cuda_tensor_bytes[d] >= bytes ?
+                        g_cuda_tensor_bytes[d] - bytes : 0;
     }
     t->ptr = NULL;
     t->bytes = 0;
@@ -5913,6 +6089,7 @@ extern "C" ds4_gpu_tensor *ds4_gpu_tensor_alloc_managed(uint64_t bytes) {
     t->bytes = bytes;
     t->owner = 1;
     t->device_id = 0;
+    g_cuda_tensor_bytes[0] += bytes;
     return t;
 }
 
@@ -5974,6 +6151,7 @@ extern "C" ds4_gpu_tensor *ds4_gpu_tensor_alloc_managed_on(int tier, uint64_t by
     t->bytes = bytes;
     t->owner = 1;
     t->device_id = tier;
+    g_cuda_tensor_bytes[tier] += bytes;
     return t;
 }
 
@@ -6032,9 +6210,13 @@ extern "C" void ds4_gpu_tensor_free(ds4_gpu_tensor *tensor) {
     if (!tensor) return;
     int d = ds4_tensor_device_idx(tensor);
     if (tensor->owner && tensor->ptr) {
+        const uint64_t bytes = tensor->bytes;
         WITH_DEVICE(g_gpu[d].device_id) {
             (void)cudaFree(tensor->ptr);
         }
+        g_cuda_tensor_bytes[d] =
+                g_cuda_tensor_bytes[d] >= bytes ?
+                        g_cuda_tensor_bytes[d] - bytes : 0;
     }
     free(tensor);
 }
@@ -7123,6 +7305,7 @@ extern "C" int ds4_gpu_device_cache_support_tensors(int device_id,
         return 5;
     }
     const char *host_base = src_base;
+    const size_t range_begin = g_cache_ranges.size();
     size_t write_off = 0;
     for (int i = 0; i < n_ranges; i++) {
         if (ranges[i].bytes == 0) continue;
@@ -7133,6 +7316,7 @@ extern "C" int ds4_gpu_device_cache_support_tensors(int device_id,
                                    cudaMemcpyHostToDevice);
         if (e != cudaSuccess) {
             cuda_ok(e, "support cache range h2d");
+            g_cache_ranges.resize(range_begin);
             (void)cudaFree(base);
             if (prev_device >= 0) (void)cudaSetDevice(prev_device);
             return 7;
@@ -7178,6 +7362,7 @@ extern "C" int ds4_gpu_device_cache_support_tensors(int device_id,
         fprintf(stderr, "ds4: support cache verify dev=%d ranges=%d bad=%d\n",
                 device_id, n_ranges, bad);
     }
+    g_support_cache_slabs.push_back({base, (size_t)want, device_id, key_bias});
     if (prev_device >= 0) (void)cudaSetDevice(prev_device);
     return 0;
 }
@@ -7625,30 +7810,51 @@ extern "C" void ds4_gpu_print_memory_report(const char *label) {
     const uint64_t compact_bytes = sc->gate_capacity + sc->up_capacity +
                                    sc->down_capacity +
                                    sc->slot_selected_capacity;
+    const uint64_t arena_physical_bytes = cuda_model_arena_physical_bytes();
+    const uint64_t arena_slack_bytes =
+            arena_physical_bytes >= g_model_range_bytes ?
+                    arena_physical_bytes - g_model_range_bytes : 0;
+    const uint64_t transient_overflow_bytes =
+            g_model_transient_bytes > g_model_transient_slab_used ?
+                    g_model_transient_bytes - g_model_transient_slab_used : 0;
+    const uint64_t transient_physical_bytes =
+            g_model_transient_slab_bytes + transient_overflow_bytes;
     const uint64_t persistent_bytes =
             pc->initialized ? (uint64_t)pc->capacity * pc->slot_bytes : 0;
     const cuda_stream_expert_host_tier *ht = &g_stream_expert_host_tier;
     const uint64_t host_tier_bytes =
             ht->initialized ? (uint64_t)ht->capacity * ht->slot_stride : 0;
+    uint64_t tensor_bytes = 0;
+    for (int d = 0; d < g_n_gpus; d++) {
+        tensor_bytes += g_cuda_tensor_bytes[d];
+    }
     fprintf(stderr,
             "ds4: CUDA memory report %s: free %.2f MiB total %.2f MiB | "
-            "generic %.2f MiB (arenas %.2f) q8_f16 %.2f q8_f32 %.2f "
-            "transient %.2f scratch %.2f tt %.2f derived %.2f "
-            "compact %.2f persistent %.2f host-tier %.2f (%s)\n",
+            "generic %.2f MiB (arenas %.2f slack %.2f) "
+            "q8_f16 %.2f q8_f32 %.2f "
+            "transient %.2f (physical %.2f slab %.2f used %.2f overflow %.2f) "
+            "scratch %.2f tt %.2f derived %.2f "
+            "compact %.2f persistent %.2f host-tier %.2f tensor %.2f (%s)\n",
             label ? label : "",
             (double)free_b / 1048576.0,
             (double)total_b / 1048576.0,
             (double)g_model_range_bytes / 1048576.0,
-            (double)cuda_model_arena_physical_bytes() / 1048576.0,
+            (double)arena_physical_bytes / 1048576.0,
+            (double)arena_slack_bytes / 1048576.0,
             (double)g_q8_f16_bytes / 1048576.0,
             (double)g_q8_f32_bytes / 1048576.0,
             (double)g_model_transient_bytes / 1048576.0,
+            (double)transient_physical_bytes / 1048576.0,
+            (double)g_model_transient_slab_bytes / 1048576.0,
+            (double)g_model_transient_slab_used / 1048576.0,
+            (double)transient_overflow_bytes / 1048576.0,
             (double)g_cuda_tmp_bytes / 1048576.0,
             (double)g_tt_scratch_bytes / 1048576.0,
             (double)g_derived_artifact_bytes / 1048576.0,
             (double)compact_bytes / 1048576.0,
             (double)persistent_bytes / 1048576.0,
             (double)host_tier_bytes / 1048576.0,
+            (double)tensor_bytes / 1048576.0,
             !ht->initialized ? "off" :
                     ht->pinned ? "pinned" : "pageable");
 }
@@ -29326,7 +29532,14 @@ extern "C" int ds4_gpu_routed_moe_one_tensor(ds4_gpu_tensor *out, ds4_gpu_tensor
                              down_expert_bytes, down_row_bytes,
                              expert_in_dim, expert_mid_dim, out_dim,
                              selected, weights, n_total_expert, n_expert, clamp, x,
-                             layer_index, 1, force_resident ? 0 : 1, 0);
+                             /* Quality mode deliberately uses the exact
+                              * full-range routed kernels instead of the
+                              * throughput selected-expert view. Let those
+                              * ranges resolve through the same bounded
+                              * arena/transient policy as exact prefill. */
+                             layer_index, 1,
+                             (force_resident || g_quality_mode) ? 0 : 1,
+                             0);
 }
 extern "C" int ds4_gpu_routed_moe_batch_tensor(ds4_gpu_tensor *out, ds4_gpu_tensor *gate, ds4_gpu_tensor *up, ds4_gpu_tensor *mid, ds4_gpu_tensor *down, const void *model_map, uint64_t model_size, uint64_t gate_offset, uint64_t up_offset, uint64_t down_offset, uint32_t gate_type, uint32_t down_type, uint64_t gate_expert_bytes, uint64_t gate_row_bytes, uint64_t down_expert_bytes, uint64_t down_row_bytes, uint32_t expert_in_dim, uint32_t expert_mid_dim, uint32_t out_dim, const ds4_gpu_tensor *selected, const ds4_gpu_tensor *weights, uint32_t n_total_expert, uint32_t n_expert, float clamp, const ds4_gpu_tensor *x, uint32_t layer_index, uint32_t n_tokens, bool *mid_is_f16, bool force_resident) {
     (void)force_resident;
@@ -29949,6 +30162,7 @@ extern "C" int ds4_gpu_args_probe_auto_cuda(const int      *device_filter,
 static int cuda_stream_selected_ensure_bytes(
         char **ptr, uint64_t *capacity, uint64_t bytes, const char *label) {
     if (*ptr && *capacity >= bytes) return 1;
+    const uint64_t previous_capacity = *capacity;
     if (*ptr) {
         (void)cudaFree(*ptr);
         *ptr = NULL;
@@ -29960,6 +30174,16 @@ static int cuda_stream_selected_ensure_bytes(
         fprintf(stderr, "ds4: CUDA streaming %s allocation failed for %.2f MiB: %s\n",
                 label, (double)bytes / 1048576.0, cudaGetErrorString(err));
         (void)cudaGetLastError();
+        if (getenv("DS4_CUDA_WEIGHT_CACHE_VERBOSE")) {
+            fprintf(stderr,
+                    "ds4: CUDA selected-buffer allocation failure in %s: "
+                    "label=%s requested=%.2f MiB previous=%.2f MiB\n",
+                    g_stream_batch_phase ? "prefill" : "decode",
+                    label ? label : "buffer",
+                    (double)bytes / 1048576.0,
+                    (double)previous_capacity / 1048576.0);
+            ds4_gpu_print_memory_report("selected buffer allocation failure");
+        }
         return 0;
     }
     *capacity = bytes;
@@ -30122,6 +30346,22 @@ static int cuda_stream_selected_cache_begin_load(
     }
     const uint64_t gate_bytes = compact_count * table->gate_expert_bytes;
     const uint64_t down_bytes = compact_count * table->down_expert_bytes;
+    if (getenv("DS4_CUDA_WEIGHT_CACHE_VERBOSE")) {
+        fprintf(stderr,
+                "ds4: CUDA %s selected union layer=%u slots=%u unique=%u "
+                "gate=%.2f MiB up=%.2f MiB down=%.2f MiB ids=%.2f MiB\n",
+                g_stream_batch_phase ? "prefill" : "decode",
+                table->layer, slot_count, (uint32_t)compact_count,
+                (double)gate_bytes / 1048576.0,
+                (double)gate_bytes / 1048576.0,
+                (double)down_bytes / 1048576.0,
+                (double)((uint64_t)slot_count * sizeof(int32_t)) /
+                        1048576.0);
+        ds4_gpu_print_memory_report(
+                g_stream_batch_phase ?
+                        "prefill before compact allocation" :
+                        "decode before compact allocation");
+    }
     for (uint32_t order_i = 0; order_i < load_order.size(); order_i++) {
         const uint64_t expert = (uint32_t)compact_ids[load_order[order_i]];
         if (cuda_expert_pack_entry(table, (uint32_t)expert)) continue;
@@ -30143,22 +30383,36 @@ static int cuda_stream_selected_cache_begin_load(
          g_stream_selected_cache.slot_selected_ptr)) {
         cuda_stream_selected_cache_release();
     }
-    if (ds4_gpu_set_current_device(logical_tier) != 0 ||
-        !cuda_stream_selected_ensure_bytes(
-                &g_stream_selected_cache.gate_ptr,
-                &g_stream_selected_cache.gate_capacity,
-                gate_bytes, "gate experts") ||
-        !cuda_stream_selected_ensure_bytes(
-                &g_stream_selected_cache.up_ptr,
-                &g_stream_selected_cache.up_capacity,
-                gate_bytes, "up experts") ||
-        !cuda_stream_selected_ensure_bytes(
-                &g_stream_selected_cache.down_ptr,
-                &g_stream_selected_cache.down_capacity,
-                down_bytes, "down experts") ||
-        !cuda_stream_selected_ensure_i32(slot_count)) {
+    const int compact_buffers_ready =
+            ds4_gpu_set_current_device(logical_tier) == 0 &&
+            cuda_stream_selected_ensure_bytes(
+                    &g_stream_selected_cache.gate_ptr,
+                    &g_stream_selected_cache.gate_capacity,
+                    gate_bytes, "gate experts") &&
+            cuda_stream_selected_ensure_bytes(
+                    &g_stream_selected_cache.up_ptr,
+                    &g_stream_selected_cache.up_capacity,
+                    gate_bytes, "up experts") &&
+            cuda_stream_selected_ensure_bytes(
+                    &g_stream_selected_cache.down_ptr,
+                    &g_stream_selected_cache.down_capacity,
+                    down_bytes, "down experts") &&
+            cuda_stream_selected_ensure_i32(slot_count);
+    if (!compact_buffers_ready) {
+        if (getenv("DS4_CUDA_WEIGHT_CACHE_VERBOSE")) {
+            ds4_gpu_print_memory_report(
+                    g_stream_batch_phase ?
+                            "prefill compact allocation failure" :
+                            "decode compact allocation failure");
+        }
         cuda_stream_selected_cache_invalidate();
         return 0;
+    }
+    if (getenv("DS4_CUDA_WEIGHT_CACHE_VERBOSE")) {
+        ds4_gpu_print_memory_report(
+                g_stream_batch_phase ?
+                        "prefill after compact allocation" :
+                        "decode after compact allocation");
     }
 
     int use_persistent_cache = 0;
@@ -34968,8 +35222,14 @@ extern "C" void ds4_gpu_stream_expert_cache_release_resident(void) {
 }
 
 extern "C" void ds4_gpu_stream_expert_cache_park_persistent(void) {
+    if (getenv("DS4_CUDA_WEIGHT_CACHE_VERBOSE")) {
+        ds4_gpu_print_memory_report("before routed-cache park");
+    }
     cuda_stream_persistent_cache_park();
     cuda_model_decode_tail_reclaim();
+    if (getenv("DS4_CUDA_WEIGHT_CACHE_VERBOSE")) {
+        ds4_gpu_print_memory_report("after routed-cache park");
+    }
 }
 
 extern "C" int ds4_gpu_stream_expert_cache_seed_selected(
@@ -34997,8 +35257,7 @@ extern "C" int ds4_gpu_stream_expert_cache_prepare_selected_batch(
          * buffers allocate: on a co-fit budget both cannot be live. The
          * graph runtime normally did both through the park hook already;
          * these are idempotent backstops. */
-        cuda_stream_persistent_cache_park();
-        cuda_model_decode_tail_reclaim();
+        ds4_gpu_stream_expert_cache_park_persistent();
         /* Parking may have freed several GiB; let generic growth retry
          * under the batch headroom. */
         g_model_cache_full = 0;

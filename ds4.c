@@ -161,6 +161,7 @@ int ds4_gpu_register_model_map_no_copy(const void *model_map, uint64_t model_siz
 int ds4_gpu_register_support_map(const void *map, uint64_t size, uint64_t bias) {
     (void)map; (void)size; (void)bias; return 1;
 }
+void ds4_gpu_clear_support_cache(void) {}
 int ds4_gpu_device_cache_support_tensors(int device_id,
                                           int exec_device_id,
                                           const ds4_tensor_range *ranges,
@@ -15461,6 +15462,11 @@ typedef struct {
     uint32_t dspark_capture_batch_tokens;
     bool dspark_capture_valid;
     bool dspark_capture_batch_valid;
+    /* CUDA SSD streaming may keep only one DSpark support stage resident.
+     * The loader is called at synchronized command-buffer boundaries so
+     * stage tensors never outlive the slab that backs their pointers. */
+    bool (*dspark_stage_loader)(void *userdata, uint32_t stage);
+    void *dspark_stage_loader_ud;
     int dspark_exec_tier;
     bool dspark_capture_enabled;
     bool verify_small_batch_tp;
@@ -15616,6 +15622,12 @@ typedef struct {
     ds4_gpu_tensor *tp_zero;
     ds4_gpu_tensor *tp_logits_half;
 } ds4_gpu_graph;
+
+static bool metal_graph_dspark_prepare_stage(ds4_gpu_graph *g,
+                                             uint32_t stage) {
+    if (!g || !g->dspark_stage_loader) return true;
+    return g->dspark_stage_loader(g->dspark_stage_loader_ud, stage);
+}
 
 /* Tensors that are temporary for chunked prefill and grouped multi-session
  * decode. The batched server serializes every operation that uses them, so one
@@ -21605,7 +21617,7 @@ static bool metal_graph_cuda_stream_prefill_batch_selected_load(
     if (!metal_graph_decode_cuda_selected_slots_expected(g, layer) ||
         !model ||
         !metal_graph_batch_router_selected(g) ||
-        n_tokens <= 1 ||
+        n_tokens == 0 ||
         DS4_N_EXPERT == 0 ||
         DS4_N_EXPERT_USED == 0 ||
         getenv("DS4_CUDA_DISABLE_STREAMING_PREFILL_BATCH_SELECTED_LOAD") != NULL) {
@@ -27551,6 +27563,22 @@ static bool metal_graph_dspark_cache_claim_appended_row(ds4_gpu_graph *g,
     return true;
 }
 
+static bool metal_graph_dspark_cache_commit_rows(ds4_gpu_graph *g,
+                                                 uint32_t       pos,
+                                                 uint32_t       n_rows) {
+    if (!g || n_rows == 0) return true;
+    if (n_rows - 1u > UINT32_MAX - pos ||
+        !metal_graph_dspark_cache_ends_at(g, pos)) {
+        return false;
+    }
+    for (uint32_t i = 0; i < n_rows; i++) {
+        if (!metal_graph_dspark_cache_claim_appended_row(g, pos + i)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool ds4_test_dspark_cache_window_crop(void) {
     ds4_gpu_graph g;
     memset(&g, 0, sizeof(g));
@@ -27575,6 +27603,12 @@ bool ds4_test_dspark_cache_window_crop(void) {
         g.dspark_cache_len != 4) return false;
     if (!metal_graph_dspark_cache_ends_at(&g, 14)) return false;
     if (metal_graph_dspark_cache_claim_appended_row(&g, 13)) return false;
+
+    if (!metal_graph_dspark_cache_commit_rows(&g, 14, 2)) return false;
+    if (g.dspark_cache_token_start != 10 ||
+        g.dspark_cache_start != 2 ||
+        g.dspark_cache_len != 6) return false;
+    if (metal_graph_dspark_cache_commit_rows(&g, 16, 1)) return false;
 
     if (!metal_graph_dspark_cache_crop_to_prefix(&g, 20)) return false;
     if (g.dspark_cache_token_start != 0 ||
@@ -31810,6 +31844,7 @@ static bool metal_graph_eval_dspark_stage0(
     if (!g || !dspark_model || !dw || !dspark_stage0_weights_ready(g, dw)) {
         return false;
     }
+    if (!metal_graph_dspark_prepare_stage(g, 0)) return false;
 
     const ds4_dspark_stage_weights *stage0 = &dw->stage[0];
     const uint64_t in_dim = (uint64_t)dw->target_layer_count * DS4_N_EMBD;
@@ -32154,6 +32189,7 @@ static bool metal_graph_prepare_dspark_stage0_setup_block(
         !dspark_stage_input_ready(g, dw)) {
         return false;
     }
+    if (!metal_graph_dspark_prepare_stage(g, 0)) return false;
     if (pos > (uint32_t)INT32_MAX ||
         dw->block_size > (uint32_t)INT32_MAX ||
         pos > (uint32_t)INT32_MAX - dw->block_size) {
@@ -32566,12 +32602,34 @@ static bool metal_graph_seed_dspark_initial_cache_from_prefill(
         n_tokens > g->dspark_cache_cap ||
         dw->n_stages == 0 ||
         dw->n_stages > DS4_DSPARK_MAX_STAGES ||
-        !dspark_stage0_batch_ready(g, dw, n_tokens) ||
         !dspark_stage_cache_ready(g, dw)) {
         return false;
     }
 
-    bool ok = ds4_gpu_begin_commands() != 0;
+    /* SSD streaming releases the large prefill workspace before decode. The
+     * DSpark target-hidden capture is still resident, but its rows must pass
+     * through the same batch scratch tensors to seed the support KV ring. */
+    if (!dspark_stage0_batch_ready(g, dw, n_tokens)) {
+        if (!g->ssd_streaming || g->batch_cur_hc_by_tier[0] ||
+            !g->prefill_ws_layer) {
+            return false;
+        }
+        fprintf(stderr,
+                "ds4: DSpark rehydrating batch workspace for captured "
+                "prompt (%u tokens)\n",
+                n_tokens);
+        ds4_gpu_stream_expert_cache_park_persistent();
+        if (!metal_graph_ensure_prefill_workspace(g) ||
+            !dspark_stage0_batch_ready(g, dw, n_tokens)) {
+            fprintf(stderr,
+                    "ds4: DSpark captured-prompt batch workspace "
+                    "rehydration failed\n");
+            return false;
+        }
+    }
+
+    bool ok = metal_graph_dspark_prepare_stage(g, 0) &&
+              ds4_gpu_begin_commands() != 0;
     if (ok) {
         ok = metal_graph_eval_dspark_stage0_batch(g,
                                                   dspark_model,
@@ -32587,6 +32645,12 @@ static bool metal_graph_seed_dspark_initial_cache_from_prefill(
                                            DS4_N_HC) != 0;
     }
     for (uint32_t stage = 0; ok && stage < dw->n_stages; stage++) {
+        if (stage != 0) {
+            ok = ds4_gpu_end_commands() != 0;
+            if (ok) ok = metal_graph_dspark_prepare_stage(g, stage);
+            if (ok) ok = ds4_gpu_begin_commands() != 0;
+        }
+        if (!ok) break;
         ok = metal_graph_seed_dspark_stage_target_cache(g,
                                                         dspark_model,
                                                         dw,
@@ -33054,10 +33118,6 @@ static bool metal_graph_eval_dspark_stage_chain(
     }
     if (cache_rows_out) *cache_rows_out = support_len + rows;
 
-    for (uint32_t stage = 0; stage < dw->n_stages; stage++) {
-        if (!dspark_stage_block_ready(g, dw, stage)) return false;
-    }
-
     /* The support model runs only on the coordinator. Its generic layer
      * helpers share the base graph object, so temporarily disarm TP or they
      * would encode expert gates that the worker can never reach. The base
@@ -33071,7 +33131,16 @@ static bool metal_graph_eval_dspark_stage_chain(
         ds4_gpu_tp_suspend_expert_sharding(1);
     }
 
-    bool ok = ds4_gpu_begin_commands() != 0;
+    const bool probe_log = getenv("DS4_DSPARK_PROBE") != NULL;
+    bool ok = metal_graph_dspark_prepare_stage(g, 0) &&
+              ds4_gpu_begin_commands() != 0;
+    if (!ok && probe_log) {
+        fprintf(stderr,
+                "ds4: DSpark stage chain stage=0 prepare failed "
+                "support_len=%u cache_cap=%u\n",
+                support_len,
+                g->dspark_cache_cap);
+    }
     if (ok) {
         ok = ds4_gpu_tensor_copy(metal_graph_prefill_tokens(g),
                                   0,
@@ -33080,17 +33149,34 @@ static bool metal_graph_eval_dspark_stage_chain(
                                   (uint64_t)dw->block_size * sizeof(int32_t)) != 0;
     }
     for (uint32_t stage = 0; ok && stage < dw->n_stages; stage++) {
+        if (stage != 0) {
+            ok = ds4_gpu_end_commands() != 0;
+            if (ok) ok = metal_graph_dspark_prepare_stage(g, stage);
+            if (ok) ok = ds4_gpu_begin_commands() != 0;
+        }
+        if (!ok) break;
+        const bool stage_ready = dspark_stage_block_ready(g, dw, stage);
         const bool stage_ok =
+            stage_ready &&
             metal_graph_eval_dspark_stage_block(g,
-                                                dspark_model,
-                                                dw,
-                                                stage,
-                                                pos,
-                                                support_len,
-                                                raw_start,
-                                                stage + 1u < dw->n_stages,
-                                                true);
+                                                 dspark_model,
+                                                 dw,
+                                                 stage,
+                                                 pos,
+                                                 support_len,
+                                                 raw_start,
+                                                 stage + 1u < dw->n_stages,
+                                                 true);
         if (!stage_ok) {
+            if (probe_log) {
+                fprintf(stderr,
+                        "ds4: DSpark stage chain stage=%u failed "
+                        "ready=%d support_len=%u cache_cap=%u\n",
+                        stage,
+                        stage_ready ? 1 : 0,
+                        support_len,
+                        g->dspark_cache_cap);
+            }
             ok = false;
             break;
         }
@@ -33129,10 +33215,6 @@ static bool metal_graph_dspark_ring_maintain(
         !metal_graph_batch_kv_raw(g) || !metal_graph_batch_kv(g)) {
         return false;
     }
-    for (uint32_t stage = 0; stage < dw->n_stages; stage++) {
-        if (!dspark_stage_block_ready(g, dw, stage)) return false;
-    }
-
     const ds4_dspark_stage_weights *stage0 = &dw->stage[0];
     const uint64_t in_dim = (uint64_t)dw->target_layer_count * DS4_N_EMBD;
     ds4_gpu_tensor *kv_raw_view =
@@ -33143,7 +33225,9 @@ static bool metal_graph_dspark_ring_maintain(
         ds4_gpu_tensor_view(metal_graph_batch_kv(g),
                             0,
                             (uint64_t)DS4_N_HEAD_DIM * sizeof(float));
-    bool ok = kv_raw_view && kv_view && ds4_gpu_begin_commands() != 0;
+    bool ok = kv_raw_view && kv_view &&
+              metal_graph_dspark_prepare_stage(g, 0) &&
+              ds4_gpu_begin_commands() != 0;
     if (ok) {
         ok = metal_graph_matmul_plain_tensor(g->dspark_stage0_proj,
                                              dspark_model,
@@ -33163,6 +33247,12 @@ static bool metal_graph_dspark_ring_maintain(
                                             DS4_RMS_EPS) != 0;
     }
     for (uint32_t stage = 0; ok && stage < dw->n_stages; stage++) {
+        if (stage != 0) {
+            ok = ds4_gpu_end_commands() != 0;
+            if (ok) ok = metal_graph_dspark_prepare_stage(g, stage);
+            if (ok) ok = ds4_gpu_begin_commands() != 0;
+        }
+        if (!ok) break;
         const ds4_layer_weights *block = &dw->stage[stage].block;
         ok = metal_graph_matmul_plain_tensor(kv_raw_view,
                                              dspark_model,
@@ -37305,6 +37395,8 @@ struct ds4_engine {
     ds4_backend backend;
     ds4_support_kind support_kind;
     int dspark_exec_tier;
+    bool dspark_stage_streaming;
+    uint32_t dspark_stage_loaded;
     uint32_t support_stages;
     int mtp_draft_tokens;
     float mtp_margin;
@@ -57799,15 +57891,109 @@ static void engine_print_layout(const ds4_engine *e) {
  *      caches.
  *
  * Returns 0 on success. */
+static int engine_install_dspark_support_stage(ds4_engine *e, uint32_t stage) {
+    if (!e || !e->dspark_stage_streaming ||
+        !e->mtp_model.map || e->mtp_model.n_tensors == 0 ||
+        stage >= e->dspark_weights.n_stages) {
+        return -1;
+    }
+    if (e->dspark_stage_loaded == stage) return 0;
+
+    ds4_tensor_range *ranges =
+        xmalloc((size_t)e->mtp_model.n_tensors * sizeof(ranges[0]));
+    int n = 0;
+    uint64_t total_bytes = 0;
+    for (uint64_t ti = 0; ti < e->mtp_model.n_tensors; ti++) {
+        const ds4_tensor *t = &e->mtp_model.tensors[ti];
+        uint32_t tensor_stage = 0;
+        if (t->bytes == 0 || !ds4_tensor_mtp_stage(t->name, &tensor_stage) ||
+            tensor_stage != stage) {
+            continue;
+        }
+        if (total_bytes > UINT64_MAX - t->bytes) {
+            free(ranges);
+            return -1;
+        }
+        ranges[n].source_offset = t->abs_offset;
+        ranges[n].bytes = t->bytes;
+        ranges[n].target_device = g_gpu[0].device_id;
+        n++;
+        total_bytes += t->bytes;
+    }
+    if (n == 0 || total_bytes == 0) {
+        free(ranges);
+        fprintf(stderr,
+                "ds4: DSpark support cache stage %u has no tensor payloads\n",
+                stage);
+        return -1;
+    }
+
+    ds4_gpu_clear_support_cache();
+    const int device_id = g_gpu[0].device_id;
+    const int rc = ds4_gpu_device_cache_support_tensors(
+        device_id, device_id, ranges, n, 0);
+    free(ranges);
+    if (rc != 0) {
+        fprintf(stderr,
+                "ds4: DSpark support cache stage %u install failed on "
+                "device %d (rc=%d, tensors=%d, bytes=%llu)\n",
+                stage,
+                device_id,
+                rc,
+                n,
+                (unsigned long long)total_bytes);
+        return -1;
+    }
+    fprintf(stderr,
+            "ds4: DSpark support cache stage=%u: %d tensors, %.2f GiB "
+            "on CUDA device %d (synchronized SSD stage)\n",
+            stage,
+            n,
+            (double)total_bytes / 1073741824.0,
+            device_id);
+    e->dspark_stage_loaded = stage;
+    return 0;
+}
+
+static bool engine_dspark_stage_cache_loader(void *userdata, uint32_t stage) {
+    ds4_engine *e = (ds4_engine *)userdata;
+    if (!e || !e->dspark_stage_streaming) return true;
+    if (e->dspark_stage_loaded == stage) return true;
+    if (ds4_gpu_commands_active()) {
+        fprintf(stderr,
+                "ds4: DSpark support stage switch requested with active "
+                "CUDA commands (stage=%u)\n",
+                stage);
+        return false;
+    }
+    return engine_install_dspark_support_stage(e, stage) == 0;
+}
+
 /* Install the DSpark support model's tensors on one executor tier: the
  * TP partner of the output-head tier when decode TP is active (it has the
  * output-head copy from output TP and plenty of free VRAM), otherwise the
  * head tier itself. The strict multi-tier weight cache is offset-keyed, so
  * support tensors are registered with a disjoint offset bias. */
 static int engine_install_dspark_support_cache(ds4_engine *e) {
-    if (!e->multi_tier || e->support_kind != DS4_SUPPORT_DSPARK) return 0;
+    const bool single_tier_streaming =
+        e && !e->multi_tier && e->ssd_streaming;
+    if (!e || (!e->multi_tier && !single_tier_streaming) ||
+        e->support_kind != DS4_SUPPORT_DSPARK) return 0;
     if (!e->dspark) return 0;
     if (!e->mtp_model.map || e->mtp_model.n_tensors == 0) return 0;
+
+    const uint64_t bias = (e->model.size + 4095ull) & ~4095ull;
+    if (!ds4_gpu_register_support_map(e->mtp_model.map, e->mtp_model.size, bias)) {
+        fprintf(stderr, "ds4: failed to register DSpark support model map\n");
+        return -1;
+    }
+
+    if (single_tier_streaming) {
+        e->dspark_stage_streaming = true;
+        e->dspark_stage_loaded = UINT32_MAX;
+        if (engine_install_dspark_support_stage(e, 0) != 0) return -1;
+        return 0;
+    }
 
     int exec_tier = e->placement[DS4_N_LAYER + 1];
     if (exec_tier < 0 || exec_tier >= e->gpu_cfg.n_gpus) exec_tier = 0;
@@ -57831,12 +58017,6 @@ static int engine_install_dspark_support_cache(ds4_engine *e) {
         if (v >= 0 && v < e->gpu_cfg.n_gpus) exec_tier = v;
     }
     e->dspark_exec_tier = exec_tier;
-
-    const uint64_t bias = (e->model.size + 4095ull) & ~4095ull;
-    if (!ds4_gpu_register_support_map(e->mtp_model.map, e->mtp_model.size, bias)) {
-        fprintf(stderr, "ds4: failed to register DSpark support model map\n");
-        return -1;
-    }
 
     /* Greedy pack: exec tier first, then the other TP-partner tiers.
      * Entries always claim the executor device; spilled tensors are read
@@ -58651,16 +58831,18 @@ static int ds4_engine_open_internal(ds4_engine **out,
     }
     if (opt->mtp_path && opt->mtp_path[0] &&
         opt->distributed.role == DS4_DISTRIBUTED_NONE) {
-        if (e->ssd_streaming) {
-            fprintf(stderr, "ds4: --ssd-streaming is not compatible with --mtp yet\n");
-            ds4_engine_close(e);
-            *out = NULL;
-            return 1;
-        }
         model_open(&e->mtp_model, opt->mtp_path, graph_backend, true);
         ds4_dspark_summary dspark = {0};
         e->support_kind =
             support_model_detect(&e->mtp_model, &e->support_stages, &dspark);
+        if (e->ssd_streaming && e->support_kind != DS4_SUPPORT_DSPARK) {
+            fprintf(stderr,
+                    "ds4: --ssd-streaming support requires a DSpark auxiliary "
+                    "model; legacy MTP or unknown support is not compatible\n");
+            ds4_engine_close(e);
+            *out = NULL;
+            return 1;
+        }
         if (e->support_kind == DS4_SUPPORT_MTP_LEGACY) {
             if (opt->tp.role != DS4_TP_NONE) {
                 fprintf(stderr,
@@ -59091,7 +59273,21 @@ static int ds4_engine_open_internal(ds4_engine **out,
         const bool support_model_runtime_ready =
             e->mtp_ready ||
             (e->support_kind == DS4_SUPPORT_DSPARK && e->dspark);
-        if (support_model_runtime_ready &&
+        const bool support_stream_cache =
+            e->ssd_streaming &&
+            e->support_kind == DS4_SUPPORT_DSPARK &&
+            e->dspark;
+        if (support_stream_cache &&
+            engine_install_dspark_support_cache(e) != 0) {
+            fprintf(stderr,
+                    "ds4: failed to install the DSpark SSD-streaming support cache\n");
+            free(load_offsets);
+            free(load_sizes);
+            ds4_engine_close(e);
+            *out = NULL;
+            return 1;
+        }
+        if (support_model_runtime_ready && !support_stream_cache &&
             !ds4_gpu_set_model_map_range(e->mtp_model.map,
                                            e->mtp_model.size,
                                            e->mtp_model.tensor_data_pos,
@@ -59134,7 +59330,7 @@ static int ds4_engine_open_internal(ds4_engine **out,
         free(load_sizes);
         /* Also apply explicit optional Q8 preload settings to the runtime
          * support model when loaded. */
-        if (support_model_runtime_ready) {
+        if (support_model_runtime_ready && !support_stream_cache) {
             (void)ds4_gpu_set_model_fd_for_map(e->mtp_model.fd, e->mtp_model.map);
             if (!accelerator_cache_model_tensors(e->backend, &e->mtp_model,
                                                  NULL, NULL, 0)) {
@@ -59885,6 +60081,10 @@ int ds4_session_create(ds4_session **out, ds4_engine *e, int ctx_size) {
     {
         free(s);
         return 1;
+    }
+    if (e->dspark_stage_streaming) {
+        s->graph.dspark_stage_loader = engine_dspark_stage_cache_loader;
+        s->graph.dspark_stage_loader_ud = e;
     }
     if (e->share_session_prefill_workspace &&
         !e->shared_prefill_workspace_ready) {
@@ -62297,6 +62497,25 @@ static bool ds4_session_prepare_dspark_draft_impl(ds4_session *s,
                     s->graph.dspark_capture_batch_tokens,
                     &initial_cache_rows);
         }
+        bool proposal_workspace_ok = true;
+        if (stage_input_ok && draft_cache_ready &&
+            (!metal_graph_prefill_tokens(&s->graph) ||
+             !metal_graph_batch_kv_raw(&s->graph) ||
+             !metal_graph_batch_kv(&s->graph))) {
+            if (!s->graph.ssd_streaming || !s->graph.prefill_ws_layer) {
+                proposal_workspace_ok = false;
+            } else {
+                fprintf(stderr,
+                        "ds4: DSpark rehydrating proposal workspace\n");
+                ds4_gpu_stream_expert_cache_park_persistent();
+                proposal_workspace_ok =
+                    metal_graph_ensure_prefill_workspace(&s->graph);
+                if (!proposal_workspace_ok) {
+                    fprintf(stderr,
+                            "ds4: DSpark proposal workspace rehydration failed\n");
+                }
+            }
+        }
         bool cache_window_ok = draft_cache_ready;
         if (draft_cache_ready) {
             if (initial_cache_ready) {
@@ -62314,11 +62533,15 @@ static bool ds4_session_prepare_dspark_draft_impl(ds4_session *s,
             stage_input_ok &&
             draft_cache_ready &&
             dspark_noncausal_attention_probe_ready(&s->graph, dw);
-        const bool noncausal_attn_ok =
-            noncausal_attn_ready &&
-            metal_graph_probe_dspark_noncausal_attention(&s->graph,
-                                                         &s->engine->mtp_model,
-                                                         dw);
+        bool noncausal_attn_ok = false;
+        if (noncausal_attn_ready &&
+            metal_graph_dspark_prepare_stage(&s->graph, 0)) {
+            noncausal_attn_ok =
+                metal_graph_probe_dspark_noncausal_attention(
+                    &s->graph,
+                    &s->engine->mtp_model,
+                    dw);
+        }
         const bool stage_block_ready =
             stage_input_ok &&
             draft_cache_ready &&
@@ -62327,6 +62550,7 @@ static bool ds4_session_prepare_dspark_draft_impl(ds4_session *s,
         const bool stage_chain_ready =
             stage_input_ok &&
             draft_cache_ready &&
+            proposal_workspace_ok &&
             cache_window_ok &&
             dw->n_stages != 0 &&
             dw->n_stages <= DS4_DSPARK_MAX_STAGES;
@@ -62349,6 +62573,10 @@ static bool ds4_session_prepare_dspark_draft_impl(ds4_session *s,
                                                 &stage_chain_done,
                                                 &stage_cache_start,
                                                 &stage_cache_rows);
+            if (stage_chain_ok &&
+                !metal_graph_dspark_cache_commit_rows(&s->graph, pos, 1)) {
+                stage_chain_ok = false;
+            }
         }
         DS4_DSPARK_PROP_ADD(propose_chain_ms, chain_t0);
         const bool stage_block_ok = stage_chain_done >= 1u;
@@ -64077,6 +64305,21 @@ static int ds4_session_eval_dspark_speculative_argmax(
     }
 
     if (ok && commit_drafts == draft_n && final_logits_ok) {
+        if (!metal_graph_dspark_cache_commit_rows(&s->graph,
+                                                  (uint32_t)start,
+                                                  (uint32_t)draft_n)) {
+            s->checkpoint.len = start;
+            ds4_session_dspark_capture_invalidate(s);
+            if (have_frontier) (void)spec_frontier_restore(&frontier, s);
+            if (tp_verify_sent) {
+                (void)ds4_tp_send_verify_commit(e->tp.ctx, 0, 0);
+            }
+            snprintf(err, errlen, "DSpark cache commit failed");
+            s->checkpoint_valid = false;
+            spec_frontier_free(&frontier);
+            DS4_DSPARK_STATS_FINISH();
+            return -1;
+        }
         if (tp_verify_sent &&
             !ds4_tp_send_verify_commit(e->tp.ctx, 1, 0)) {
             snprintf(err, errlen, "tp: verify commit send failed");
@@ -64135,6 +64378,10 @@ static int ds4_session_eval_dspark_speculative_argmax(
         if (prefix_ok) {
             prefix_ok = spec_frontier_commit_prefix(
                     s, (uint32_t)commit_drafts);
+        }
+        if (prefix_ok) {
+            prefix_ok = metal_graph_dspark_cache_commit_rows(
+                    &s->graph, (uint32_t)start, (uint32_t)commit_drafts);
         }
         if (prefix_ok) {
             memcpy(s->logits, row_logits,
@@ -64277,6 +64524,17 @@ static int ds4_session_eval_dspark_speculative_argmax(
         }
     }
     if (replayed_drafts > 0) {
+        if (!metal_graph_dspark_cache_commit_rows(
+                &s->graph, (uint32_t)start, (uint32_t)replayed_drafts)) {
+            snprintf(err, errlen, "DSpark replay cache commit failed");
+            s->checkpoint_valid = false;
+            if (stats_enabled) {
+                s->dspark_stats.verifier_errors++;
+            }
+            spec_frontier_free(&frontier);
+            DS4_DSPARK_STATS_FINISH();
+            return -1;
+        }
         memcpy(s->logits, row_logits, (size_t)DS4_N_VOCAB * sizeof(s->logits[0]));
         s->checkpoint_valid = true;
         ds4_session_dspark_capture_note_checkpoint(s);

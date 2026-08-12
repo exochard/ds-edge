@@ -5,6 +5,7 @@ DS4_BIN=${DS4_BIN:-./ds4}
 MODEL=${DS4_DSPARK_MODEL:-${DS4_TEST_MODEL:-./ds4flash.gguf}}
 SUPPORT=${DS4_DSPARK_SUPPORT:-gguf/DeepSeek-V4-Flash-DSpark-support-0731.gguf}
 TOKENS=${DS4_DSPARK_FIXTURE_TOKENS:-32}
+SSD_STREAMING=${DS4_DSPARK_FIXTURE_SSD_STREAMING:-0}
 REQUIRE_PARTIAL=${DS4_DSPARK_FIXTURE_REQUIRE_PARTIAL:-0}
 REQUIRE_DIRECT=${DS4_DSPARK_FIXTURE_REQUIRE_DIRECT_COMMIT:-1}
 REQUIRE_IDENTICAL=${DS4_DSPARK_FIXTURE_REQUIRE_IDENTICAL:-0}
@@ -13,6 +14,14 @@ C_ADD_MIN_ACCEPTED=${DS4_DSPARK_FIXTURE_C_ADD_MIN_ACCEPTED:-8}
 CONFIDENCE=${DS4_DSPARK_FIXTURE_CONFIDENCE:-}
 partial_cases=0
 direct_partial_cases=0
+
+case "$SSD_STREAMING" in
+0|1) ;;
+*)
+    echo "dspark-fixture: invalid DS4_DSPARK_FIXTURE_SSD_STREAMING=$SSD_STREAMING" >&2
+    exit 1
+    ;;
+esac
 direct_commits=0
 
 proposal_quality_guard_enabled() {
@@ -93,17 +102,18 @@ print_metadata() {
     printf '# model=%s model_bytes=%s support=%s support_bytes=%s\n' \
         "$MODEL" "$(file_bytes "$MODEL")" \
         "$SUPPORT" "$(file_bytes "$SUPPORT")"
-    printf '# tokens=%s ctx=default flags="--temp 0 --nothink" confidence=%s scheduler=%s no_draft_skip=%s short_accept_no_draft_skip=%s cold_low_confidence_skip=%s cold_low_confidence_milli=%s tail_min_tokens=%s proposal_quality_guard=%s proposal_quality_active=%s c_add_min_accepted=%s require_direct=%s require_identical=%s\n' \
-        "$TOKENS" "$confidence" "$scheduler" "$no_draft_skip" \
+    printf '# tokens=%s ctx=default flags="%s--temp 0 --nothink" confidence=%s scheduler=%s no_draft_skip=%s short_accept_no_draft_skip=%s cold_low_confidence_skip=%s cold_low_confidence_milli=%s tail_min_tokens=%s proposal_quality_guard=%s proposal_quality_active=%s c_add_min_accepted=%s require_direct=%s require_identical=%s\n' \
+        "$TOKENS" "$( [ "$SSD_STREAMING" = 1 ] && printf '%s' '--ssd-streaming ' )" \
+        "$confidence" "$scheduler" "$no_draft_skip" \
         "$short_accept_skip" "$cold_low_conf_skip" "$cold_low_conf_milli" \
         "$tail_min_tokens" "$PROPOSAL_QUALITY_GUARD" \
         "$PROPOSAL_QUALITY_GUARD_ACTIVE" "$C_ADD_MIN_ACCEPTED" \
         "$REQUIRE_DIRECT" "$REQUIRE_IDENTICAL"
-    printf '# baseline_command=%s -m %s --tokens %s --temp 0 --nothink -p <fixture-prompt>\n' \
-        "$DS4_BIN" "$MODEL" "$TOKENS"
-    printf '# dspark_command=DS4_DSPARK_STATS=1 %s --dspark%s -m %s --mtp %s --tokens %s --temp 0 --nothink -p <fixture-prompt>\n' \
+    printf '# baseline_command=%s -m %s %s--tokens %s --temp 0 --nothink -p <fixture-prompt>\n' \
+        "$DS4_BIN" "$MODEL" "$( [ "$SSD_STREAMING" = 1 ] && printf '%s' '--ssd-streaming ' )" "$TOKENS"
+    printf '# dspark_command=DS4_DSPARK_STATS=1 %s --dspark%s -m %s --mtp %s %s--tokens %s --temp 0 --nothink -p <fixture-prompt>\n' \
         "$DS4_BIN" "${CONFIDENCE:+ --dspark-confidence $CONFIDENCE}" \
-        "$MODEL" "$SUPPORT" "$TOKENS"
+        "$MODEL" "$SUPPORT" "$( [ "$SSD_STREAMING" = 1 ] && printf '%s' '--ssd-streaming ' )" "$TOKENS"
 }
 
 if [ ! -x "$DS4_BIN" ]; then
@@ -130,21 +140,42 @@ run_case() {
     dspark_out="$tmpdir/$id.dspark.out"
     dspark_err="$tmpdir/$id.dspark.err"
 
-    "$DS4_BIN" -m "$MODEL" \
-        --tokens "$TOKENS" --temp 0 --nothink -p "$prompt" \
-        >"$base_out" 2>"$base_err"
+    if [ "$SSD_STREAMING" = 1 ]; then
+        "$DS4_BIN" -m "$MODEL" --ssd-streaming \
+            --tokens "$TOKENS" --temp 0 --nothink -p "$prompt" \
+            >"$base_out" 2>"$base_err"
+    else
+        "$DS4_BIN" -m "$MODEL" \
+            --tokens "$TOKENS" --temp 0 --nothink -p "$prompt" \
+            >"$base_out" 2>"$base_err"
+    fi
 
     if [ -n "$CONFIDENCE" ]; then
-        DS4_DSPARK_STATS=1 \
-        "$DS4_BIN" --dspark --dspark-confidence "$CONFIDENCE" \
-            -m "$MODEL" --mtp "$SUPPORT" \
-            --tokens "$TOKENS" --temp 0 --nothink -p "$prompt" \
-            >"$dspark_out" 2>"$dspark_err"
+        if [ "$SSD_STREAMING" = 1 ]; then
+            DS4_DSPARK_STATS=1 \
+            "$DS4_BIN" --dspark --dspark-confidence "$CONFIDENCE" \
+                -m "$MODEL" --mtp "$SUPPORT" --ssd-streaming \
+                --tokens "$TOKENS" --temp 0 --nothink -p "$prompt" \
+                >"$dspark_out" 2>"$dspark_err"
+        else
+            DS4_DSPARK_STATS=1 \
+            "$DS4_BIN" --dspark --dspark-confidence "$CONFIDENCE" \
+                -m "$MODEL" --mtp "$SUPPORT" \
+                --tokens "$TOKENS" --temp 0 --nothink -p "$prompt" \
+                >"$dspark_out" 2>"$dspark_err"
+        fi
     else
-        DS4_DSPARK_STATS=1 \
-        "$DS4_BIN" --dspark -m "$MODEL" --mtp "$SUPPORT" \
-            --tokens "$TOKENS" --temp 0 --nothink -p "$prompt" \
-            >"$dspark_out" 2>"$dspark_err"
+        if [ "$SSD_STREAMING" = 1 ]; then
+            DS4_DSPARK_STATS=1 \
+            "$DS4_BIN" --dspark -m "$MODEL" --mtp "$SUPPORT" --ssd-streaming \
+                --tokens "$TOKENS" --temp 0 --nothink -p "$prompt" \
+                >"$dspark_out" 2>"$dspark_err"
+        else
+            DS4_DSPARK_STATS=1 \
+            "$DS4_BIN" --dspark -m "$MODEL" --mtp "$SUPPORT" \
+                --tokens "$TOKENS" --temp 0 --nothink -p "$prompt" \
+                >"$dspark_out" 2>"$dspark_err"
+        fi
     fi
 
     output_match=1

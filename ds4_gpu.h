@@ -147,6 +147,10 @@ int ds4_gpu_device_cache_tensors(int device_id,
                                  const ds4_tensor_range *ranges,
                                  int n_ranges);
 int ds4_gpu_register_support_map(const void *map, uint64_t size, uint64_t bias);
+/* Release only the auxiliary support-model cache.  The caller must invoke
+ * this at a synchronized graph boundary; the primary model cache remains
+ * resident. */
+void ds4_gpu_clear_support_cache(void);
 int ds4_gpu_device_cache_support_tensors(int device_id,
                                          int entry_device_id,
                                          const ds4_tensor_range *ranges,

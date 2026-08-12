@@ -43,13 +43,21 @@ The repeated short-prefill allocation blocker is fixed: the persistent-cache
 guard and generic arena now preserve a 768 MiB working-set reservation, and
 the focused CUDA regression passes repeatedly. The exact tool-call quality
 path also passes end-to-end, while the official vectors and 100-case scorer
-remain bit-identical. The remaining work is artifact-gated: a new NLL/byte
-quantization candidate needs the original higher-precision source, MLA state
-reduction needs a CUDA latent-cache parity design, and DSpark throughput needs
-its checkpoint-specific support GGUF. The offline candidate planner and DSpark
-support auditor are now present; GPU/runtime validation is intentionally paused
-while the card is in use. This branch is still active engineering work and does
-not have release signoff.
+remain bit-identical. The production baseline is now functionally complete
+for this branch's constrained-hardware scope: the 8-GiB host tier remains the
+default, ctx8192 generation is about 5.10 t/s, ctx65536 generation is about
+4.64 t/s, and all accepted quality gates are green.
+
+The Q2 baseline and activation imatrix are installed and the strict candidate
+dry-runs pass, but a new NLL/byte candidate is deferred until a native or
+sufficiently higher-precision source is available. Flash's existing
+MLA-specific state representation is retained after evaluation. DSpark is
+also deliberately deferred from baseline closure: its support audit,
+stage-wise residency, exact-output, and depth checks pass, but measured
+effective throughput is below ordinary target-only decoding. It remains
+experimental and opt-in, not a production requirement. The current worktree
+still contains uncommitted integration changes; no release commit or push has
+been made.
 
 The upstream DwarfStar documentation follows. Fork-specific status in this
 section and in `HANDOFF.md` takes precedence over inherited status text.
@@ -269,8 +277,11 @@ The possible gain is faster generation: when several proposed tokens are
 accepted, one target verification pass advances the stream by several tokens.
 It does not accelerate prefill, and the draft and verification work is not
 free. Predictable continuations, especially code, tend to benefit most;
-low-yield prompts can be no faster or even slower. DSpark is therefore still
-experimental and explicitly opt-in.
+low-yield prompts can be no faster or even slower. DSpark is therefore
+deferred from the ds-edge baseline closure and remains explicitly opt-in
+research. On the RTX 4060 Ti, the validated stage-wise path is currently
+slower than target-only decoding, so it must not be treated as a performance
+feature or as part of the production benchmark.
 
 Accepted proposals keep the state produced by the batched target verifier
 instead of running the same tokens through one-token decode again. Both paths

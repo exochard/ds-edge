@@ -19,6 +19,11 @@ Two-tier usage:
   python3 tools/sim_expert_cache.py trace.txt \
       --gpu-slots 560 --host-slots 1900 --policy exclusive
 
+Attach the quantizer's dry-run precision manifest to report physical bytes per
+cache slot alongside the route replay:
+  python3 tools/sim_expert_cache.py trace.txt 560 640 \
+      --precision-manifest /tmp/quantizer-plan.log
+
 Repeat --host-slots and --policy to print a comparison matrix. The service
 model charges PCIe time for host hits and SSD plus PCIe time for SSD fills.
 The requested 560-slot comparison is:
@@ -32,6 +37,44 @@ from collections import OrderedDict
 
 
 PROJECTED_REQUESTS_PER_TOKEN = 258
+
+
+def load_precision_manifest(path):
+    value = None
+    with open(path) as fh:
+        for line in fh:
+            if line.startswith("precision_manifest:"):
+                value = line.split(":", 1)[1].strip()
+                break
+            if line.startswith("precision_manifest="):
+                value = line.split("=", 1)[1].strip()
+                break
+    if not value:
+        raise SystemExit(f"precision manifest not found in {path}")
+    fields = {}
+    for item in value.split(";"):
+        key, separator, field = item.partition("=")
+        if separator:
+            fields[key] = field
+    try:
+        fields["routed_slot_bytes_padded"] = int(
+            fields["routed_slot_bytes_padded"])
+        fields["bytes_padded"] = int(fields["bytes_padded"])
+        fields["bytes_unpadded"] = int(fields["bytes_unpadded"])
+    except (KeyError, ValueError):
+        raise SystemExit(f"invalid precision manifest in {path}")
+    if fields["routed_slot_bytes_padded"] <= 0:
+        raise SystemExit(f"precision manifest has no routed slot size: {path}")
+    return fields
+
+
+def print_precision_manifest(path, fields):
+    slot = fields["routed_slot_bytes_padded"]
+    print(f"precision manifest: {path}  imatrix={fields.get('imatrix', 'unknown')} "
+          f"experts={fields.get('experts', '?')} "
+          f"routed-slot={slot / 1048576.0:.2f} MiB "
+          f"tensor-bytes={fields['bytes_unpadded'] / (1024.0 ** 3):.2f} GiB "
+          f"padded={fields['bytes_padded'] / (1024.0 ** 3):.2f} GiB\n")
 
 
 def parse(path):
@@ -187,6 +230,8 @@ def two_tier_args(argv):
                         help="PCIe upload time per expert copy (default: 200)")
     parser.add_argument("--compute-ms", type=float, default=60.0,
                         help="fixed non-I/O time per token (default: 60)")
+    parser.add_argument("--precision-manifest",
+                        help="quantizer dry-run log containing precision_manifest")
     args = parser.parse_args(argv)
     if args.gpu_slots <= 0:
         parser.error("--gpu-slots must be positive")
@@ -218,12 +263,21 @@ def print_trace_summary(tokens):
 def two_tier_main(argv):
     args = two_tier_args(argv)
     tokens = parse(args.trace)
+    manifest = (load_precision_manifest(args.precision_manifest)
+                if args.precision_manifest else None)
     print_trace_summary(tokens)
+    if manifest:
+        print_precision_manifest(args.precision_manifest, manifest)
     print(f"service model: {PROJECTED_REQUESTS_PER_TOKEN} requests/token, "
           f"ssd={args.ssd_us:g} us, pcie={args.pcie_us:g} us, "
           f"compute={args.compute_ms:g} ms\n")
-    print(f"{'gpu':>6} {'host':>7} {'policy':>10} {'gpu-hit%':>9} "
-          f"{'host-hit%':>10} {'ssd-fill%':>10} {'ms/token':>10} {'tok/s':>8}")
+    if manifest:
+        print(f"{'gpu':>6} {'host':>7} {'gpu-MiB':>9} {'host-MiB':>9} "
+              f"{'policy':>10} {'gpu-hit%':>9} {'host-hit%':>10} "
+              f"{'ssd-fill%':>10} {'ms/token':>10} {'tok/s':>8}")
+    else:
+        print(f"{'gpu':>6} {'host':>7} {'policy':>10} {'gpu-hit%':>9} "
+              f"{'host-hit%':>10} {'ssd-fill%':>10} {'ms/token':>10} {'tok/s':>8}")
     for policy in args.policy:
         for host_slots in args.host_slots:
             gh, hh, sf, total = replay_two_tier(
@@ -231,10 +285,19 @@ def two_tier_main(argv):
             ms_per_token, tokens_per_sec = projected_service(
                 gh, hh, sf, total,
                 args.ssd_us, args.pcie_us, args.compute_ms)
-            print(f"{args.gpu_slots:>6} {host_slots:>7} {policy:>10} "
-                  f"{100.0*gh/total:>8.1f}% {100.0*hh/total:>9.1f}% "
-                  f"{100.0*sf/total:>9.1f}% {ms_per_token:>10.1f} "
-                  f"{tokens_per_sec:>8.2f}")
+            if manifest:
+                slot_mib = manifest["routed_slot_bytes_padded"] / 1048576.0
+                print(f"{args.gpu_slots:>6} {host_slots:>7} "
+                      f"{args.gpu_slots * slot_mib:>9.1f} "
+                      f"{host_slots * slot_mib:>9.1f} {policy:>10} "
+                      f"{100.0*gh/total:>8.1f}% {100.0*hh/total:>9.1f}% "
+                      f"{100.0*sf/total:>9.1f}% {ms_per_token:>10.1f} "
+                      f"{tokens_per_sec:>8.2f}")
+            else:
+                print(f"{args.gpu_slots:>6} {host_slots:>7} {policy:>10} "
+                      f"{100.0*gh/total:>8.1f}% {100.0*hh/total:>9.1f}% "
+                      f"{100.0*sf/total:>9.1f}% {ms_per_token:>10.1f} "
+                      f"{tokens_per_sec:>8.2f}")
 
 
 def main():
@@ -247,8 +310,22 @@ def main():
     if any(arg.split("=", 1)[0] in two_tier_flags for arg in sys.argv[1:]):
         two_tier_main(sys.argv[1:])
         return
-    tokens = parse(sys.argv[1])
-    caps = [int(a) for a in sys.argv[2:]] or \
+    args = sys.argv[1:]
+    manifest_path = None
+    for index, arg in enumerate(args):
+        if arg == "--precision-manifest":
+            if index + 1 >= len(args):
+                sys.exit("--precision-manifest needs a file")
+            manifest_path = args[index + 1]
+            args = args[:index] + args[index + 2:]
+            break
+        if arg.startswith("--precision-manifest="):
+            manifest_path = arg.split("=", 1)[1]
+            args = args[:index] + args[index + 1:]
+            break
+    tokens = parse(args[0])
+    manifest = load_precision_manifest(manifest_path) if manifest_path else None
+    caps = [int(a) for a in args[1:]] or \
         [320, 400, 480, 512, 554, 587, 640, 720, 960]
     per_tok = [len(t) for t in tokens]
     uniq = len({k for t in tokens for k in t})
@@ -258,11 +335,21 @@ def main():
           f"max {max(per_tok)}  unique (layer,expert) keys: {uniq}")
     print(f"prev-token overlap ceiling: {100.0*ceil:.1f}% "
           f"(hit-rate bound for one-token-scale caches)\n")
-    print(f"{'capacity':>8} {'hit%':>7} {'hits':>9} {'misses':>9} "
-          f"{'evict':>9} {'same-tok-evict':>14}")
+    if manifest:
+        print_precision_manifest(manifest_path, manifest)
+        print(f"{'capacity':>8} {'MiB':>9} {'hit%':>7} {'hits':>9} "
+              f"{'misses':>9} {'evict':>9} {'same-tok-evict':>14}")
+    else:
+        print(f"{'capacity':>8} {'hit%':>7} {'hits':>9} {'misses':>9} "
+              f"{'evict':>9} {'same-tok-evict':>14}")
     for cap in caps:
         h, m, e, ste, tot = replay(tokens, cap)
-        print(f"{cap:>8} {100.0*h/tot:>6.1f}% {h:>9} {m:>9} {e:>9} {ste:>14}")
+        if manifest:
+            slot_mib = manifest["routed_slot_bytes_padded"] / 1048576.0
+            print(f"{cap:>8} {cap * slot_mib:>9.1f} "
+                  f"{100.0*h/tot:>6.1f}% {h:>9} {m:>9} {e:>9} {ste:>14}")
+        else:
+            print(f"{cap:>8} {100.0*h/tot:>6.1f}% {h:>9} {m:>9} {e:>9} {ste:>14}")
 
 
 if __name__ == "__main__":

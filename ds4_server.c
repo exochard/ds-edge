@@ -11210,6 +11210,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
     int cached = responses_live_visible_prefix_prompt(s, slot, &j->req, old_pos,
                                                       &effective_prompt);
     const char *cache_source = cached > 0 ? "responses-visible" : "none";
+    bool responses_reasoning_source = cached > 0;
     if (cached > 0) {
         responses_live_match = "visible-prefix";
         if (responses_live_matches_request(s, slot,
@@ -11224,6 +11225,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
                                                     &effective_prompt,
                                                     &responses_live_match_ids);
         cache_source = cached > 0 ? "responses-tool-output" : "none";
+        responses_reasoning_source = cached > 0;
         if (cached > 0) responses_live_match = "tool-output-ids";
     }
     if (cached > 0) {
@@ -11325,8 +11327,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
     }
     const bool responses_reasoning_state_preserved =
         cached > 0 &&
-        ((!strcmp(cache_source, "responses-visible") ||
-          !strcmp(cache_source, "responses-tool-output")) ||
+        (responses_reasoning_source ||
          (!strcmp(cache_source, "disk-text") &&
           (disk_cache_ext_flags & KV_EXT_RESPONSES_VISIBLE)));
     const bool responses_visible_replay_without_reasoning =
