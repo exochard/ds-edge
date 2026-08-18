@@ -51186,6 +51186,7 @@ static bool qwen35_gpu_graph_init(ds4_qwen35_gpu_graph *g,
     const uint32_t value_dim = DS4_SHAPE_QWEN35_122B_A10B.qwen35_linear_value_heads *
                                DS4_SHAPE_QWEN35_122B_A10B.qwen35_linear_value_head_dim;
     const uint32_t conv_dim = 2u * key_dim + value_dim;
+    const uint32_t full_attention_dim = DS4_N_HEAD * DS4_N_VALUE_DIM;
     const uint32_t normal_layers = DS4_N_LAYER - DS4_N_NEXTN_PREDICT;
     const uint64_t kv_dim = (uint64_t)DS4_N_HEAD_KV * DS4_N_HEAD_DIM;
     const uint64_t expert_scratch = (uint64_t)DS4_N_EXPERT_USED * DS4_N_FF_EXP;
@@ -51202,7 +51203,9 @@ static bool qwen35_gpu_graph_init(ds4_qwen35_gpu_graph *g,
     g->q = ds4_gpu_tensor_alloc((uint64_t)DS4_N_HEAD * DS4_N_HEAD_DIM * sizeof(float));
     g->k = ds4_gpu_tensor_alloc((uint64_t)DS4_N_HEAD_KV * DS4_N_HEAD_DIM * sizeof(float));
     g->v = ds4_gpu_tensor_alloc((uint64_t)DS4_N_HEAD_KV * DS4_N_VALUE_DIM * sizeof(float));
-    g->attn = ds4_gpu_tensor_alloc((uint64_t)DS4_N_EMBD * sizeof(float));
+    /* Full attention returns one value vector per query head.  Its width is
+     * n_head*n_value_dim (8192 for Qwen3.5), not the residual width. */
+    g->attn = ds4_gpu_tensor_alloc((uint64_t)full_attention_dim * sizeof(float));
     g->next = ds4_gpu_tensor_alloc((uint64_t)DS4_N_EMBD * sizeof(float));
     g->gdn_out = ds4_gpu_tensor_alloc((uint64_t)value_dim * sizeof(float));
     g->router = ds4_gpu_tensor_alloc((uint64_t)DS4_N_EXPERT * sizeof(float));
