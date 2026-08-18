@@ -4262,6 +4262,8 @@ typedef struct {
     ds4_tensor *nextn_eh_proj;
     ds4_tensor *nextn_enorm;
     ds4_tensor *nextn_hnorm;
+    ds4_tensor *nextn_embed_tokens;
+    ds4_tensor *nextn_shared_head_head;
     ds4_tensor *nextn_shared_head_norm;
 } ds4_layer_weights;
 
@@ -5397,6 +5399,14 @@ static void weights_validate_qwen35moe_layout(
             tensor_expect_qwen35_shape(l->nextn_eh_proj, 2, 2u * DS4_N_EMBD, DS4_N_EMBD, 0);
             tensor_expect_qwen35_shape(l->nextn_enorm, 1, DS4_N_EMBD, 0, 0);
             tensor_expect_qwen35_shape(l->nextn_hnorm, 1, DS4_N_EMBD, 0, 0);
+            if (l->nextn_embed_tokens) {
+                tensor_expect_qwen35_shape(l->nextn_embed_tokens, 2,
+                                           DS4_N_EMBD, DS4_N_VOCAB, 0);
+            }
+            if (l->nextn_shared_head_head) {
+                tensor_expect_qwen35_shape(l->nextn_shared_head_head, 2,
+                                           DS4_N_EMBD, DS4_N_VOCAB, 0);
+            }
             tensor_expect_qwen35_shape(l->nextn_shared_head_norm, 1, DS4_N_EMBD, 0, 0);
         }
     }
@@ -6434,6 +6444,10 @@ static void weights_bind_qwen35moe_layer(ds4_layer_weights *l,
         l->nextn_eh_proj = required_tensorf(m, "blk.%u.nextn.eh_proj.weight", il);
         l->nextn_enorm = required_tensorf(m, "blk.%u.nextn.enorm.weight", il);
         l->nextn_hnorm = required_tensorf(m, "blk.%u.nextn.hnorm.weight", il);
+        l->nextn_embed_tokens =
+            tensor_by_namef(m, "blk.%u.nextn.embed_tokens.weight", il);
+        l->nextn_shared_head_head =
+            tensor_by_namef(m, "blk.%u.nextn.shared_head.head.weight", il);
         l->nextn_shared_head_norm =
             required_tensorf(m, "blk.%u.nextn.shared_head_norm.weight", il);
     }
@@ -6741,6 +6755,8 @@ static void model_map_span_vec_include_layer(ds4_model_map_span_vec *spans, cons
     DS4_INCLUDE_TENSOR(l->nextn_eh_proj);
     DS4_INCLUDE_TENSOR(l->nextn_enorm);
     DS4_INCLUDE_TENSOR(l->nextn_hnorm);
+    DS4_INCLUDE_TENSOR(l->nextn_embed_tokens);
+    DS4_INCLUDE_TENSOR(l->nextn_shared_head_head);
     DS4_INCLUDE_TENSOR(l->nextn_shared_head_norm);
 #undef DS4_INCLUDE_TENSOR
 }
@@ -6803,6 +6819,8 @@ static void model_map_span_vec_include_layer_decode_static(ds4_model_map_span_ve
     DS4_INCLUDE_TENSOR(l->nextn_eh_proj);
     DS4_INCLUDE_TENSOR(l->nextn_enorm);
     DS4_INCLUDE_TENSOR(l->nextn_hnorm);
+    DS4_INCLUDE_TENSOR(l->nextn_embed_tokens);
+    DS4_INCLUDE_TENSOR(l->nextn_shared_head_head);
     DS4_INCLUDE_TENSOR(l->nextn_shared_head_norm);
 #undef DS4_INCLUDE_TENSOR
 }
