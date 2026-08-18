@@ -51305,6 +51305,31 @@ static bool qwen35_gpu_matmul(ds4_gpu_tensor *out,
         weight->dim[0], weight->dim[1], x, 1) != 0;
 }
 
+/* Qwen's linear-attention projections arrive in pairs from the same RMSNorm
+ * vector. Share the Q8_0 activation quantization and decode scan when the
+ * exact artifact permits it; retain the scalar path for other tensor types
+ * and for a bounded diagnostic comparison. */
+static bool qwen35_gpu_matmul_pair(ds4_gpu_tensor *out0,
+                                   ds4_gpu_tensor *out1,
+                                   const ds4_model *model,
+                                   const ds4_tensor *weight0,
+                                   const ds4_tensor *weight1,
+                                   const ds4_gpu_tensor *x) {
+    if (!out0 || !out1 || !model || !weight0 || !weight1 || !x) return false;
+    if (getenv("DS4_CUDA_QWEN35_DISABLE_Q8_PAIR") == NULL &&
+        weight0->type == DS4_TENSOR_Q8_0 &&
+        weight1->type == DS4_TENSOR_Q8_0 &&
+        weight0->dim[0] == weight1->dim[0]) {
+        const int pair_rc = ds4_gpu_matmul_q8_0_pair_tensor(
+            out0, out1, model->map, model->size,
+            weight0->abs_offset, weight1->abs_offset,
+            weight0->dim[0], weight0->dim[1], weight1->dim[1], x, 1);
+        if (pair_rc != 0) return pair_rc > 0;
+    }
+    return qwen35_gpu_matmul(out0, model, weight0, x) &&
+           qwen35_gpu_matmul(out1, model, weight1, x);
+}
+
 static bool qwen35_gpu_forward_token(ds4_qwen35_gpu_graph *g,
                                      const ds4_model *model,
                                      const ds4_weights *weights,
@@ -51324,10 +51349,12 @@ static bool qwen35_gpu_forward_token(ds4_qwen35_gpu_graph *g,
                                             l->attn_norm->abs_offset, DS4_N_EMBD,
                                             DS4_RMS_EPS) != 0;
         if (ok && qwen35_layer_is_linear(il)) {
-            ok = qwen35_gpu_matmul(g->qkv, model, l->qwen35_attn_qkv, g->norm) &&
-                 qwen35_gpu_matmul(g->z, model, l->qwen35_attn_gate, g->norm) &&
-                 qwen35_gpu_matmul(g->beta, model, l->qwen35_ssm_beta, g->norm) &&
-                 qwen35_gpu_matmul(g->alpha, model, l->qwen35_ssm_alpha, g->norm);
+            ok = qwen35_gpu_matmul_pair(
+                     g->qkv, g->z, model,
+                     l->qwen35_attn_qkv, l->qwen35_attn_gate, g->norm) &&
+                 qwen35_gpu_matmul_pair(
+                     g->beta, g->alpha, model,
+                     l->qwen35_ssm_beta, l->qwen35_ssm_alpha, g->norm);
             if (ok) {
                 ok = ds4_gpu_qwen35_gdn_decode_tensor(
                     g->gdn_out, g->conv_state[il], g->ssm_state[il],
@@ -51343,8 +51370,9 @@ static bool qwen35_gpu_forward_token(ds4_qwen35_gpu_graph *g,
             }
             ok = ok && qwen35_gpu_matmul(g->next, model, l->qwen35_ssm_out, g->gdn_out);
         } else if (ok) {
-            ok = qwen35_gpu_matmul(g->q_gate, model, l->attn_q_a, g->norm) &&
-                 qwen35_gpu_matmul(g->k, model, l->attn_kv, g->norm) &&
+            ok = qwen35_gpu_matmul_pair(
+                     g->q_gate, g->k, model,
+                     l->attn_q_a, l->attn_kv, g->norm) &&
                  qwen35_gpu_matmul(g->v, model, l->attn_q_b, g->norm);
             ds4_gpu_tensor *q_raw = NULL;
             ds4_gpu_tensor *gate = NULL;
@@ -51447,8 +51475,9 @@ static bool qwen35_gpu_forward_token(ds4_qwen35_gpu_graph *g,
         }
         ok = ok && qwen35_gpu_matmul(g->shared_gate, model,
                                      l->ffn_gate_inp_shexp, g->norm);
-        ok = ok && qwen35_gpu_matmul(g->gate, model, l->ffn_gate_shexp, g->norm);
-        ok = ok && qwen35_gpu_matmul(g->up, model, l->ffn_up_shexp, g->norm);
+        ok = ok && qwen35_gpu_matmul_pair(
+            g->gate, g->up, model,
+            l->ffn_gate_shexp, l->ffn_up_shexp, g->norm);
         ok = ok && ds4_gpu_swiglu_tensor(g->mid, g->gate, g->up,
                                           DS4_N_FF_DENSE, 0.0f, 1.0f) != 0;
         ok = ok && qwen35_gpu_matmul(g->shared_next, model,

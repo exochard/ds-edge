@@ -299,6 +299,89 @@ bool test_q4_vec_parity() {
     return ok;
 }
 
+bool test_q8_pair_parity() {
+    constexpr uint32_t in_dim = 512;
+    constexpr uint32_t out0_dim = 257;
+    constexpr uint32_t out1_dim = 193;
+    constexpr uint32_t blocks = in_dim / 32u;
+    constexpr uint32_t block_bytes = 34u;
+    const uint64_t out0_bytes = (uint64_t)out0_dim * blocks * block_bytes;
+    const uint64_t out1_offset = out0_bytes;
+    const uint64_t model_size = out0_bytes +
+                                (uint64_t)out1_dim * blocks * block_bytes;
+    std::vector<uint8_t> model((size_t)model_size, 0u);
+    for (uint64_t row = 0; row < out0_dim + out1_dim; row++) {
+        const uint64_t base = row < out0_dim
+            ? row * blocks * block_bytes
+            : out1_offset + (row - out0_dim) * blocks * block_bytes;
+        for (uint32_t block = 0; block < blocks; block++) {
+            uint8_t *p = model.data() + base + (uint64_t)block * block_bytes;
+            p[0] = 0x00; p[1] = 0x3c; /* Q8_0 scale = 1 */
+            for (uint32_t i = 0; i < 32u; i++) {
+                p[2u + i] = (uint8_t)(3u + 11u * i + 7u * block + row);
+            }
+        }
+    }
+    std::vector<float> x_host(in_dim);
+    for (uint32_t i = 0; i < in_dim; i++) {
+        x_host[i] = 0.017f * (float)((int)((i * 13u) % 41u) - 20);
+    }
+
+    ds4_gpu_set_qwen35_model(true);
+    ds4_gpu_set_ssd_streaming(false);
+    (void)setenv("DS4_CUDA_COPY_MODEL", "1", 1);
+    const bool mapped = ds4_gpu_set_model_map(model.data(), model.size()) != 0;
+    ds4_gpu_tensor *x = ds4_gpu_tensor_alloc((uint64_t)in_dim * sizeof(float));
+    ds4_gpu_tensor *pair0 = ds4_gpu_tensor_alloc((uint64_t)out0_dim * sizeof(float));
+    ds4_gpu_tensor *pair1 = ds4_gpu_tensor_alloc((uint64_t)out1_dim * sizeof(float));
+    ds4_gpu_tensor *ref0 = ds4_gpu_tensor_alloc((uint64_t)out0_dim * sizeof(float));
+    ds4_gpu_tensor *ref1 = ds4_gpu_tensor_alloc((uint64_t)out1_dim * sizeof(float));
+    bool ok = mapped && x && pair0 && pair1 && ref0 && ref1 &&
+              ds4_gpu_tensor_write(x, 0, x_host.data(),
+                                   x_host.size() * sizeof(float));
+    if (ok) {
+        ok = ds4_gpu_matmul_q8_0_pair_tensor(
+                 pair0, pair1, model.data(), model.size(),
+                 0, out1_offset, in_dim, out0_dim, out1_dim, x, 1) != 0 &&
+             ds4_gpu_matmul_quant_tensor(
+                 ref0, model.data(), model.size(), 0, 8u,
+                 in_dim, out0_dim, x, 1) != 0 &&
+             ds4_gpu_matmul_quant_tensor(
+                 ref1, model.data(), model.size(), out1_offset, 8u,
+                 in_dim, out1_dim, x, 1) != 0 &&
+             ds4_gpu_synchronize();
+    }
+    std::vector<float> got0(out0_dim), got1(out1_dim), expected0(out0_dim), expected1(out1_dim);
+    if (ok) {
+        ok = ds4_gpu_tensor_read(pair0, 0, got0.data(), got0.size() * sizeof(float)) &&
+             ds4_gpu_tensor_read(pair1, 0, got1.data(), got1.size() * sizeof(float)) &&
+             ds4_gpu_tensor_read(ref0, 0, expected0.data(), expected0.size() * sizeof(float)) &&
+             ds4_gpu_tensor_read(ref1, 0, expected1.data(), expected1.size() * sizeof(float));
+    }
+    float worst = 0.0f;
+    size_t worst_i = 0;
+    for (size_t i = 0; ok && i < got0.size(); i++) {
+        const float diff = std::fabs(got0[i] - expected0[i]);
+        if (!std::isfinite(got0[i]) || !std::isfinite(expected0[i]) || diff > worst) {
+            worst = diff;
+            worst_i = i;
+        }
+    }
+    for (size_t i = 0; ok && i < got1.size(); i++) {
+        const float diff = std::fabs(got1[i] - expected1[i]);
+        if (!std::isfinite(got1[i]) || !std::isfinite(expected1[i]) || diff > worst) {
+            worst = diff;
+            worst_i = out0_dim + i;
+        }
+    }
+    ok = ok && worst <= 1.0e-6f;
+    std::fprintf(stderr, "Qwen3.5 Q8_0 pair decode parity: %s max_abs=%g at=%zu\n",
+                 ok ? "PASS" : "FAIL", worst, worst_i);
+    ds4_gpu_tensor_free(ref1); ds4_gpu_tensor_free(ref0);
+    ds4_gpu_tensor_free(pair1); ds4_gpu_tensor_free(pair0); ds4_gpu_tensor_free(x);
+    return ok;
+}
+
 bool test_q5_moe_vec_parity() {
     constexpr int rows = 257;
     constexpr int cols = 512;
@@ -677,6 +760,7 @@ bool test_q4_top8_route() {
 int main() {
     if (!ds4_gpu_init()) return 1;
     const bool ok = test_gdn() && test_router() && test_q4_vec_parity() &&
+                    test_q8_pair_parity() &&
                     test_q5_moe_vec_parity() &&
                     test_q4_q5_top8_route() &&
                     test_q4_top8_route();
