@@ -169,6 +169,7 @@ int ds4_gpu_preload_q4_expert_tables(const void *model_map, uint64_t model_size,
 int ds4_gpu_should_use_managed_kv_cache(uint64_t kv_cache_bytes, uint64_t context_bytes);
 void ds4_gpu_set_quality(bool quality);
 void ds4_gpu_set_glm_model(bool enabled);
+void ds4_gpu_set_qwen35_model(bool enabled);
 void ds4_gpu_set_ssd_streaming(bool enabled);
 void ds4_gpu_set_glm_streaming_prefill_full_layer(bool enabled);
 #ifdef __APPLE__
@@ -238,6 +239,10 @@ int ds4_gpu_stream_expert_cache_seed_selected(
 int ds4_gpu_stream_expert_cache_begin_selected_load(
         const ds4_gpu_stream_expert_table *table,
         const int32_t                     *selected_ids,
+        uint32_t                           n_selected);
+int ds4_gpu_stream_expert_cache_begin_selected_load_tensor(
+        const ds4_gpu_stream_expert_table *table,
+        const ds4_gpu_tensor              *selected,
         uint32_t                           n_selected);
 int ds4_gpu_glm_stream_expert_cache_begin_selected_load_tensor(
         const ds4_gpu_stream_expert_table *table,
@@ -1062,6 +1067,47 @@ int ds4_gpu_llama_attention_tensor(
         uint32_t              head_dim,
         uint32_t              n_rot,
         float                 freq_base);
+
+/* Qwen3.5 hybrid decode primitives.  The recurrent Gated DeltaNet state is
+ * kept device-resident; static control tensors are uploaded once per layer
+ * by the graph allocator.  qkv/z/beta/alpha and all outputs are F32. */
+int ds4_gpu_qwen35_gdn_decode_tensor(
+        ds4_gpu_tensor       *out,
+        ds4_gpu_tensor       *conv_state,
+        ds4_gpu_tensor       *ssm_state,
+        const ds4_gpu_tensor *qkv,
+        const ds4_gpu_tensor *z,
+        const ds4_gpu_tensor *beta,
+        const ds4_gpu_tensor *alpha,
+        const ds4_gpu_tensor *conv_weight,
+        const ds4_gpu_tensor *dt_bias,
+        const ds4_gpu_tensor *a_log,
+        const ds4_gpu_tensor *norm_weight,
+        uint32_t              key_heads,
+        uint32_t              value_heads,
+        uint32_t              key_head_dim,
+        uint32_t              value_head_dim,
+        uint32_t              conv_kernel,
+        float                 eps);
+
+int ds4_gpu_qwen35_router_select_tensor(
+        ds4_gpu_tensor       *selected,
+        ds4_gpu_tensor       *weights,
+        const ds4_gpu_tensor *logits,
+        uint32_t              n_expert,
+        uint32_t              n_expert_used);
+
+int ds4_gpu_sigmoid_mul_tensor(
+        ds4_gpu_tensor       *out,
+        const ds4_gpu_tensor *x,
+        const ds4_gpu_tensor *gate,
+        uint32_t              n);
+
+int ds4_gpu_sigmoid_scale_tensor(
+        ds4_gpu_tensor       *out,
+        const ds4_gpu_tensor *x,
+        const ds4_gpu_tensor *gate,
+        uint32_t              n);
 
 /* Dense Llama layer residency controller. Dedicated to the Llama family:
  * replaces the generic lazy weight cache for the 80x9 per-layer dense

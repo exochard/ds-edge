@@ -199,6 +199,7 @@ static int g_cuda_exact_score_split_vec4_plain;
 static int g_cuda_exact_score_split_dim2;
 static int g_cuda_exact_score_split_fuse_inv_rope;
 static int g_cuda_moe_decode_graph;
+static int g_cuda_qwen35_model;
 static int g_current_logical_tier = -1;
 static int g_ssd_streaming_mode;
 
@@ -25713,6 +25714,47 @@ __global__ static void moe_down_q4K_sum6_qwarp32_kernel(
     if (lane == 0) out[row] = total;
 }
 
+template <uint32_t n_slots>
+__global__ static void moe_down_q4K_sumN_qwarp32_kernel(
+        float *out,
+        const char *down_base,
+        const cuda_block_q8_K *midq,
+        const int32_t *selected,
+        uint64_t down_expert_bytes,
+        uint64_t down_row_bytes,
+        uint32_t midq_blocks,
+        uint32_t out_dim) {
+    const uint32_t lane = threadIdx.x & 7u;
+    const uint32_t row = blockIdx.x * 32u + (threadIdx.x >> 3u);
+    if (row >= out_dim) return;
+    const bool vec_ok = ((((uintptr_t)down_base | down_row_bytes |
+                           down_expert_bytes) & 15u) == 0u);
+    float total = 0.0f;
+#pragma unroll
+    for (uint32_t slot = 0; slot < n_slots; slot++) {
+        int32_t expert_i = selected[slot];
+        if (expert_i < 0) expert_i = 0;
+        const cuda_block_q4_K *wr =
+            (const cuda_block_q4_K *)(down_base +
+                (uint64_t)(uint32_t)expert_i * down_expert_bytes +
+                (uint64_t)row * down_row_bytes);
+        const cuda_block_q8_K *xq = midq + (uint64_t)slot * midq_blocks;
+        float acc = 0.0f;
+        if (vec_ok) {
+            for (uint32_t b = lane; b < midq_blocks; b += 8u) {
+                dev_dot_q4_K_q8_K_block_vec(wr + b, xq + b, &acc);
+            }
+        } else {
+            for (uint32_t b = lane; b < midq_blocks; b += 8u) {
+                acc += dev_dot_q4_K_q8_K_block(wr + b, xq + b);
+            }
+        }
+        acc = quarter_warp_sum_f32(acc, lane);
+        if (lane == 0u) total += acc;
+    }
+    if (lane == 0u) out[row] = total;
+}
+
 __global__ static void moe_down_q4K_owned_slots_qwarp32_kernel(
         float *down_out,
         const char *down_base,
@@ -26027,7 +26069,7 @@ static int routed_moe_decode_q4_graph_launch(
         float clamp,
         const float *x) {
     if (logical_tier < 0 || logical_tier >= DS4_MAX_GPUS) return 0;
-    if (n_expert != 3u && n_expert != 6u) return 0;
+    if (n_expert != 3u && n_expert != 6u && n_expert != 8u) return 0;
     uint32_t xq_blocks = expert_in_dim / CUDA_QK_K;
     uint32_t midq_blocks = expert_mid_dim / CUDA_QK_K;
     if (xq_blocks == 0u || midq_blocks == 0u) return 0;
@@ -26088,6 +26130,8 @@ static int routed_moe_decode_q4_graph_launch(
     memset(&down_params, 0, sizeof(down_params));
     down_params.func = n_expert == 6u
         ? (void *)moe_down_q4K_sum6_qwarp32_kernel
+        : n_expert == 8u
+        ? (void *)moe_down_q4K_sumN_qwarp32_kernel<8u>
         : (void *)moe_down_q4K_sum3_qwarp32_kernel;
     down_params.gridDim = down_grid;
     down_params.blockDim = block;
@@ -28132,7 +28176,9 @@ static int routed_moe_launch(
               getenv("DS4_CUDA_MOE_NO_DOWN_ROW128") == NULL &&
               getenv("DS4_CUDA_MOE_NO_DOWN_ROW64") == NULL));
         const uint32_t use_direct_down_sum =
-            n_tokens == 1u && (n_expert == 6u || n_expert == 3u) &&
+            n_tokens == 1u &&
+            (n_expert == 6u || n_expert == 3u ||
+             (q4k_path && n_expert == 8u)) &&
             getenv("DS4_CUDA_MOE_NO_DIRECT_DOWN_SUM6") == NULL;
         const uint32_t use_direct_midq =
             q4k_path && use_direct_down_sum && !write_gate_up &&
@@ -28179,7 +28225,7 @@ static int routed_moe_launch(
             !use_q4_down_slot3 &&
             !use_direct_midq &&
             !use_q4_midq_sidecar &&
-            (n_expert == 3u || n_expert == 6u)) {
+            (n_expert == 3u || n_expert == 6u || n_expert == 8u)) {
             int grc = routed_moe_decode_q4_graph_launch(
                     logical_tier,
                     (float *)out->ptr,
@@ -28781,7 +28827,7 @@ static int routed_moe_launch(
                             down_row_bytes,
                             midq_blocks,
                             out_dim);
-                    } else {
+                    } else if (n_expert == 3u) {
                         if (use_q4_down_slot3) {
                             dim3 swgrid((out_dim + 7u) / 8u, 1, 1);
                             moe_down_q4K_sum3_slotwarp_kernel<<<swgrid, 256, 0, cuda_decode_stream()>>>(
@@ -28804,6 +28850,17 @@ static int routed_moe_launch(
                                 midq_blocks,
                                 out_dim);
                         }
+                    } else {
+                        moe_down_q4K_sumN_qwarp32_kernel<8u>
+                            <<<sgrid, 256, 0, cuda_decode_stream()>>>(
+                                (float *)out->ptr,
+                                down_w,
+                                midq,
+                                (const int32_t *)selected->ptr,
+                                down_expert_bytes,
+                                down_row_bytes,
+                                midq_blocks,
+                                out_dim);
                     }
                 } else {
                     if (n_expert == 6u) {
@@ -29538,7 +29595,8 @@ extern "C" int ds4_gpu_routed_moe_one_tensor(ds4_gpu_tensor *out, ds4_gpu_tensor
                               * ranges resolve through the same bounded
                               * arena/transient policy as exact prefill. */
                              layer_index, 1,
-                             (force_resident || g_quality_mode) ? 0 : 1,
+                             (force_resident || (g_quality_mode &&
+                                                 !g_ssd_streaming_mode)) ? 0 : 1,
                              0);
 }
 extern "C" int ds4_gpu_routed_moe_batch_tensor(ds4_gpu_tensor *out, ds4_gpu_tensor *gate, ds4_gpu_tensor *up, ds4_gpu_tensor *mid, ds4_gpu_tensor *down, const void *model_map, uint64_t model_size, uint64_t gate_offset, uint64_t up_offset, uint64_t down_offset, uint32_t gate_type, uint32_t down_type, uint64_t gate_expert_bytes, uint64_t gate_row_bytes, uint64_t down_expert_bytes, uint64_t down_row_bytes, uint32_t expert_in_dim, uint32_t expert_mid_dim, uint32_t out_dim, const ds4_gpu_tensor *selected, const ds4_gpu_tensor *weights, uint32_t n_total_expert, uint32_t n_expert, float clamp, const ds4_gpu_tensor *x, uint32_t layer_index, uint32_t n_tokens, bool *mid_is_f16, bool force_resident) {
@@ -34352,7 +34410,7 @@ extern "C" int ds4_gpu_glm_store_indexer_k_tensor(
     return cuda_ok(cudaGetLastError(), "glm store indexer k launch");
 }
 
-extern "C" int ds4_gpu_glm_stream_expert_cache_begin_selected_load_tensor(
+extern "C" int ds4_gpu_stream_expert_cache_begin_selected_load_tensor(
         const ds4_gpu_stream_expert_table *table,
         const ds4_gpu_tensor              *selected,
         uint32_t                           n_selected) {
@@ -34374,6 +34432,14 @@ extern "C" int ds4_gpu_glm_stream_expert_cache_begin_selected_load_tensor(
         return 0;
     }
     return cuda_stream_selected_cache_begin_load(table, ids.data(), n_selected);
+}
+
+extern "C" int ds4_gpu_glm_stream_expert_cache_begin_selected_load_tensor(
+        const ds4_gpu_stream_expert_table *table,
+        const ds4_gpu_tensor              *selected,
+        uint32_t                           n_selected) {
+    return ds4_gpu_stream_expert_cache_begin_selected_load_tensor(
+            table, selected, n_selected);
 }
 
 __global__ static void glm_value_project_q8_0_batch_heads_kernel(
@@ -35191,6 +35257,14 @@ extern "C" void ds4_gpu_set_glm_model(bool enabled) {
     (void)enabled;
 }
 
+extern "C" void ds4_gpu_set_qwen35_model(bool enabled) {
+    g_cuda_qwen35_model = enabled ? 1 : 0;
+    if (g_cuda_qwen35_model &&
+        getenv("DS4_CUDA_QWEN35_DISABLE_MOE_GRAPH") == NULL) {
+        g_cuda_moe_decode_graph = 1;
+    }
+}
+
 extern "C" void ds4_gpu_set_ssd_streaming(bool enabled) {
     g_ssd_streaming_mode = enabled ? 1 : 0;
     cuda_stream_selected_cache_invalidate();
@@ -35507,5 +35581,304 @@ extern "C" int ds4_gpu_tp_big_gate_wait(uint64_t seq) {
 extern "C" int ds4_gpu_tp_batch_gate_encode(uint32_t layer, uint32_t rows) {
     (void)layer; (void)rows;
     return 0;
+}
+
+/* -------------------------------------------------------------------------
+ * Qwen3.5 hybrid decode kernels.
+ *
+ * These are deliberately small, explicit reference kernels for the first
+ * CUDA vertical slice.  They keep the recurrent state on device and avoid a
+ * host round trip between the projection GEMMs and the Gated DeltaNet update.
+ * The next optimization pass can replace the projection/update boundary with
+ * a persistent fused pipeline without changing the graph contract.
+ * ------------------------------------------------------------------------- */
+
+__global__ static void qwen35_conv_update_kernel(
+        float       *qkv,
+        float       *conv_state,
+        const float *conv_weight,
+        uint32_t     conv_dim,
+        uint32_t     conv_kernel) {
+    const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= conv_dim) return;
+    const uint32_t state_len = conv_kernel - 1u;
+    const float *w = conv_weight + (uint64_t)c * conv_kernel;
+    float acc = 0.0f;
+    for (uint32_t j = 0; j < state_len; j++) {
+        acc += w[j] * conv_state[(uint64_t)c * state_len + j];
+    }
+    acc += w[state_len] * qkv[c];
+    for (uint32_t j = 0; j + 1u < state_len; j++) {
+        conv_state[(uint64_t)c * state_len + j] =
+            conv_state[(uint64_t)c * state_len + j + 1u];
+    }
+    if (state_len != 0u) {
+        conv_state[(uint64_t)c * state_len + state_len - 1u] = qkv[c];
+    }
+    qkv[c] = acc / (1.0f + expf(-acc));
+}
+
+__global__ static void qwen35_gdn_update_kernel(
+        float       *out,
+        float       *state,
+        const float *qkv,
+        const float *z,
+        const float *beta,
+        const float *alpha,
+        const float *dt_bias,
+        const float *a_log,
+        const float *norm_weight,
+        uint32_t     key_heads,
+        uint32_t     value_heads,
+        uint32_t     key_head_dim,
+        uint32_t     value_head_dim,
+        float        eps) {
+    const uint32_t vh = blockIdx.x;
+    const uint32_t lane = threadIdx.x;
+    if (vh >= value_heads || lane >= 128u) return;
+
+    const uint32_t kh = vh % key_heads;
+    const uint64_t key_base = (uint64_t)kh * key_head_dim;
+    const uint64_t value_base = (uint64_t)2u * key_heads * key_head_dim +
+                                (uint64_t)vh * value_head_dim;
+    const float q_raw = lane < key_head_dim ? qkv[key_base + lane] : 0.0f;
+    const float k_raw = lane < key_head_dim ?
+        qkv[(uint64_t)key_heads * key_head_dim + key_base + lane] : 0.0f;
+
+    __shared__ float reduction[4];
+    __shared__ float q_shared[128];
+    __shared__ float k_shared[128];
+    q_shared[lane] = q_raw;
+    k_shared[lane] = k_raw;
+    const uint32_t warp = lane >> 5u;
+    const uint32_t warp_lane = lane & 31u;
+
+    float q_norm_sum = q_raw * q_raw;
+    for (uint32_t offset = 16u; offset != 0u; offset >>= 1u) {
+        q_norm_sum += __shfl_down_sync(0xffffffffu, q_norm_sum, offset);
+    }
+    if (warp_lane == 0u) reduction[warp] = q_norm_sum;
+    __syncthreads();
+    if (warp == 0u) {
+        q_norm_sum = warp_lane < 4u ? reduction[warp_lane] : 0.0f;
+        for (uint32_t offset = 16u; offset != 0u; offset >>= 1u) {
+            q_norm_sum += __shfl_down_sync(0xffffffffu, q_norm_sum, offset);
+        }
+        if (warp_lane == 0u) reduction[0] = q_norm_sum;
+    }
+    __syncthreads();
+    q_norm_sum = reduction[0];
+
+    float k_norm_sum = k_raw * k_raw;
+    for (uint32_t offset = 16u; offset != 0u; offset >>= 1u) {
+        k_norm_sum += __shfl_down_sync(0xffffffffu, k_norm_sum, offset);
+    }
+    if (warp_lane == 0u) reduction[warp] = k_norm_sum;
+    __syncthreads();
+    if (warp == 0u) {
+        k_norm_sum = warp_lane < 4u ? reduction[warp_lane] : 0.0f;
+        for (uint32_t offset = 16u; offset != 0u; offset >>= 1u) {
+            k_norm_sum += __shfl_down_sync(0xffffffffu, k_norm_sum, offset);
+        }
+        if (warp_lane == 0u) reduction[0] = k_norm_sum;
+    }
+    __syncthreads();
+    k_norm_sum = reduction[0];
+
+    /* Qwen's Gated DeltaNet uses FLA l2_norm for q/k, i.e. the sum of
+     * squares.  The later gated output normalization is RMS (mean of
+     * squares) and intentionally uses a different convention. */
+    const float q_scale = rsqrtf(q_norm_sum + eps);
+    const float k_scale = rsqrtf(k_norm_sum + eps);
+    q_shared[lane] *= q_scale;
+    k_shared[lane] *= k_scale;
+    __syncthreads();
+
+    float a = alpha[vh] + dt_bias[vh];
+    const float softplus = a > 20.0f ? a : log1pf(expf(a));
+    /* GGUF ssm_a is already -exp(A_log), as written by the reference
+     * converter.  Do not exponentiate it a second time. */
+    const float decay = expf(a_log[vh] * softplus);
+    const float b = 1.0f / (1.0f + expf(-beta[vh]));
+    float *s = state + (uint64_t)vh * key_head_dim * value_head_dim;
+
+    float result = 0.0f;
+    if (lane < value_head_dim) {
+        float memory = 0.0f;
+        for (uint32_t k = 0; k < key_head_dim; k++) {
+            float *cell = s + (uint64_t)k * value_head_dim + lane;
+            *cell *= decay;
+            memory += *cell * k_shared[k];
+        }
+        const float value = qkv[value_base + lane];
+        const float delta = (value - memory) * b;
+        for (uint32_t k = 0; k < key_head_dim; k++) {
+            float *cell = s + (uint64_t)k * value_head_dim + lane;
+            *cell += k_shared[k] * delta;
+            result += *cell * q_shared[k];
+        }
+    }
+    float result_sq_sum = result * result;
+    for (uint32_t offset = 16u; offset != 0u; offset >>= 1u) {
+        result_sq_sum += __shfl_down_sync(0xffffffffu, result_sq_sum, offset);
+    }
+    if (warp_lane == 0u) reduction[warp] = result_sq_sum;
+    __syncthreads();
+    if (warp == 0u) {
+        result_sq_sum = warp_lane < 4u ? reduction[warp_lane] : 0.0f;
+        for (uint32_t offset = 16u; offset != 0u; offset >>= 1u) {
+            result_sq_sum += __shfl_down_sync(0xffffffffu, result_sq_sum, offset);
+        }
+        if (warp_lane == 0u) reduction[0] = result_sq_sum;
+    }
+    __syncthreads();
+    result_sq_sum = reduction[0];
+    /* The gated RMS norm is per value head, across value_head_dim.  A
+     * per-lane normalization changes the recurrent output distribution and
+     * is not equivalent to the reference implementation. */
+    const float norm = rsqrtf(result_sq_sum / (float)value_head_dim + eps);
+    if (lane < value_head_dim) {
+        const float gated = result * norm * norm_weight[lane];
+        const float gate = z[value_base + lane];
+        out[(uint64_t)vh * value_head_dim + lane] =
+            gated * (gate / (1.0f + expf(-gate)));
+    }
+}
+
+extern "C" int ds4_gpu_qwen35_gdn_decode_tensor(
+        ds4_gpu_tensor       *out,
+        ds4_gpu_tensor       *conv_state,
+        ds4_gpu_tensor       *ssm_state,
+        const ds4_gpu_tensor *qkv,
+        const ds4_gpu_tensor *z,
+        const ds4_gpu_tensor *beta,
+        const ds4_gpu_tensor *alpha,
+        const ds4_gpu_tensor *conv_weight,
+        const ds4_gpu_tensor *dt_bias,
+        const ds4_gpu_tensor *a_log,
+        const ds4_gpu_tensor *norm_weight,
+        uint32_t              key_heads,
+        uint32_t              value_heads,
+        uint32_t              key_head_dim,
+        uint32_t              value_head_dim,
+        uint32_t              conv_kernel,
+        float                 eps) {
+    if (!out || !conv_state || !ssm_state || !qkv || !z || !beta || !alpha ||
+        !conv_weight || !dt_bias || !a_log || !norm_weight ||
+        key_heads == 0u || value_heads == 0u || key_head_dim == 0u ||
+        value_head_dim == 0u || conv_kernel < 2u || key_head_dim > 128u ||
+        value_head_dim > 128u) {
+        return 0;
+    }
+    const uint32_t key_dim = key_heads * key_head_dim;
+    const uint32_t value_dim = value_heads * value_head_dim;
+    const uint32_t conv_dim = key_dim * 2u + value_dim;
+    if (qkv->bytes < (uint64_t)conv_dim * sizeof(float) ||
+        z->bytes < (uint64_t)value_dim * sizeof(float) ||
+        beta->bytes < (uint64_t)value_heads * sizeof(float) ||
+        alpha->bytes < (uint64_t)value_heads * sizeof(float) ||
+        out->bytes < (uint64_t)value_dim * sizeof(float) ||
+        conv_state->bytes < (uint64_t)conv_dim * (conv_kernel - 1u) * sizeof(float) ||
+        ssm_state->bytes < (uint64_t)value_heads * key_head_dim * value_head_dim * sizeof(float) ||
+        conv_weight->bytes < (uint64_t)conv_dim * conv_kernel * sizeof(float) ||
+        dt_bias->bytes < (uint64_t)value_heads * sizeof(float) ||
+        a_log->bytes < (uint64_t)value_heads * sizeof(float) ||
+        norm_weight->bytes < (uint64_t)value_head_dim * sizeof(float)) {
+        return 0;
+    }
+    qwen35_conv_update_kernel<<<(conv_dim + 255u) / 256u, 256u, 0, cuda_decode_stream()>>>(
+        (float *)qkv->ptr, (float *)conv_state->ptr, (const float *)conv_weight->ptr,
+        conv_dim, conv_kernel);
+    if (!cuda_ok(cudaGetLastError(), "qwen35 conv update launch")) return 0;
+    qwen35_gdn_update_kernel<<<value_heads, 128u, 0, cuda_decode_stream()>>>(
+        (float *)out->ptr, (float *)ssm_state->ptr, (const float *)qkv->ptr,
+        (const float *)z->ptr, (const float *)beta->ptr, (const float *)alpha->ptr,
+        (const float *)dt_bias->ptr, (const float *)a_log->ptr,
+        (const float *)norm_weight->ptr, key_heads, value_heads,
+        key_head_dim, value_head_dim, eps);
+    return cuda_ok(cudaGetLastError(), "qwen35 GDN update launch");
+}
+
+__global__ static void qwen35_router_select_kernel(
+        int32_t *selected, float *weights, const float *logits,
+        uint32_t n_expert, uint32_t n_expert_used) {
+    if (blockIdx.x != 0u || threadIdx.x != 0u) return;
+    float max_logit = -1.0e30f;
+    for (uint32_t i = 0; i < n_expert; i++) max_logit = fmaxf(max_logit, logits[i]);
+    float total = 0.0f;
+    float probs[256];
+    for (uint32_t i = 0; i < n_expert; i++) {
+        probs[i] = expf(logits[i] - max_logit);
+        total += probs[i];
+    }
+    for (uint32_t k = 0; k < n_expert_used; k++) {
+        int best = -1;
+        float best_value = -1.0f;
+        for (uint32_t i = 0; i < n_expert; i++) {
+            bool used = false;
+            for (uint32_t j = 0; j < k; j++) used |= selected[j] == (int32_t)i;
+            if (!used && probs[i] > best_value) {
+                best = (int)i;
+                best_value = probs[i];
+            }
+        }
+        selected[k] = best;
+        weights[k] = best >= 0 ? probs[best] / total : 0.0f;
+    }
+}
+
+extern "C" int ds4_gpu_qwen35_router_select_tensor(
+        ds4_gpu_tensor *selected,
+        ds4_gpu_tensor *weights,
+        const ds4_gpu_tensor *logits,
+        uint32_t n_expert,
+        uint32_t n_expert_used) {
+    if (!selected || !weights || !logits || n_expert == 0u || n_expert > 256u ||
+        n_expert_used == 0u || n_expert_used > n_expert ||
+        selected->bytes < (uint64_t)n_expert_used * sizeof(int32_t) ||
+        weights->bytes < (uint64_t)n_expert_used * sizeof(float) ||
+        logits->bytes < (uint64_t)n_expert * sizeof(float)) return 0;
+    qwen35_router_select_kernel<<<1, 1, 0, cuda_decode_stream()>>>(
+        (int32_t *)selected->ptr, (float *)weights->ptr, (const float *)logits->ptr,
+        n_expert, n_expert_used);
+    return cuda_ok(cudaGetLastError(), "qwen35 router select launch");
+}
+
+__global__ static void sigmoid_mul_kernel(float *out, const float *x,
+                                          const float *gate, uint32_t n) {
+    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float g = gate[i];
+    out[i] = x[i] * (g / (1.0f + expf(-g)));
+}
+
+extern "C" int ds4_gpu_sigmoid_mul_tensor(
+        ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
+        const ds4_gpu_tensor *gate, uint32_t n) {
+    if (!out || !x || !gate || out->bytes < (uint64_t)n * sizeof(float) ||
+        x->bytes < (uint64_t)n * sizeof(float) ||
+        gate->bytes < (uint64_t)n * sizeof(float)) return 0;
+    sigmoid_mul_kernel<<<(n + 255u) / 256u, 256u, 0, cuda_decode_stream()>>>(
+        (float *)out->ptr, (const float *)x->ptr, (const float *)gate->ptr, n);
+    return cuda_ok(cudaGetLastError(), "sigmoid multiply launch");
+}
+
+__global__ static void sigmoid_scale_kernel(float *out, const float *x,
+                                            const float *gate, uint32_t n) {
+    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float g = gate[0];
+    out[i] = x[i] * (g / (1.0f + expf(-g)));
+}
+
+extern "C" int ds4_gpu_sigmoid_scale_tensor(
+        ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
+        const ds4_gpu_tensor *gate, uint32_t n) {
+    if (!out || !x || !gate || out->bytes < (uint64_t)n * sizeof(float) ||
+        x->bytes < (uint64_t)n * sizeof(float) ||
+        gate->bytes < sizeof(float)) return 0;
+    sigmoid_scale_kernel<<<(n + 255u) / 256u, 256u, 0, cuda_decode_stream()>>>(
+        (float *)out->ptr, (const float *)x->ptr, (const float *)gate->ptr, n);
+    return cuda_ok(cudaGetLastError(), "sigmoid scale launch");
 }
 #pragma GCC diagnostic pop

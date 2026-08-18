@@ -1,0 +1,363 @@
+#include "ds4_gpu.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <cstdio>
+#include <vector>
+
+namespace {
+
+constexpr uint32_t kKeyHeads = 2;
+constexpr uint32_t kValueHeads = 4;
+constexpr uint32_t kKeyDim = 8;
+constexpr uint32_t kValueDim = 8;
+constexpr uint32_t kConvKernel = 3;
+constexpr float kEps = 1.0e-6f;
+
+float sigmoid(float x) {
+    return 1.0f / (1.0f + std::exp(-x));
+}
+
+float silu(float x) {
+    return x * sigmoid(x);
+}
+
+void reference_step(std::vector<float> &out,
+                    std::vector<float> &conv_state,
+                    std::vector<float> &ssm_state,
+                    std::vector<float> qkv,
+                    const std::vector<float> &z,
+                    const std::vector<float> &beta,
+                    const std::vector<float> &alpha,
+                    const std::vector<float> &conv_weight,
+                    const std::vector<float> &dt_bias,
+                    const std::vector<float> &a_log,
+                    const std::vector<float> &norm_weight) {
+    const uint32_t key_dim = kKeyHeads * kKeyDim;
+    const uint32_t value_dim = kValueHeads * kValueDim;
+    const uint32_t conv_dim = 2u * key_dim + value_dim;
+    const uint32_t state_len = kConvKernel - 1u;
+
+    for (uint32_t c = 0; c < conv_dim; c++) {
+        float acc = qkv[c] * conv_weight[(uint64_t)c * kConvKernel + state_len];
+        for (uint32_t j = 0; j < state_len; j++) {
+            acc += conv_state[(uint64_t)c * state_len + j] *
+                   conv_weight[(uint64_t)c * kConvKernel + j];
+        }
+        for (uint32_t j = 0; j + 1u < state_len; j++) {
+            conv_state[(uint64_t)c * state_len + j] =
+                conv_state[(uint64_t)c * state_len + j + 1u];
+        }
+        conv_state[(uint64_t)c * state_len + state_len - 1u] = qkv[c];
+        qkv[c] = silu(acc);
+    }
+
+    out.assign(value_dim, 0.0f);
+    for (uint32_t vh = 0; vh < kValueHeads; vh++) {
+        const uint32_t kh = vh % kKeyHeads;
+        const uint64_t key_base = (uint64_t)kh * kKeyDim;
+        const uint64_t value_base = (uint64_t)2u * key_dim +
+                                    (uint64_t)vh * kValueDim;
+        float q[kKeyDim];
+        float k[kKeyDim];
+        float q_sq = 0.0f;
+        float k_sq = 0.0f;
+        for (uint32_t lane = 0; lane < kKeyDim; lane++) {
+            q[lane] = qkv[key_base + lane];
+            k[lane] = qkv[key_dim + key_base + lane];
+            q_sq += q[lane] * q[lane];
+            k_sq += k[lane] * k[lane];
+        }
+        const float q_scale = 1.0f / std::sqrt(q_sq + kEps);
+        const float k_scale = 1.0f / std::sqrt(k_sq + kEps);
+        for (uint32_t lane = 0; lane < kKeyDim; lane++) {
+            q[lane] *= q_scale;
+            k[lane] *= k_scale;
+        }
+
+        const float a = alpha[vh] + dt_bias[vh];
+        const float softplus = a > 20.0f ? a : std::log1p(std::exp(a));
+        const float decay = std::exp(a_log[vh] * softplus);
+        const float b = sigmoid(beta[vh]);
+        float result[kValueDim];
+        for (uint32_t lane = 0; lane < kValueDim; lane++) {
+            float memory = 0.0f;
+            for (uint32_t key = 0; key < kKeyDim; key++) {
+                float &cell = ssm_state[((uint64_t)vh * kKeyDim + key) * kValueDim + lane];
+                cell *= decay;
+                memory += cell * k[key];
+            }
+            const float delta = (qkv[value_base + lane] - memory) * b;
+            result[lane] = 0.0f;
+            for (uint32_t key = 0; key < kKeyDim; key++) {
+                float &cell = ssm_state[((uint64_t)vh * kKeyDim + key) * kValueDim + lane];
+                cell += k[key] * delta;
+                result[lane] += cell * q[key];
+            }
+        }
+        float result_sq = 0.0f;
+        for (float value : result) result_sq += value * value;
+        const float norm = 1.0f / std::sqrt(result_sq / kValueDim + kEps);
+        for (uint32_t lane = 0; lane < kValueDim; lane++) {
+            out[(uint64_t)vh * kValueDim + lane] =
+                result[lane] * norm * norm_weight[lane] * silu(z[value_base + lane]);
+        }
+    }
+}
+
+bool close(const std::vector<float> &got,
+           const std::vector<float> &expected,
+           const char *label) {
+    float worst = 0.0f;
+    size_t worst_i = 0;
+    for (size_t i = 0; i < got.size(); i++) {
+        const float diff = std::fabs(got[i] - expected[i]);
+        if (diff > worst) {
+            worst = diff;
+            worst_i = i;
+        }
+        if (!std::isfinite(got[i]) || diff > 2.0e-4f + 2.0e-4f * std::fabs(expected[i])) {
+            std::fprintf(stderr, "%s mismatch at %zu: got=%g expected=%g diff=%g\n",
+                         label, i, got[i], expected[i], diff);
+            return false;
+        }
+    }
+    std::fprintf(stderr, "%s max_abs=%g at=%zu PASS\n", label, worst, worst_i);
+    return true;
+}
+
+bool test_gdn() {
+    const uint32_t key_dim = kKeyHeads * kKeyDim;
+    const uint32_t value_dim = kValueHeads * kValueDim;
+    const uint32_t conv_dim = 2u * key_dim + value_dim;
+    const uint64_t state_elems = (uint64_t)kValueHeads * kKeyDim * kValueDim;
+    const uint64_t conv_state_elems = (uint64_t)conv_dim * (kConvKernel - 1u);
+
+    std::vector<float> conv_weight((uint64_t)conv_dim * kConvKernel);
+    std::vector<float> dt_bias(kValueHeads), a_log(kValueHeads), norm_weight(kValueDim, 1.0f);
+    for (size_t i = 0; i < conv_weight.size(); i++) conv_weight[i] = 0.01f * (float)((i % 17) - 8);
+    for (uint32_t i = 0; i < kValueHeads; i++) {
+        dt_bias[i] = -0.2f + 0.1f * (float)i;
+        a_log[i] = -1.0f + 0.05f * (float)i;
+    }
+
+    ds4_gpu_tensor *out = ds4_gpu_tensor_alloc((uint64_t)value_dim * sizeof(float));
+    ds4_gpu_tensor *conv_state = ds4_gpu_tensor_alloc(conv_state_elems * sizeof(float));
+    ds4_gpu_tensor *ssm_state = ds4_gpu_tensor_alloc(state_elems * sizeof(float));
+    ds4_gpu_tensor *qkv = ds4_gpu_tensor_alloc((uint64_t)conv_dim * sizeof(float));
+    ds4_gpu_tensor *z = ds4_gpu_tensor_alloc((uint64_t)value_dim * sizeof(float));
+    ds4_gpu_tensor *beta = ds4_gpu_tensor_alloc((uint64_t)kValueHeads * sizeof(float));
+    ds4_gpu_tensor *alpha = ds4_gpu_tensor_alloc((uint64_t)kValueHeads * sizeof(float));
+    ds4_gpu_tensor *conv_w = ds4_gpu_tensor_alloc(conv_weight.size() * sizeof(float));
+    ds4_gpu_tensor *dt = ds4_gpu_tensor_alloc(dt_bias.size() * sizeof(float));
+    ds4_gpu_tensor *a = ds4_gpu_tensor_alloc(a_log.size() * sizeof(float));
+    ds4_gpu_tensor *norm = ds4_gpu_tensor_alloc(norm_weight.size() * sizeof(float));
+    const bool allocated = out && conv_state && ssm_state && qkv && z && beta && alpha &&
+                           conv_w && dt && a && norm;
+    if (!allocated) return false;
+
+    std::vector<float> zero_conv(conv_state_elems, 0.0f);
+    std::vector<float> zero_state(state_elems, 0.0f);
+    bool ok = ds4_gpu_tensor_write(conv_state, 0, zero_conv.data(), zero_conv.size() * sizeof(float)) &&
+              ds4_gpu_tensor_write(ssm_state, 0, zero_state.data(), zero_state.size() * sizeof(float)) &&
+              ds4_gpu_tensor_write(conv_w, 0, conv_weight.data(), conv_weight.size() * sizeof(float)) &&
+              ds4_gpu_tensor_write(dt, 0, dt_bias.data(), dt_bias.size() * sizeof(float)) &&
+              ds4_gpu_tensor_write(a, 0, a_log.data(), a_log.size() * sizeof(float)) &&
+              ds4_gpu_tensor_write(norm, 0, norm_weight.data(), norm_weight.size() * sizeof(float));
+
+    std::vector<float> conv_ref = zero_conv;
+    std::vector<float> state_ref = zero_state;
+    for (int step = 0; ok && step < 2; step++) {
+        std::vector<float> qkv_host(conv_dim), z_host(value_dim), beta_host(kValueHeads), alpha_host(kValueHeads);
+        for (uint32_t i = 0; i < conv_dim; i++) qkv_host[i] = 0.03f * (float)((i + 3u * step) % 23u - 11);
+        for (uint32_t i = 0; i < value_dim; i++) z_host[i] = -0.4f + 0.02f * (float)((i + step) % 19u);
+        for (uint32_t i = 0; i < kValueHeads; i++) {
+            beta_host[i] = -0.3f + 0.07f * (float)(i + step);
+            alpha_host[i] = 0.1f * (float)(i + 1u) - 0.04f * (float)step;
+        }
+        std::vector<float> expected;
+        reference_step(expected, conv_ref, state_ref, qkv_host, z_host, beta_host,
+                       alpha_host, conv_weight, dt_bias, a_log, norm_weight);
+        ok = ok && ds4_gpu_tensor_write(qkv, 0, qkv_host.data(), qkv_host.size() * sizeof(float)) &&
+             ds4_gpu_tensor_write(z, 0, z_host.data(), z_host.size() * sizeof(float)) &&
+             ds4_gpu_tensor_write(beta, 0, beta_host.data(), beta_host.size() * sizeof(float)) &&
+             ds4_gpu_tensor_write(alpha, 0, alpha_host.data(), alpha_host.size() * sizeof(float)) &&
+             ds4_gpu_qwen35_gdn_decode_tensor(out, conv_state, ssm_state, qkv, z, beta,
+                                              alpha, conv_w, dt, a, norm,
+                                              kKeyHeads, kValueHeads, kKeyDim,
+                                              kValueDim, kConvKernel, kEps) &&
+             ds4_gpu_synchronize();
+        std::vector<float> got(value_dim);
+        ok = ok && ds4_gpu_tensor_read(out, 0, got.data(), got.size() * sizeof(float));
+        if (ok) ok = close(got, expected, step == 0 ? "Qwen3.5 GDN step0" : "Qwen3.5 GDN step1");
+    }
+
+    ds4_gpu_tensor_free(norm); ds4_gpu_tensor_free(a); ds4_gpu_tensor_free(dt);
+    ds4_gpu_tensor_free(conv_w); ds4_gpu_tensor_free(alpha); ds4_gpu_tensor_free(beta);
+    ds4_gpu_tensor_free(z); ds4_gpu_tensor_free(qkv); ds4_gpu_tensor_free(ssm_state);
+    ds4_gpu_tensor_free(conv_state); ds4_gpu_tensor_free(out);
+    return ok;
+}
+
+bool test_router() {
+    constexpr uint32_t n_expert = 8;
+    constexpr uint32_t n_used = 4;
+    const float logits_host[n_expert] = {0.0f, 3.0f, -1.0f, 2.0f, 3.0f, 0.5f, 1.0f, 2.5f};
+    ds4_gpu_tensor *logits = ds4_gpu_tensor_alloc(n_expert * sizeof(float));
+    ds4_gpu_tensor *selected = ds4_gpu_tensor_alloc(n_used * sizeof(int32_t));
+    ds4_gpu_tensor *weights = ds4_gpu_tensor_alloc(n_used * sizeof(float));
+    if (!logits || !selected || !weights) return false;
+    bool ok = ds4_gpu_tensor_write(logits, 0, logits_host, sizeof(logits_host)) &&
+              ds4_gpu_qwen35_router_select_tensor(selected, weights, logits,
+                                                  n_expert, n_used) &&
+              ds4_gpu_synchronize();
+    int32_t got_selected[n_used] = {};
+    float got_weights[n_used] = {};
+    ok = ok && ds4_gpu_tensor_read(selected, 0, got_selected, sizeof(got_selected)) &&
+         ds4_gpu_tensor_read(weights, 0, got_weights, sizeof(got_weights));
+    const int32_t expected_selected[n_used] = {1, 4, 7, 3};
+    for (uint32_t i = 0; ok && i < n_used; i++) {
+        if (got_selected[i] != expected_selected[i] || !std::isfinite(got_weights[i])) ok = false;
+    }
+    std::fprintf(stderr, "Qwen3.5 router top-%u: %s\n", n_used, ok ? "PASS" : "FAIL");
+    ds4_gpu_tensor_free(weights); ds4_gpu_tensor_free(selected); ds4_gpu_tensor_free(logits);
+    return ok;
+}
+
+bool test_q4_top8_route() {
+    constexpr uint32_t n_total_expert = 8;
+    constexpr uint32_t n_expert = 8;
+    constexpr uint32_t expert_in_dim = 3072;
+    constexpr uint32_t expert_mid_dim = 1024;
+    constexpr uint32_t out_dim = 3072;
+    constexpr uint64_t q4_block_bytes = 144;
+    constexpr uint64_t gate_row_bytes =
+        (expert_in_dim / 256u) * q4_block_bytes;
+    constexpr uint64_t down_row_bytes =
+        (expert_mid_dim / 256u) * q4_block_bytes;
+    constexpr uint64_t gate_expert_bytes =
+        (uint64_t)expert_mid_dim * gate_row_bytes;
+    constexpr uint64_t down_expert_bytes =
+        (uint64_t)out_dim * down_row_bytes;
+    constexpr uint64_t gate_bytes =
+        (uint64_t)n_total_expert * gate_expert_bytes;
+    constexpr uint64_t down_bytes =
+        (uint64_t)n_total_expert * down_expert_bytes;
+    constexpr uint64_t up_offset = gate_bytes;
+    constexpr uint64_t down_offset = gate_bytes + gate_bytes;
+    constexpr uint64_t model_size = down_offset + down_bytes;
+    constexpr uint32_t q4_k_type = 12;
+
+    /* Zero Q4_K blocks are a deterministic oracle: every expert product must
+     * be zero, while the test still traverses Qwen's top-8 graph geometry,
+     * Q4 quantization, gate/up, mid quantization, and down reduction. */
+    std::vector<uint8_t> model((size_t)model_size, 0u);
+    std::vector<float> x_host(expert_in_dim);
+    std::vector<int32_t> selected_host(n_expert);
+    std::vector<float> weights_host(n_expert, 1.0f / (float)n_expert);
+    for (uint32_t i = 0; i < expert_in_dim; i++) {
+        x_host[i] = 0.01f * (float)((i % 29u) - 14);
+    }
+    for (uint32_t i = 0; i < n_expert; i++) selected_host[i] = (int32_t)i;
+
+    ds4_gpu_set_quality(false);
+    ds4_gpu_set_ssd_streaming(false);
+    ds4_gpu_set_qwen35_model(true);
+    (void)setenv("DS4_CUDA_COPY_MODEL", "1", 1);
+    bool ok = ds4_gpu_set_model_map(model.data(), model.size()) != 0;
+
+    ds4_gpu_tensor *out = ds4_gpu_tensor_alloc((uint64_t)out_dim * sizeof(float));
+    ds4_gpu_tensor *gate = ds4_gpu_tensor_alloc(
+        (uint64_t)n_expert * expert_mid_dim * sizeof(float));
+    ds4_gpu_tensor *up = ds4_gpu_tensor_alloc(
+        (uint64_t)n_expert * expert_mid_dim * sizeof(float));
+    ds4_gpu_tensor *mid = ds4_gpu_tensor_alloc(
+        (uint64_t)n_expert * expert_mid_dim * sizeof(float));
+    ds4_gpu_tensor *down = ds4_gpu_tensor_alloc(
+        (uint64_t)n_expert * out_dim * sizeof(float));
+    ds4_gpu_tensor *x = ds4_gpu_tensor_alloc((uint64_t)expert_in_dim * sizeof(float));
+    ds4_gpu_tensor *selected = ds4_gpu_tensor_alloc(
+        (uint64_t)n_expert * sizeof(int32_t));
+    ds4_gpu_tensor *weights = ds4_gpu_tensor_alloc(
+        (uint64_t)n_expert * sizeof(float));
+    ok = ok && out && gate && up && mid && down && x && selected && weights;
+    ok = ok && ds4_gpu_tensor_write(x, 0, x_host.data(),
+                                    x_host.size() * sizeof(float));
+    ok = ok && ds4_gpu_tensor_write(selected, 0, selected_host.data(),
+                                    selected_host.size() * sizeof(int32_t));
+    ok = ok && ds4_gpu_tensor_write(weights, 0, weights_host.data(),
+                                    weights_host.size() * sizeof(float));
+
+    std::vector<float> output(out_dim);
+    for (int pass = 0; ok && pass < 2; pass++) {
+        ok = ds4_gpu_tensor_fill_f32(out, 7.0f, out_dim) &&
+             ds4_gpu_routed_moe_one_tensor(
+                 out, gate, up, mid, down,
+                 model.data(), model.size(),
+                 0, up_offset, down_offset,
+                 q4_k_type, q4_k_type,
+                 gate_expert_bytes, gate_row_bytes,
+                 down_expert_bytes, down_row_bytes,
+                 expert_in_dim, expert_mid_dim, out_dim,
+                 selected, weights, n_total_expert, n_expert,
+                 7.0f, x, NULL, 0u, true) &&
+             ds4_gpu_synchronize() &&
+             ds4_gpu_tensor_read(out, 0, output.data(),
+                                 output.size() * sizeof(float));
+        float worst = 0.0f;
+        for (float value : output) {
+            if (!std::isfinite(value)) ok = false;
+            worst = std::max(worst, std::fabs(value));
+        }
+        if (ok && worst > 1.0e-6f) ok = false;
+        if (!ok) {
+            std::fprintf(stderr, "Qwen3.5 Q4 top-8 route pass%d: FAIL max_abs=%g\n",
+                         pass, worst);
+        } else if (pass == 1) {
+            std::fprintf(stderr, "Qwen3.5 Q4 top-8 route graph replay: PASS\n");
+        }
+    }
+
+    if (ok) {
+        const uint64_t fused_gate_expert_bytes = 2u * gate_expert_bytes;
+        const uint64_t fused_up_offset = gate_expert_bytes;
+        float worst = 0.0f;
+        ok = ds4_gpu_tensor_fill_f32(out, 7.0f, out_dim) &&
+             ds4_gpu_routed_moe_one_tensor(
+                 out, gate, up, mid, down,
+                 model.data(), model.size(),
+                 0, fused_up_offset, down_offset,
+                 q4_k_type, q4_k_type,
+                 fused_gate_expert_bytes, gate_row_bytes,
+                 down_expert_bytes, down_row_bytes,
+                 expert_in_dim, expert_mid_dim, out_dim,
+                 selected, weights, n_total_expert, n_expert,
+                 7.0f, x, NULL, 0u, true) &&
+             ds4_gpu_synchronize() &&
+             ds4_gpu_tensor_read(out, 0, output.data(),
+                                 output.size() * sizeof(float));
+        for (float value : output) {
+            if (!std::isfinite(value)) ok = false;
+            worst = std::max(worst, std::fabs(value));
+        }
+        if (ok && worst > 1.0e-6f) ok = false;
+        std::fprintf(stderr, "Qwen3.5 fused Q4 gate/up top-8: %s max_abs=%g\n",
+                     ok ? "PASS" : "FAIL", worst);
+    }
+
+    ds4_gpu_tensor_free(weights); ds4_gpu_tensor_free(selected); ds4_gpu_tensor_free(x);
+    ds4_gpu_tensor_free(down); ds4_gpu_tensor_free(mid); ds4_gpu_tensor_free(up);
+    ds4_gpu_tensor_free(gate); ds4_gpu_tensor_free(out);
+    return ok;
+}
+
+} // namespace
+
+int main() {
+    if (!ds4_gpu_init()) return 1;
+    const bool ok = test_gdn() && test_router() && test_q4_top8_route();
+    ds4_gpu_cleanup();
+    return ok ? 0 : 1;
+}
