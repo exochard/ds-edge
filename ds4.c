@@ -5016,7 +5016,7 @@ static bool qwen35_layer_is_linear(uint32_t il) {
 }
 
 static bool weights_qwen35_layer_has_required(const ds4_layer_weights *l, uint32_t il) {
-    if (!l || !l->attn_norm || !l->qwen35_attn_post_norm || !l->ffn_norm ||
+    if (!l || !l->attn_norm || !l->qwen35_attn_post_norm ||
         !l->ffn_gate_inp ||
         !l->ffn_down_exps || !l->ffn_gate_inp_shexp ||
         !l->ffn_gate_shexp || !l->ffn_up_shexp || !l->ffn_down_shexp) {
@@ -5340,7 +5340,6 @@ static void weights_validate_qwen35moe_layout(
         }
         tensor_expect_qwen35_shape(l->attn_norm, 1, DS4_N_EMBD, 0, 0);
         tensor_expect_qwen35_shape(l->qwen35_attn_post_norm, 1, DS4_N_EMBD, 0, 0);
-        tensor_expect_qwen35_shape(l->ffn_norm, 1, DS4_N_EMBD, 0, 0);
         tensor_expect_qwen35_shape(l->ffn_gate_inp, 2, DS4_N_EMBD, DS4_N_EXPERT, 0);
         if (l->ffn_gate_up_exps) {
             tensor_expect_routed_expert(l->ffn_gate_up_exps, 3, DS4_N_EMBD,
@@ -6390,7 +6389,9 @@ static void weights_bind_qwen35moe_layer(ds4_layer_weights *l,
                                          uint32_t il) {
     l->attn_norm = required_tensorf(m, "blk.%u.attn_norm.weight", il);
     l->qwen35_attn_post_norm = required_tensorf(m, "blk.%u.attn_post_norm.weight", il);
-    l->ffn_norm = required_tensorf(m, "blk.%u.ffn_norm.weight", il);
+    /* Qwen3.5 applies post_attention_layernorm immediately before the MoE;
+     * unlike the older dense/GLM families, its GGUF has no ffn_norm tensor. */
+    l->ffn_norm = NULL;
 
     if (qwen35_layer_is_linear(il)) {
         l->qwen35_attn_qkv = required_tensorf(m, "blk.%u.attn_qkv.weight", il);
