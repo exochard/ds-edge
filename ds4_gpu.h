@@ -642,6 +642,19 @@ int ds4_gpu_matmul_quant_tensor(
         const ds4_gpu_tensor *x,
         uint64_t                n_tok);
 
+/* Decode-width Q4_K matvec. Returns 1 on success, 0 when the shape/type is
+ * not eligible, and -1 after an eligible launch or weight-resolution error. */
+int ds4_gpu_matmul_quant_decode_vec_tensor(
+        ds4_gpu_tensor       *out,
+        const void             *model_map,
+        uint64_t                model_size,
+        uint64_t                weight_offset,
+        uint32_t                weight_type,
+        uint64_t                in_dim,
+        uint64_t                out_dim,
+        const ds4_gpu_tensor *x,
+        uint64_t                n_tok);
+
 int ds4_gpu_matmul_quant_decode_mpp_model_view_tensor(
         ds4_gpu_tensor       *out,
         const void             *model_map,

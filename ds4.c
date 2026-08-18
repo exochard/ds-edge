@@ -51292,10 +51292,17 @@ static bool qwen35_gpu_matmul(ds4_gpu_tensor *out,
                               const ds4_model *model,
                               const ds4_tensor *weight,
                               const ds4_gpu_tensor *x) {
-    return out && model && weight && x &&
-           ds4_gpu_matmul_quant_tensor(out, model->map, model->size,
-                                       weight->abs_offset, weight->type,
-                                       weight->dim[0], weight->dim[1], x, 1) != 0;
+    if (!out || !model || !weight || !x) return false;
+    if (weight->type == 12u &&
+        getenv("DS4_CUDA_QWEN35_DISABLE_Q4_MMVQ") == NULL) {
+        const int vec_rc = ds4_gpu_matmul_quant_decode_vec_tensor(
+            out, model->map, model->size, weight->abs_offset, weight->type,
+            weight->dim[0], weight->dim[1], x, 1);
+        if (vec_rc != 0) return vec_rc > 0;
+    }
+    return ds4_gpu_matmul_quant_tensor(
+        out, model->map, model->size, weight->abs_offset, weight->type,
+        weight->dim[0], weight->dim[1], x, 1) != 0;
 }
 
 static bool qwen35_gpu_forward_token(ds4_qwen35_gpu_graph *g,

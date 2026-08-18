@@ -1,10 +1,12 @@
 #include "ds4_gpu.h"
+#include "cuda/mmq/ds4_mmq.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstdio>
+#include <cuda_runtime.h>
 #include <vector>
 
 namespace {
@@ -226,6 +228,77 @@ bool test_router() {
     return ok;
 }
 
+bool test_q4_vec_parity() {
+    constexpr int rows = 257;
+    constexpr int cols = 512;
+    constexpr size_t block_bytes = 144;
+    const size_t blocks_per_row = (size_t)cols / 256u;
+    std::vector<uint8_t> weights((size_t)rows * blocks_per_row * block_bytes, 0u);
+    for (size_t block = 0; block < (size_t)rows * blocks_per_row; block++) {
+        uint8_t *p = weights.data() + block * block_bytes;
+        /* d and dmin = 1.0 in IEEE-754 half; the remaining fields form a
+         * finite, non-degenerate Q4_K oracle with both low/high scales used. */
+        p[0] = 0x00; p[1] = 0x3c;
+        p[2] = 0x00; p[3] = 0x3c;
+        for (size_t i = 0; i < 12; i++) p[4 + i] = (uint8_t)(3u + 11u * i + block);
+        for (size_t i = 16; i < block_bytes; i++) {
+            p[i] = (uint8_t)(17u * i + 5u * block);
+        }
+    }
+    std::vector<float> x_host(cols);
+    for (int i = 0; i < cols; i++) {
+        x_host[i] = 0.013f * (float)((i * 7) % 31 - 15);
+    }
+
+    void *d_weights = nullptr;
+    ds4_gpu_tensor *x = ds4_gpu_tensor_alloc((uint64_t)cols * sizeof(float));
+    ds4_gpu_tensor *dense = ds4_gpu_tensor_alloc((uint64_t)rows * sizeof(float));
+    ds4_gpu_tensor *vec = ds4_gpu_tensor_alloc((uint64_t)rows * sizeof(float));
+    bool ok = x && dense && vec &&
+              cudaMalloc(&d_weights, weights.size()) == cudaSuccess &&
+              cudaMemcpy(d_weights, weights.data(), weights.size(), cudaMemcpyHostToDevice) == cudaSuccess &&
+              ds4_gpu_tensor_write(x, 0, x_host.data(), x_host.size() * sizeof(float));
+    if (ok) {
+        ok = ds4_mmq_q4_K_dense(
+                 d_weights, (const float *)ds4_gpu_tensor_contents(x),
+                 (float *)ds4_gpu_tensor_contents(dense), rows, 1, cols, 0) == 0 &&
+             ds4_mmq_q4_K_vec(
+                 d_weights, (const float *)ds4_gpu_tensor_contents(x),
+                 (float *)ds4_gpu_tensor_contents(vec), rows, cols, 0) == 0 &&
+             cudaDeviceSynchronize() == cudaSuccess;
+    }
+    std::vector<float> dense_host(rows), vec_host(rows);
+    if (ok) {
+        ok = ds4_gpu_tensor_read(dense, 0, dense_host.data(),
+                                 dense_host.size() * sizeof(float)) &&
+             ds4_gpu_tensor_read(vec, 0, vec_host.data(),
+                                 vec_host.size() * sizeof(float));
+    }
+    float worst = 0.0f;
+    size_t worst_i = 0;
+    bool finite = ok;
+    for (size_t i = 0; i < dense_host.size(); i++) {
+        const float diff = std::fabs(dense_host[i] - vec_host[i]);
+        if (!std::isfinite(vec_host[i])) finite = false;
+        if (diff > worst) {
+            worst = diff;
+            worst_i = i;
+        }
+    }
+    ok = ok && finite && worst <= 0.1f;
+    std::fprintf(stderr, "Qwen3.5 Q4_K MMVQ bounded parity: %s max_abs=%g at=%zu\n",
+                 ok ? "PASS" : "FAIL", worst, worst_i);
+    if (!ok) {
+        std::fprintf(stderr, "Qwen3.5 Q4_K MMVQ detail: dense=%g vec=%g\n",
+                     dense_host[worst_i], vec_host[worst_i]);
+    }
+    if (d_weights) cudaFree(d_weights);
+    ds4_gpu_tensor_free(vec);
+    ds4_gpu_tensor_free(dense);
+    ds4_gpu_tensor_free(x);
+    return ok;
+}
+
 bool test_q4_top8_route() {
     constexpr uint32_t n_total_expert = 8;
     constexpr uint32_t n_expert = 8;
@@ -357,7 +430,8 @@ bool test_q4_top8_route() {
 
 int main() {
     if (!ds4_gpu_init()) return 1;
-    const bool ok = test_gdn() && test_router() && test_q4_top8_route();
+    const bool ok = test_gdn() && test_router() && test_q4_vec_parity() &&
+                    test_q4_top8_route();
     ds4_gpu_cleanup();
     return ok ? 0 : 1;
 }

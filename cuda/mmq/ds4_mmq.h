@@ -155,6 +155,17 @@ int ds4_mmq_q4_K_dense(
     int           K,
     cudaStream_t  stream);
 
+/* Decode-width Q4_K matvec. Uses the canonical MMVQ activation path for
+ * n_tokens == 1, avoiding the MMQ tile/interleave setup used by the dense
+ * entry. Output is M contiguous F32 values. */
+int ds4_mmq_q4_K_vec(
+    const void  * W_q4_K,
+    const float * X_f32,
+    float       * out_f32,
+    int           M,
+    int           K,
+    cudaStream_t  stream);
+
 int ds4_mmq_q5_K_dense(
     const void  * W_q5_K,
     const float * X_f32,

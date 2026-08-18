@@ -34714,6 +34714,45 @@ extern "C" int ds4_gpu_matmul_quant_tensor(
     }
 }
 
+/* Decode-width Q4_K path for Qwen3.5 projections. MMVQ consumes the same
+ * GGUF Q4_K records and canonical quantized activations as the reference
+ * dense path, but avoids MMQ's matrix-tile setup when n_tok is one. */
+extern "C" int ds4_gpu_matmul_quant_decode_vec_tensor(
+        ds4_gpu_tensor       *out,
+        const void             *model_map,
+        uint64_t                model_size,
+        uint64_t                weight_offset,
+        uint32_t                weight_type,
+        uint64_t                in_dim,
+        uint64_t                out_dim,
+        const ds4_gpu_tensor *x,
+        uint64_t                n_tok) {
+    if (!out || !model_map || !x || weight_type != 12u || n_tok != 1u ||
+        in_dim == 0 || out_dim == 0 || in_dim % 256u != 0u ||
+        in_dim > INT_MAX || out_dim > INT_MAX ||
+        x->bytes < in_dim * sizeof(float) ||
+        out->bytes < out_dim * sizeof(float)) {
+        return 0;
+    }
+    const uint64_t block_bytes = llama_k_quant_block_bytes(weight_type);
+    if (block_bytes == 0u || out_dim > UINT64_MAX / (in_dim / 256u) ||
+        out_dim * (in_dim / 256u) > UINT64_MAX / block_bytes) {
+        return 0;
+    }
+    const uint64_t weight_bytes = out_dim * (in_dim / 256u) * block_bytes;
+    if (weight_offset > model_size ||
+        weight_bytes > model_size - weight_offset) {
+        return 0;
+    }
+    const int logical_tier = ds4_tensor_device_idx(out);
+    const void *weight_ptr = cuda_resolve_weight_ptr(
+        model_map, weight_offset, weight_bytes, logical_tier, "qwen35_q4_vec");
+    if (!weight_ptr) return -1;
+    return ds4_mmq_q4_K_vec(
+        weight_ptr, (const float *)x->ptr, (float *)out->ptr,
+        (int)out_dim, (int)in_dim, cuda_decode_stream()) == 0 ? 1 : -1;
+}
+
 /* Same dense K-quant dispatch as cuda_matmul_llama_k_quant_tensor above, but
  * against an already-resolved device pointer (e.g. from
  * ds4_llama_residency_ptr) instead of a model_map/offset to resolve via the
