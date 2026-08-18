@@ -591,6 +591,7 @@ typedef struct {
     uint32_t        expert_in_dim;
     uint32_t        expert_mid_dim;
     uint32_t        out_dim;
+    uint32_t        down_type;
     int             valid;
 } cuda_moe_decode_graph_cache;
 
@@ -23097,6 +23098,49 @@ __device__ static float dev_dot_q4_K_q8_K_block(const cuda_block_q4_K *x, const 
     return y->d * xd * (float)isum - y->d * xmin * (float)summs;
 }
 
+__device__ __forceinline__ static int32_t dev_dot_q5_high_32(
+        const uint8_t *qh, const int8_t *q8, uint8_t mask) {
+    int32_t sum = 0;
+    #pragma unroll
+    for (uint32_t i = 0; i < 32u; i += 4u) {
+        const uint32_t hi =
+            ((qh[i + 0u] & mask) ? 1u : 0u) |
+            ((qh[i + 1u] & mask) ? 1u << 8u : 0u) |
+            ((qh[i + 2u] & mask) ? 1u << 16u : 0u) |
+            ((qh[i + 3u] & mask) ? 1u << 24u : 0u);
+        sum = __dp4a((int32_t)hi,
+                     *(const int32_t *)(q8 + i), sum);
+    }
+    return sum;
+}
+
+/* Q5_K dequantization is q = low_nibble + 16 * high_bit, with the high bit
+ * selected by group in qh[0..31]. Keep the integer accumulation parallel to
+ * dev_dot_q4_K_q8_K_block so the direct Q5 path has the same Q8_K activation
+ * contract as the existing Q4 decode kernels. */
+__device__ static float dev_dot_q5_K_q8_K_block(
+        const cuda_block_q5_K *x, const cuda_block_q8_K *y) {
+    const float xd = dev_f16_to_f32(x->d);
+    const float xmin = dev_f16_to_f32(x->dmin);
+    int isum = 0;
+    int summs = 0;
+    #pragma unroll
+    for (uint32_t j = 0; j < 8u; j++) {
+        uint8_t sc, m;
+        dev_q4_K_get_scale_min(j, x->scales, &sc, &m);
+        summs += (int)m *
+            (int)(y->bsums[2u * j] + y->bsums[2u * j + 1u]);
+        const uint32_t byte_off = (j >> 1u) * 32u;
+        const int shift = (j & 1u) ? 4 : 0;
+        const int low = dev_dot_q4_32(
+            x->qs + byte_off, y->qs + j * 32u, shift);
+        const int high = dev_dot_q5_high_32(
+            x->qh, y->qs + j * 32u, (uint8_t)(1u << j));
+        isum += (int)sc * (low + 16 * high);
+    }
+    return y->d * xd * (float)isum - y->d * xmin * (float)summs;
+}
+
 /* Vector-load variant of dev_dot_q4_K_q8_K_block: loads the whole 144-byte
  * Q4_K block with nine 16B loads (requires a 16B-aligned tensor base; block
  * stride 144 and row strides are 16B multiples), then computes the exact same
@@ -25755,6 +25799,39 @@ __global__ static void moe_down_q4K_sumN_qwarp32_kernel(
     if (lane == 0u) out[row] = total;
 }
 
+__global__ static void moe_down_q5K_sum8_qwarp32_kernel(
+        float *out,
+        const char *down_base,
+        const cuda_block_q8_K *midq,
+        const int32_t *selected,
+        uint64_t down_expert_bytes,
+        uint64_t down_row_bytes,
+        uint32_t midq_blocks,
+        uint32_t out_dim) {
+    const uint32_t lane = threadIdx.x & 7u;
+    const uint32_t row = blockIdx.x * 32u + (threadIdx.x >> 3u);
+    if (row >= out_dim) return;
+    float total = 0.0f;
+    #pragma unroll
+    for (uint32_t slot = 0; slot < 8u; slot++) {
+        int32_t expert_i = selected[slot];
+        if (expert_i < 0) expert_i = 0;
+        const cuda_block_q5_K *wr =
+            (const cuda_block_q5_K *)(down_base +
+                (uint64_t)(uint32_t)expert_i * down_expert_bytes +
+                (uint64_t)row * down_row_bytes);
+        const cuda_block_q8_K *xq =
+            midq + (uint64_t)slot * midq_blocks;
+        float acc = 0.0f;
+        for (uint32_t b = lane; b < midq_blocks; b += 8u) {
+            acc += dev_dot_q5_K_q8_K_block(wr + b, xq + b);
+        }
+        acc = quarter_warp_sum_f32(acc, lane);
+        if (lane == 0u) total += acc;
+    }
+    if (lane == 0u) out[row] = total;
+}
+
 __global__ static void moe_down_q4K_owned_slots_qwarp32_kernel(
         float *down_out,
         const char *down_base,
@@ -26065,11 +26142,14 @@ static int routed_moe_decode_q4_graph_launch(
         uint32_t expert_mid_dim,
         uint32_t out_dim,
         uint32_t n_expert,
+        uint32_t down_type,
         uint32_t write_aux,
         float clamp,
         const float *x) {
     if (logical_tier < 0 || logical_tier >= DS4_MAX_GPUS) return 0;
-    if (n_expert != 3u && n_expert != 6u && n_expert != 8u) return 0;
+    if ((down_type != 12u && down_type != 13u) ||
+        (down_type == 13u && n_expert != 8u) ||
+        (n_expert != 3u && n_expert != 6u && n_expert != 8u)) return 0;
     uint32_t xq_blocks = expert_in_dim / CUDA_QK_K;
     uint32_t midq_blocks = expert_mid_dim / CUDA_QK_K;
     if (xq_blocks == 0u || midq_blocks == 0u) return 0;
@@ -26080,7 +26160,8 @@ static int routed_moe_decode_q4_graph_launch(
         c->n_expert == n_expert &&
         c->expert_in_dim == expert_in_dim &&
         c->expert_mid_dim == expert_mid_dim &&
-        c->out_dim == out_dim;
+        c->out_dim == out_dim &&
+        c->down_type == down_type;
     if (c->valid && !shape_match) {
         routed_moe_decode_graph_destroy_one(logical_tier);
         c = &g_moe_decode_graph[logical_tier];
@@ -26128,7 +26209,9 @@ static int routed_moe_decode_q4_graph_launch(
     };
     cudaKernelNodeParams down_params;
     memset(&down_params, 0, sizeof(down_params));
-    down_params.func = n_expert == 6u
+    down_params.func = down_type == 13u
+        ? (void *)moe_down_q5K_sum8_qwarp32_kernel
+        : n_expert == 6u
         ? (void *)moe_down_q4K_sum6_qwarp32_kernel
         : n_expert == 8u
         ? (void *)moe_down_q4K_sumN_qwarp32_kernel<8u>
@@ -26172,6 +26255,7 @@ static int routed_moe_decode_q4_graph_launch(
         c->expert_in_dim = expert_in_dim;
         c->expert_mid_dim = expert_mid_dim;
         c->out_dim = out_dim;
+        c->down_type = down_type;
         c->valid = 1;
     } else {
         cudaError_t err =
@@ -28117,6 +28201,7 @@ static int routed_moe_launch(
             if (prof_ev[0]) (void)cudaEventRecord(prof_ev[0], 0);
         }
         const uint32_t pair_count = n_tokens * n_expert;
+        const uint32_t q4_decode_gate_path = q4k_path || qwen_q4q5_path;
         const uint32_t use_q4_sorted_pairs =
             q4k_path && n_tokens > 1u &&
             (owned_filtered ||
@@ -28197,26 +28282,26 @@ static int routed_moe_launch(
         const uint32_t use_direct_down_sum =
             n_tokens == 1u &&
             (n_expert == 6u || n_expert == 3u ||
-             (q4k_path && n_expert == 8u)) &&
+             (q4_decode_gate_path && n_expert == 8u)) &&
             getenv("DS4_CUDA_MOE_NO_DIRECT_DOWN_SUM6") == NULL;
         const uint32_t use_direct_midq =
             q4k_path && use_direct_down_sum && !write_gate_up &&
             getenv("DS4_CUDA_MOE_DIRECT_MIDQ") != NULL &&
             getenv("DS4_CUDA_MOE_NO_DIRECT_MIDQ") == NULL;
         const uint32_t use_q4_gate_h16r8 =
-            q4k_path && !use_direct_midq &&
+            q4_decode_gate_path && !use_direct_midq &&
             getenv("DS4_CUDA_MOE_Q4_GATE_H16R8") != NULL &&
             getenv("DS4_CUDA_MOE_NO_Q4_GATE_H16R8") == NULL;
         const uint32_t use_q4_gate_h16 =
-            q4k_path && !use_direct_midq && !use_q4_gate_h16r8 &&
+            q4_decode_gate_path && !use_direct_midq && !use_q4_gate_h16r8 &&
             getenv("DS4_CUDA_MOE_Q4_GATE_H16") != NULL &&
             getenv("DS4_CUDA_MOE_NO_Q4_GATE_H16") == NULL;
         const uint32_t use_q4_gate_w32r16 =
-            q4k_path && !use_direct_midq && !use_q4_gate_h16r8 && !use_q4_gate_h16 &&
+            q4_decode_gate_path && !use_direct_midq && !use_q4_gate_h16r8 && !use_q4_gate_h16 &&
             getenv("DS4_CUDA_MOE_Q4_GATE_W32R16") != NULL &&
             getenv("DS4_CUDA_MOE_NO_Q4_GATE_W32R16") == NULL;
         const uint32_t use_q4_gate_w32 =
-            q4k_path && !use_direct_midq && !use_q4_gate_h16r8 && !use_q4_gate_h16 &&
+            q4_decode_gate_path && !use_direct_midq && !use_q4_gate_h16r8 && !use_q4_gate_h16 &&
             !use_q4_gate_w32r16 &&
             getenv("DS4_CUDA_MOE_NO_Q4_GATE_W32") == NULL;
         const uint32_t use_q4_gate_w32_noaux =
@@ -28236,7 +28321,7 @@ static int routed_moe_launch(
         if (g_cuda_moe_decode_graph &&
             !owned_filtered &&
             !profile_moe &&
-            q4k_path &&
+            (q4k_path || qwen_q4q5_path) &&
             n_tokens == 1u &&
             use_direct_down_sum &&
             use_q4_gate_w32 &&
@@ -28244,6 +28329,8 @@ static int routed_moe_launch(
             !use_q4_down_slot3 &&
             !use_direct_midq &&
             !use_q4_midq_sidecar &&
+            (!qwen_q4q5_path ||
+             getenv("DS4_CUDA_QWEN35_DISABLE_Q5_DIRECT") == NULL) &&
             (n_expert == 3u || n_expert == 6u || n_expert == 8u)) {
             int grc = routed_moe_decode_q4_graph_launch(
                     logical_tier,
@@ -28266,6 +28353,7 @@ static int routed_moe_launch(
                     expert_mid_dim,
                     out_dim,
                     n_expert,
+                    qwen_q4q5_path ? 13u : 12u,
                     write_gate_up,
                     clamp,
                     (const float *)x->ptr);
@@ -28324,34 +28412,63 @@ static int routed_moe_launch(
             ok = cuda_ok(cudaGetLastError(),
                          "qwen q4/q5 gate-up launch");
             if (ok) {
-                const int rc = ds4_mmq_q5_K_moe(
-                    down_w,
-                    (const float *)mid->ptr,
-                    (const int32_t *)selected->ptr,
-                    (float *)down->ptr,
-                    (int)out_dim,
-                    (int)expert_mid_dim,
-                    /*n_tokens=*/1,
-                    (int)kernel_n_total_expert,
-                    /*n_expert_used=*/(int)n_expert,
-                    cuda_decode_stream());
-                ok = rc == 0;
-                if (!ok) {
-                    fprintf(stderr,
-                            "ds4: Qwen Q4_K/Q5_K down MMQ failed rc=%d "
-                            "(layer=%u)\n",
-                            rc, layer_index);
+                const bool use_q5_direct =
+                    getenv("DS4_CUDA_QWEN35_DISABLE_Q5_DIRECT") == NULL;
+                if (use_q5_direct) {
+                    dim3 midq_grid(midq_blocks, n_expert, 1);
+                    q8_K_quantize_kernel<<<
+                        midq_grid, 256, 0, cuda_decode_stream()>>>(
+                        midq,
+                        (const float *)mid->ptr,
+                        expert_mid_dim,
+                        n_expert);
+                    ok = cuda_ok(cudaGetLastError(),
+                                 "qwen q4/q5 mid quantize launch");
+                    if (ok) {
+                        moe_down_q5K_sum8_qwarp32_kernel<<<
+                            (out_dim + 31u) / 32u, 256, 0,
+                            cuda_decode_stream()>>>(
+                            (float *)out->ptr,
+                            down_w,
+                            midq,
+                            (const int32_t *)selected->ptr,
+                            down_expert_bytes,
+                            down_row_bytes,
+                            midq_blocks,
+                            out_dim);
+                        ok = cuda_ok(cudaGetLastError(),
+                                     "qwen q4/q5 direct down launch");
+                    }
+                } else {
+                    const int rc = ds4_mmq_q5_K_moe(
+                        down_w,
+                        (const float *)mid->ptr,
+                        (const int32_t *)selected->ptr,
+                        (float *)down->ptr,
+                        (int)out_dim,
+                        (int)expert_mid_dim,
+                        /*n_tokens=*/1,
+                        (int)kernel_n_total_expert,
+                        /*n_expert_used=*/(int)n_expert,
+                        cuda_decode_stream());
+                    ok = rc == 0;
+                    if (!ok) {
+                        fprintf(stderr,
+                                "ds4: Qwen Q4_K/Q5_K down MMQ failed rc=%d "
+                                "(layer=%u)\n",
+                                rc, layer_index);
+                    }
                 }
-            }
-            if (ok) {
-                qwen_q4q5_down_sum8_kernel<<<
-                    (out_dim + 255u) / 256u, 256, 0,
-                    cuda_decode_stream()>>>(
-                    (float *)out->ptr,
-                    (const float *)down->ptr,
-                    out_dim);
-                ok = cuda_ok(cudaGetLastError(),
-                             "qwen q4/q5 down sum launch");
+                if (!use_q5_direct && ok) {
+                    qwen_q4q5_down_sum8_kernel<<<
+                        (out_dim + 255u) / 256u, 256, 0,
+                        cuda_decode_stream()>>>(
+                        (float *)out->ptr,
+                        (const float *)down->ptr,
+                        out_dim);
+                    ok = cuda_ok(cudaGetLastError(),
+                                 "qwen q4/q5 MMQ down sum launch");
+                }
             }
             if (ok && use_stream_selected_cache &&
                 !cuda_stream_selected_cache_record_compute_done(

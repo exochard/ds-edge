@@ -430,14 +430,37 @@ bool test_q4_q5_top8_route() {
     constexpr uint64_t down_offset = gate_bytes + gate_bytes;
     constexpr uint64_t model_size = down_offset + down_bytes;
 
-    /* This is the exact Qwen split tensor geometry. Zero blocks make every
-     * product zero while still exercising the Q4 gate/Q5 down dispatcher. */
+    /* This is the exact Qwen split tensor geometry. Use a small canonical
+     * nonzero block pattern so the direct Q5_K/Q8_K path can be compared with
+     * the quality-reference MMQ path below. */
     std::vector<uint8_t> model((size_t)model_size, 0u);
+    auto fill_q4 = [](uint8_t *base, size_t bytes) {
+        for (size_t off = 0; off < bytes; off += 144u) {
+            uint8_t *p = base + off;
+            p[0] = 0x00; p[1] = 0x3c;  /* d = 1 */
+            p[2] = 0x00; p[3] = 0x00;  /* dmin = 0 */
+            for (size_t i = 4; i < 16; i++) p[i] = 1u;
+            for (size_t i = 16; i < 144; i++) p[i] = 0x11u;
+        }
+    };
+    auto fill_q5 = [](uint8_t *base, size_t bytes) {
+        for (size_t off = 0; off < bytes; off += 176u) {
+            uint8_t *p = base + off;
+            p[0] = 0x00; p[1] = 0x3c;  /* d = 1 */
+            p[2] = 0x00; p[3] = 0x00;  /* dmin = 0 */
+            for (size_t i = 4; i < 16; i++) p[i] = 1u;
+            for (size_t i = 16; i < 48; i++) p[i] = 0x55u;
+            for (size_t i = 48; i < 176; i++) p[i] = 0x11u;
+        }
+    };
+    fill_q4(model.data(), (size_t)gate_bytes);
+    fill_q4(model.data() + gate_bytes, (size_t)gate_bytes);
+    fill_q5(model.data() + down_offset, (size_t)down_bytes);
     std::vector<float> x_host(expert_in_dim);
     std::vector<int32_t> selected_host(n_expert);
     std::vector<float> weights_host(n_expert, 1.0f / (float)n_expert);
     for (uint32_t i = 0; i < expert_in_dim; i++) {
-        x_host[i] = 0.01f * (float)((i % 29u) - 14);
+        x_host[i] = 0.01f * (float)((int)(i % 29u) - 14);
     }
     for (uint32_t i = 0; i < n_expert; i++) selected_host[i] = (int32_t)i;
 
@@ -467,32 +490,54 @@ bool test_q4_q5_top8_route() {
                                     selected_host.size() * sizeof(int32_t));
     ok = ok && ds4_gpu_tensor_write(weights, 0, weights_host.data(),
                                     weights_host.size() * sizeof(float));
-    std::vector<float> output(out_dim);
+    auto run_route = [&](std::vector<float> &output) {
+        return ds4_gpu_tensor_fill_f32(out, 7.0f, out_dim) &&
+               ds4_gpu_routed_moe_one_tensor(
+                   out, gate, up, mid, down,
+                   model.data(), model.size(),
+                   0, up_offset, down_offset,
+                   12u, 13u,
+                   gate_expert_bytes, gate_row_bytes,
+                   down_expert_bytes, down_row_bytes,
+                   expert_in_dim, expert_mid_dim, out_dim,
+                   selected, weights, n_total_expert, n_expert,
+                   7.0f, x, NULL, 0u, false) &&
+               ds4_gpu_synchronize() &&
+               ds4_gpu_tensor_read(out, 0, output.data(),
+                                   output.size() * sizeof(float));
+    };
+    std::vector<float> direct_output(out_dim), mmq_output(out_dim);
     if (ok) {
-        ok = ds4_gpu_tensor_fill_f32(out, 7.0f, out_dim) &&
-             ds4_gpu_routed_moe_one_tensor(
-                 out, gate, up, mid, down,
-                 model.data(), model.size(),
-                 0, up_offset, down_offset,
-                 12u, 13u,
-                 gate_expert_bytes, gate_row_bytes,
-                 down_expert_bytes, down_row_bytes,
-                 expert_in_dim, expert_mid_dim, out_dim,
-                 selected, weights, n_total_expert, n_expert,
-                 7.0f, x, NULL, 0u, true) &&
-             ds4_gpu_synchronize() &&
-             ds4_gpu_tensor_read(out, 0, output.data(),
-                                 output.size() * sizeof(float));
+        (void)unsetenv("DS4_CUDA_QWEN35_DISABLE_Q5_DIRECT");
+        const bool direct_ok = run_route(direct_output);
+        (void)setenv("DS4_CUDA_QWEN35_DISABLE_Q5_DIRECT", "1", 1);
+        const bool mmq_ok = run_route(mmq_output);
+        (void)unsetenv("DS4_CUDA_QWEN35_DISABLE_Q5_DIRECT");
+        ok = direct_ok && mmq_ok;
     }
     float worst = 0.0f;
-    for (float value : output) {
-        if (!std::isfinite(value)) ok = false;
-        worst = std::max(worst, std::fabs(value));
+    size_t worst_i = 0;
+    float peak = 0.0f;
+    bool bounded = true;
+    for (size_t i = 0; ok && i < direct_output.size(); i++) {
+        if (!std::isfinite(direct_output[i]) || !std::isfinite(mmq_output[i])) {
+            ok = false;
+        }
+        const float diff = std::fabs(direct_output[i] - mmq_output[i]);
+        peak = std::max(peak, std::fabs(mmq_output[i]));
+        if (diff > worst) {
+            worst = diff;
+            worst_i = i;
+        }
+        if (diff > 2.0e-3f + 2.0e-3f * std::fabs(mmq_output[i])) {
+            bounded = false;
+        }
     }
-    ok = ok && worst <= 1.0e-6f;
+    ok = ok && bounded && peak > 1.0e-6f;
     std::fprintf(stderr,
-                 "Qwen3.5 Q4_K gate/Q5_K down top-8 route: %s max_abs=%g\n",
-                 ok ? "PASS" : "FAIL", worst);
+                 "Qwen3.5 Q4_K gate/Q5_K direct-vs-MMQ: %s max_abs=%g "
+                 "peak=%g at=%zu\n",
+                 ok ? "PASS" : "FAIL", worst, peak, worst_i);
 
     ds4_gpu_tensor_free(weights); ds4_gpu_tensor_free(selected); ds4_gpu_tensor_free(x);
     ds4_gpu_tensor_free(down); ds4_gpu_tensor_free(mid); ds4_gpu_tensor_free(up);
