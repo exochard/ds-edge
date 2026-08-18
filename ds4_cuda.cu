@@ -27410,6 +27410,22 @@ __global__ static void moe_sum_kernel(float *out, const float *down, uint32_t ou
     out[gid] = acc;
 }
 
+/* Exact Qwen3.5-122B-A10B UD-Q4_K_M uses Q4_K gate/up and Q5_K down
+ * experts. The Q4 decode kernel folds router weights into mid, so this
+ * reduction deliberately sums the eight Q5 down rows without applying the
+ * weights a second time. */
+__global__ static void qwen_q4q5_down_sum8_kernel(
+        float *out, const float *down, uint32_t out_dim) {
+    const uint64_t row = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (row >= out_dim) return;
+    float acc = 0.0f;
+    #pragma unroll
+    for (uint32_t slot = 0; slot < 8u; slot++) {
+        acc += down[(uint64_t)slot * out_dim + row];
+    }
+    out[row] = acc;
+}
+
 __global__ static void moe_sum_owned_kernel(
         float *out,
         const float *down,
@@ -27630,9 +27646,12 @@ static int routed_moe_launch(
         return 0;
     }
     const int q4k_path = (gate_type == 12u && down_type == 12u);
+    const int qwen_q4q5_path =
+        gate_type == 12u && down_type == 13u &&
+        n_tokens == 1u && n_expert == 8u;
     const int iq2_path = (gate_type == 16u && down_type == 10u);
     const int mxfp4_path = (gate_type == 39u && down_type == 39u);
-    if (!q4k_path && !iq2_path && !mxfp4_path) return 0;
+    if (!q4k_path && !qwen_q4q5_path && !iq2_path && !mxfp4_path) return 0;
 
     /* The aligned artifacts replace the raw expert tensors on integrated
      * CUDA systems.  Route both prefill and decode before resolving a raw
@@ -28274,6 +28293,73 @@ static int routed_moe_launch(
         dim3 xq_grid(xq_blocks, n_tokens, 1);
         q8_K_quantize_kernel<<<xq_grid, 256, 0, cuda_decode_stream()>>>(xq, (const float *)x->ptr, expert_in_dim, n_tokens);
         ok = cuda_ok(cudaGetLastError(), "routed_moe x quantize launch");
+        if (ok && qwen_q4q5_path) {
+            /* This is the exact split layout shipped by the Qwen UD-Q4_K_M
+             * artifact: Q4_K gate/up, Q5_K down, top-8 decode. The generic
+             * legacy path only understands matching gate/down types, so keep
+             * this bridge explicit until a fused Q5_K/Q8_K kernel replaces
+             * the MMQ staging path. */
+            dim3 qgrid(
+                (expert_mid_dim + MOE_DECODE_ROWS_PER_BLOCK - 1u) /
+                    MOE_DECODE_ROWS_PER_BLOCK,
+                n_expert,
+                1);
+            moe_gate_up_mid_decode_q4K_qwarp32_kernel<<<
+                qgrid, 256, 0, cuda_decode_stream()>>>(
+                (float *)gate->ptr,
+                (float *)up->ptr,
+                (float *)mid->ptr,
+                gate_w,
+                up_w,
+                xq,
+                (const int32_t *)selected->ptr,
+                (const float *)weights->ptr,
+                gate_expert_bytes,
+                gate_row_bytes,
+                xq_blocks,
+                expert_mid_dim,
+                n_expert,
+                /*write_aux=*/0u,
+                clamp);
+            ok = cuda_ok(cudaGetLastError(),
+                         "qwen q4/q5 gate-up launch");
+            if (ok) {
+                const int rc = ds4_mmq_q5_K_moe(
+                    down_w,
+                    (const float *)mid->ptr,
+                    (const int32_t *)selected->ptr,
+                    (float *)down->ptr,
+                    (int)out_dim,
+                    (int)expert_mid_dim,
+                    /*n_tokens=*/1,
+                    (int)kernel_n_total_expert,
+                    /*n_expert_used=*/(int)n_expert,
+                    cuda_decode_stream());
+                ok = rc == 0;
+                if (!ok) {
+                    fprintf(stderr,
+                            "ds4: Qwen Q4_K/Q5_K down MMQ failed rc=%d "
+                            "(layer=%u)\n",
+                            rc, layer_index);
+                }
+            }
+            if (ok) {
+                qwen_q4q5_down_sum8_kernel<<<
+                    (out_dim + 255u) / 256u, 256, 0,
+                    cuda_decode_stream()>>>(
+                    (float *)out->ptr,
+                    (const float *)down->ptr,
+                    out_dim);
+                ok = cuda_ok(cudaGetLastError(),
+                             "qwen q4/q5 down sum launch");
+            }
+            if (ok && use_stream_selected_cache &&
+                !cuda_stream_selected_cache_record_compute_done(
+                    layer_index, n_tokens)) {
+                return 0;
+            }
+            return ok;
+        }
         if (prof_ev[1]) (void)cudaEventRecord(prof_ev[1], 0);
         if (ok && use_sorted_pairs) {
             const uint64_t counts_bytes =

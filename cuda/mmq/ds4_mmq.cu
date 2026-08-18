@@ -1886,6 +1886,14 @@ extern "C" int ds4_mmq_q4_K_moe(
                                             n_tokens, n_experts, n_expert_used, stream);
 }
 
+extern "C" int ds4_mmq_q5_K_moe(
+        const void * W, const float * X, const int32_t * ids, float * out,
+        int M, int K, int n_tokens, int n_experts, int n_expert_used,
+        cudaStream_t stream) {
+    return ds4_mmq_moe_impl<GGML_TYPE_Q5_K>("ds4_mmq_q5_K_moe", W, X, ids, out, M, K,
+                                            n_tokens, n_experts, n_expert_used, stream);
+}
+
 extern "C" int ds4_mmq_mxfp4_moe(
         const void * W, const float * X, const int32_t * ids, float * out,
         int M, int K, int n_tokens, int n_experts, int n_expert_used,

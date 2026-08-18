@@ -299,6 +299,207 @@ bool test_q4_vec_parity() {
     return ok;
 }
 
+bool test_q5_moe_vec_parity() {
+    constexpr int rows = 257;
+    constexpr int cols = 512;
+    constexpr int n_expert = 8;
+    constexpr size_t block_bytes = 176;
+    const size_t blocks_per_row = (size_t)cols / 256u;
+    const size_t expert_bytes = (size_t)rows * blocks_per_row * block_bytes;
+    std::vector<uint8_t> weights((size_t)n_expert * expert_bytes, 0u);
+    for (size_t block = 0; block < weights.size() / block_bytes; block++) {
+        uint8_t *p = weights.data() + block * block_bytes;
+        /* Q5_K block: finite d/dmin, populated scales, high bits, and codes. */
+        p[0] = 0x00; p[1] = 0x3c;
+        p[2] = 0x00; p[3] = 0x3c;
+        for (size_t i = 0; i < 12; i++) p[4 + i] = (uint8_t)(5u + 13u * i + block);
+        for (size_t i = 16; i < block_bytes; i++) {
+            p[i] = (uint8_t)(19u * i + 7u * block);
+        }
+    }
+    std::vector<float> x_host((size_t)n_expert * cols);
+    for (size_t i = 0; i < x_host.size(); i++) {
+        x_host[i] = 0.011f * (float)((int)((i * 5u) % 37u) - 18);
+    }
+    std::vector<int32_t> ids_host(n_expert);
+    for (int i = 0; i < n_expert; i++) ids_host[i] = i;
+
+    void *d_weights = nullptr;
+    ds4_gpu_tensor *x = ds4_gpu_tensor_alloc(
+        (uint64_t)x_host.size() * sizeof(float));
+    ds4_gpu_tensor *ids = ds4_gpu_tensor_alloc(
+        (uint64_t)ids_host.size() * sizeof(int32_t));
+    ds4_gpu_tensor *vec = ds4_gpu_tensor_alloc(
+        (uint64_t)n_expert * rows * sizeof(float));
+    ds4_gpu_tensor *reference_tensor = ds4_gpu_tensor_alloc(
+        (uint64_t)n_expert * rows * sizeof(float));
+    bool ok = x && ids && vec && reference_tensor &&
+              cudaMalloc(&d_weights, weights.size()) == cudaSuccess &&
+              cudaMemcpy(d_weights, weights.data(), weights.size(),
+                         cudaMemcpyHostToDevice) == cudaSuccess &&
+              ds4_gpu_tensor_write(x, 0, x_host.data(),
+                                   x_host.size() * sizeof(float)) &&
+              ds4_gpu_tensor_write(ids, 0, ids_host.data(),
+                                   ids_host.size() * sizeof(int32_t));
+    std::vector<float> reference((size_t)n_expert * rows, 0.0f);
+    if (ok) {
+        for (int token = 0; token < n_expert; token++) {
+            ok = ds4_mmq_q5_K_dense(
+                     (const uint8_t *)d_weights + (size_t)token * expert_bytes,
+                     (const float *)ds4_gpu_tensor_contents(x) +
+                         (size_t)token * cols,
+                     (float *)ds4_gpu_tensor_contents(reference_tensor) +
+                         (size_t)token * rows,
+                     rows, 1, cols, 0) == 0;
+        }
+        ok = ok && ds4_mmq_q5_K_moe(
+                     d_weights,
+                     (const float *)ds4_gpu_tensor_contents(x),
+                     (const int32_t *)ds4_gpu_tensor_contents(ids),
+                     (float *)ds4_gpu_tensor_contents(vec),
+                     rows, cols, n_expert, n_expert, 1, 0) == 0 &&
+             cudaDeviceSynchronize() == cudaSuccess;
+    }
+    std::vector<float> got((size_t)n_expert * rows, 0.0f);
+    if (ok) {
+        ok = ds4_gpu_tensor_read(vec, 0, got.data(),
+                                 got.size() * sizeof(float)) &&
+             ds4_gpu_tensor_read(reference_tensor, 0, reference.data(),
+                                 reference.size() * sizeof(float));
+    }
+    float worst = 0.0f;
+    size_t worst_i = 0;
+    float peak = 0.0f;
+    float worst_rel = 0.0f;
+    size_t worst_rel_i = 0;
+    size_t outliers = 0;
+    bool bounded = true;
+    for (size_t i = 0; ok && i < got.size(); i++) {
+        const float diff = std::fabs(got[i] - reference[i]);
+        if (!std::isfinite(got[i]) || !std::isfinite(reference[i])) ok = false;
+        peak = std::max(peak, std::fabs(got[i]));
+        if (diff > 2.0e-4f + 2.0e-4f * std::fabs(reference[i])) {
+            bounded = false;
+            outliers++;
+        }
+        const float rel = diff / std::max(std::fabs(reference[i]), 1.0e-6f);
+        if (rel > worst_rel) {
+            worst_rel = rel;
+            worst_rel_i = i;
+        }
+        if (diff > worst) {
+            worst = diff;
+            worst_i = i;
+        }
+    }
+    ok = ok && bounded && peak > 1.0e-6f;
+    std::fprintf(stderr,
+                 "Qwen3.5 Q5_K MMQ MoE bounded parity: %s max_abs=%g peak=%g "
+                 "rel=%g outliers=%zu at=%zu/%zu\n",
+                 ok ? "PASS" : "FAIL", worst, peak, worst_rel, outliers,
+                 worst_i, worst_rel_i);
+    if (d_weights) cudaFree(d_weights);
+    ds4_gpu_tensor_free(reference_tensor);
+    ds4_gpu_tensor_free(vec);
+    ds4_gpu_tensor_free(ids);
+    ds4_gpu_tensor_free(x);
+    return ok;
+}
+
+bool test_q4_q5_top8_route() {
+    constexpr uint32_t n_total_expert = 8;
+    constexpr uint32_t n_expert = 8;
+    constexpr uint32_t expert_in_dim = 3072;
+    constexpr uint32_t expert_mid_dim = 1024;
+    constexpr uint32_t out_dim = 3072;
+    constexpr uint64_t q4_block_bytes = 144;
+    constexpr uint64_t q5_block_bytes = 176;
+    constexpr uint64_t gate_row_bytes =
+        (expert_in_dim / 256u) * q4_block_bytes;
+    constexpr uint64_t down_row_bytes =
+        (expert_mid_dim / 256u) * q5_block_bytes;
+    constexpr uint64_t gate_expert_bytes =
+        (uint64_t)expert_mid_dim * gate_row_bytes;
+    constexpr uint64_t down_expert_bytes =
+        (uint64_t)out_dim * down_row_bytes;
+    constexpr uint64_t gate_bytes =
+        (uint64_t)n_total_expert * gate_expert_bytes;
+    constexpr uint64_t down_bytes =
+        (uint64_t)n_total_expert * down_expert_bytes;
+    constexpr uint64_t up_offset = gate_bytes;
+    constexpr uint64_t down_offset = gate_bytes + gate_bytes;
+    constexpr uint64_t model_size = down_offset + down_bytes;
+
+    /* This is the exact Qwen split tensor geometry. Zero blocks make every
+     * product zero while still exercising the Q4 gate/Q5 down dispatcher. */
+    std::vector<uint8_t> model((size_t)model_size, 0u);
+    std::vector<float> x_host(expert_in_dim);
+    std::vector<int32_t> selected_host(n_expert);
+    std::vector<float> weights_host(n_expert, 1.0f / (float)n_expert);
+    for (uint32_t i = 0; i < expert_in_dim; i++) {
+        x_host[i] = 0.01f * (float)((i % 29u) - 14);
+    }
+    for (uint32_t i = 0; i < n_expert; i++) selected_host[i] = (int32_t)i;
+
+    ds4_gpu_set_quality(false);
+    ds4_gpu_set_ssd_streaming(false);
+    ds4_gpu_set_qwen35_model(true);
+    (void)setenv("DS4_CUDA_COPY_MODEL", "1", 1);
+    bool ok = ds4_gpu_set_model_map(model.data(), model.size()) != 0;
+    ds4_gpu_tensor *out = ds4_gpu_tensor_alloc((uint64_t)out_dim * sizeof(float));
+    ds4_gpu_tensor *gate = ds4_gpu_tensor_alloc(
+        (uint64_t)n_expert * expert_mid_dim * sizeof(float));
+    ds4_gpu_tensor *up = ds4_gpu_tensor_alloc(
+        (uint64_t)n_expert * expert_mid_dim * sizeof(float));
+    ds4_gpu_tensor *mid = ds4_gpu_tensor_alloc(
+        (uint64_t)n_expert * expert_mid_dim * sizeof(float));
+    ds4_gpu_tensor *down = ds4_gpu_tensor_alloc(
+        (uint64_t)n_expert * out_dim * sizeof(float));
+    ds4_gpu_tensor *x = ds4_gpu_tensor_alloc((uint64_t)expert_in_dim * sizeof(float));
+    ds4_gpu_tensor *selected = ds4_gpu_tensor_alloc(
+        (uint64_t)n_expert * sizeof(int32_t));
+    ds4_gpu_tensor *weights = ds4_gpu_tensor_alloc(
+        (uint64_t)n_expert * sizeof(float));
+    ok = ok && out && gate && up && mid && down && x && selected && weights;
+    ok = ok && ds4_gpu_tensor_write(x, 0, x_host.data(),
+                                    x_host.size() * sizeof(float));
+    ok = ok && ds4_gpu_tensor_write(selected, 0, selected_host.data(),
+                                    selected_host.size() * sizeof(int32_t));
+    ok = ok && ds4_gpu_tensor_write(weights, 0, weights_host.data(),
+                                    weights_host.size() * sizeof(float));
+    std::vector<float> output(out_dim);
+    if (ok) {
+        ok = ds4_gpu_tensor_fill_f32(out, 7.0f, out_dim) &&
+             ds4_gpu_routed_moe_one_tensor(
+                 out, gate, up, mid, down,
+                 model.data(), model.size(),
+                 0, up_offset, down_offset,
+                 12u, 13u,
+                 gate_expert_bytes, gate_row_bytes,
+                 down_expert_bytes, down_row_bytes,
+                 expert_in_dim, expert_mid_dim, out_dim,
+                 selected, weights, n_total_expert, n_expert,
+                 7.0f, x, NULL, 0u, true) &&
+             ds4_gpu_synchronize() &&
+             ds4_gpu_tensor_read(out, 0, output.data(),
+                                 output.size() * sizeof(float));
+    }
+    float worst = 0.0f;
+    for (float value : output) {
+        if (!std::isfinite(value)) ok = false;
+        worst = std::max(worst, std::fabs(value));
+    }
+    ok = ok && worst <= 1.0e-6f;
+    std::fprintf(stderr,
+                 "Qwen3.5 Q4_K gate/Q5_K down top-8 route: %s max_abs=%g\n",
+                 ok ? "PASS" : "FAIL", worst);
+
+    ds4_gpu_tensor_free(weights); ds4_gpu_tensor_free(selected); ds4_gpu_tensor_free(x);
+    ds4_gpu_tensor_free(down); ds4_gpu_tensor_free(mid); ds4_gpu_tensor_free(up);
+    ds4_gpu_tensor_free(gate); ds4_gpu_tensor_free(out);
+    return ok;
+}
+
 bool test_q4_top8_route() {
     constexpr uint32_t n_total_expert = 8;
     constexpr uint32_t n_expert = 8;
@@ -431,6 +632,8 @@ bool test_q4_top8_route() {
 int main() {
     if (!ds4_gpu_init()) return 1;
     const bool ok = test_gdn() && test_router() && test_q4_vec_parity() &&
+                    test_q5_moe_vec_parity() &&
+                    test_q4_q5_top8_route() &&
                     test_q4_top8_route();
     ds4_gpu_cleanup();
     return ok ? 0 : 1;
