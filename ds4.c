@@ -51361,6 +51361,7 @@ static bool qwen35_gpu_forward_token(ds4_qwen35_gpu_graph *g,
                                      bool ssd_streaming) {
     if (!g || !g->ready || !model || !weights || token < 0 ||
         pos >= g->ctx_size || !logits) return false;
+    const uint32_t full_attention_dim = DS4_N_HEAD * DS4_N_VALUE_DIM;
     bool ok = ds4_gpu_embed_token_quant_tensor(
         g->x, model->map, model->size, weights->token_embd->abs_offset,
         weights->token_embd->type, DS4_N_VOCAB, (uint32_t)token, DS4_N_EMBD) != 0;
@@ -51417,7 +51418,7 @@ static bool qwen35_gpu_forward_token(ds4_qwen35_gpu_graph *g,
                          il, pos, g->ctx_size, DS4_N_HEAD, DS4_N_HEAD_KV,
                          DS4_N_HEAD_DIM, DS4_N_ROT, DS4_ROPE_FREQ_BASE) != 0 &&
                      ds4_gpu_sigmoid_mul_tensor(g->attn, g->attn, gate,
-                                                DS4_N_EMBD) != 0;
+                                                full_attention_dim) != 0;
             }
             ds4_gpu_tensor_free(gate);
             ds4_gpu_tensor_free(q_raw);
