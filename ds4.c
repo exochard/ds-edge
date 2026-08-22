@@ -4339,6 +4339,22 @@ static uint32_t required_u32(const ds4_model *m, const char *key) {
     return v;
 }
 
+static uint32_t required_vocab_size(const ds4_model *m, const char *architecture_key) {
+    uint32_t value = 0;
+    if (model_get_u32(m, architecture_key, &value)) return value;
+
+    ds4_array_ref tokens;
+    if (model_get_array(m, "tokenizer.ggml.tokens", &tokens) &&
+        tokens.len > 0 && tokens.len <= UINT32_MAX) {
+        return (uint32_t)tokens.len;
+    }
+
+    fprintf(stderr,
+            "ds4: required vocabulary metadata is missing: %s or tokenizer.ggml.tokens\n",
+            architecture_key);
+    exit(1);
+}
+
 static uint64_t required_u64_compat(const ds4_model *m, const char *key) {
     uint64_t v = 0;
     if (!model_get_u64_compat(m, key, &v)) {
@@ -6270,7 +6286,7 @@ static void config_validate_qwen35moe_model(const ds4_model *m) {
     const uint32_t n_layer = required_u32(m, "qwen35moe.block_count");
     const uint64_t n_ctx = required_u64_compat(m, "qwen35moe.context_length");
     const uint32_t n_embd = required_u32(m, "qwen35moe.embedding_length");
-    const uint32_t n_vocab = required_u32(m, "qwen35moe.vocab_size");
+    const uint32_t n_vocab = required_vocab_size(m, "qwen35moe.vocab_size");
     const uint32_t n_head = required_u32(m, "qwen35moe.attention.head_count");
     const uint32_t n_head_kv = required_u32(m, "qwen35moe.attention.head_count_kv");
     const uint32_t n_head_dim = required_u32(m, "qwen35moe.attention.key_length");
@@ -6279,8 +6295,13 @@ static void config_validate_qwen35moe_model(const ds4_model *m) {
     const uint32_t n_expert = required_u32(m, "qwen35moe.expert_count");
     const uint32_t n_expert_used = required_u32(m, "qwen35moe.expert_used_count");
     const uint32_t n_ff_exp = required_u32(m, "qwen35moe.expert_feed_forward_length");
+    const uint32_t n_ff_shared =
+        required_u32(m, "qwen35moe.expert_shared_feed_forward_length");
     uint32_t n_expert_shared = 0;
-    model_get_u32(m, "qwen35moe.expert_shared_count", &n_expert_shared);
+    if (!model_get_u32(m, "qwen35moe.expert_shared_count", &n_expert_shared) &&
+        n_ff_shared % DS4_N_FF_DENSE == 0u) {
+        n_expert_shared = n_ff_shared / DS4_N_FF_DENSE;
+    }
 
     config_expect_u32("block_count", n_layer, DS4_N_LAYER);
     config_expect_u64("context_length", n_ctx, DS4_ROPE_ORIG_CTX);
@@ -6294,6 +6315,8 @@ static void config_validate_qwen35moe_model(const ds4_model *m) {
     config_expect_u32("expert_count", n_expert, DS4_N_EXPERT);
     config_expect_u32("expert_used_count", n_expert_used, DS4_N_EXPERT_USED);
     config_expect_u32("expert_feed_forward_length", n_ff_exp, DS4_N_FF_EXP);
+    config_expect_u32("expert_shared_feed_forward_length", n_ff_shared,
+                      DS4_N_FF_DENSE);
     config_expect_u32("expert_shared_count", n_expert_shared, DS4_N_EXPERT_SHARED);
 
     uint32_t nextn = 0;
@@ -6398,7 +6421,8 @@ static void weights_bind_qwen35moe_layer(ds4_layer_weights *l,
                                          const ds4_model *m,
                                          uint32_t il) {
     l->attn_norm = required_tensorf(m, "blk.%u.attn_norm.weight", il);
-    l->qwen35_attn_post_norm = required_tensorf(m, "blk.%u.attn_post_norm.weight", il);
+    l->qwen35_attn_post_norm =
+        required_tensorf(m, "blk.%u.post_attention_norm.weight", il);
     /* Qwen3.5 applies post_attention_layernorm immediately before the MoE;
      * unlike the older dense/GLM families, its GGUF has no ffn_norm tensor. */
     l->ffn_norm = NULL;
@@ -51315,6 +51339,12 @@ static bool qwen35_gpu_matmul(ds4_gpu_tensor *out,
                               const ds4_tensor *weight,
                               const ds4_gpu_tensor *x) {
     if (!out || !model || !weight || !x) return false;
+    if (weight->type == DS4_TENSOR_F32) {
+        const uint64_t out_dim = weight->ndim == 1u ? 1u : weight->dim[1];
+        return ds4_gpu_matmul_f32_tensor(
+            out, model->map, model->size, weight->abs_offset,
+            weight->dim[0], out_dim, x, 1) != 0;
+    }
     if (weight->type == 12u &&
         getenv("DS4_CUDA_QWEN35_DISABLE_Q4_MMVQ") == NULL) {
         const int vec_rc = ds4_gpu_matmul_quant_decode_vec_tensor(
@@ -51362,16 +51392,20 @@ static bool qwen35_gpu_forward_token(ds4_qwen35_gpu_graph *g,
     if (!g || !g->ready || !model || !weights || token < 0 ||
         pos >= g->ctx_size || !logits) return false;
     const uint32_t full_attention_dim = DS4_N_HEAD * DS4_N_VALUE_DIM;
+    const char *stage = "token embedding";
     bool ok = ds4_gpu_embed_token_quant_tensor(
         g->x, model->map, model->size, weights->token_embd->abs_offset,
         weights->token_embd->type, DS4_N_VOCAB, (uint32_t)token, DS4_N_EMBD) != 0;
+    if (!ok) fprintf(stderr, "ds4: Qwen3.5 failed at %s\n", stage);
     const uint32_t normal_layers = DS4_N_LAYER - DS4_N_NEXTN_PREDICT;
     for (uint32_t il = 0; ok && il < normal_layers; il++) {
         const ds4_layer_weights *l = &weights->layer[il];
+        if (ok) stage = "attention norm";
         ok = ds4_gpu_rms_norm_weight_tensor(g->norm, g->x, model->map, model->size,
                                             l->attn_norm->abs_offset, DS4_N_EMBD,
                                             DS4_RMS_EPS) != 0;
         if (ok && qwen35_layer_is_linear(il)) {
+            if (ok) stage = "linear-attention projections";
             ok = qwen35_gpu_matmul_pair(
                      g->qkv, g->z, model,
                      l->qwen35_attn_qkv, l->qwen35_attn_gate, g->norm) &&
@@ -51379,6 +51413,7 @@ static bool qwen35_gpu_forward_token(ds4_qwen35_gpu_graph *g,
                      g->beta, g->alpha, model,
                      l->qwen35_ssm_beta, l->qwen35_ssm_alpha, g->norm);
             if (ok) {
+                if (ok) stage = "Gated DeltaNet update";
                 ok = ds4_gpu_qwen35_gdn_decode_tensor(
                     g->gdn_out, g->conv_state[il], g->ssm_state[il],
                     g->qkv, g->z, g->beta, g->alpha,
@@ -51391,8 +51426,10 @@ static bool qwen35_gpu_forward_token(ds4_qwen35_gpu_graph *g,
                     DS4_SHAPE_QWEN35_122B_A10B.qwen35_conv_kernel,
                     DS4_RMS_EPS) != 0;
             }
+            if (ok) stage = "linear-attention output";
             ok = ok && qwen35_gpu_matmul(g->next, model, l->qwen35_ssm_out, g->gdn_out);
         } else if (ok) {
+            if (ok) stage = "full-attention projections";
             ok = qwen35_gpu_matmul_pair(
                      g->q_gate, g->k, model,
                      l->attn_q_a, l->attn_kv, g->norm) &&
@@ -51403,32 +51440,42 @@ static bool qwen35_gpu_forward_token(ds4_qwen35_gpu_graph *g,
                 const uint64_t q_bytes = (uint64_t)DS4_N_HEAD * DS4_N_HEAD_DIM * sizeof(float);
                 q_raw = ds4_gpu_tensor_view(g->q_gate, 0, q_bytes);
                 gate = ds4_gpu_tensor_view(g->q_gate, q_bytes, q_bytes);
-                ok = q_raw && gate &&
-                     ds4_gpu_rms_norm_weight_rows_tensor(
-                         g->q, q_raw, model->map, model->size,
-                         l->attn_q_a_norm->abs_offset, DS4_N_HEAD_DIM,
-                         DS4_N_HEAD, DS4_RMS_EPS) != 0 &&
-                     ds4_gpu_rms_norm_weight_rows_tensor(
-                         g->k, g->k, model->map, model->size,
-                         l->attn_kv_a_norm->abs_offset, DS4_N_HEAD_DIM,
-                         DS4_N_HEAD_KV, DS4_RMS_EPS) != 0 &&
-                     ds4_gpu_llama_attention_tensor(
-                         g->attn, g->q, g->k, g->v, g->key_cache[il],
-                         g->value_cache[il], g->scores, g->rope_freqs,
-                         il, pos, g->ctx_size, DS4_N_HEAD, DS4_N_HEAD_KV,
-                         DS4_N_HEAD_DIM, DS4_N_ROT, DS4_ROPE_FREQ_BASE) != 0 &&
-                     ds4_gpu_sigmoid_mul_tensor(g->attn, g->attn, gate,
-                                                full_attention_dim) != 0;
+                stage = "full-attention views";
+                ok = q_raw && gate;
+                if (ok) stage = "full-attention Q norm";
+                ok = ok && ds4_gpu_rms_norm_weight_rows_tensor(
+                    g->q, q_raw, model->map, model->size,
+                    l->attn_q_a_norm->abs_offset, DS4_N_HEAD_DIM,
+                    DS4_N_HEAD, DS4_RMS_EPS) != 0;
+                if (ok) stage = "full-attention K norm";
+                ok = ok && ds4_gpu_rms_norm_weight_rows_tensor(
+                    g->k, g->k, model->map, model->size,
+                    l->attn_kv_a_norm->abs_offset, DS4_N_HEAD_DIM,
+                    DS4_N_HEAD_KV, DS4_RMS_EPS) != 0;
+                if (ok) stage = "full-attention core";
+                ok = ok && ds4_gpu_llama_attention_tensor(
+                    g->attn, g->q, g->k, g->v, g->key_cache[il],
+                    g->value_cache[il], g->scores, g->rope_freqs,
+                    0u, pos, g->ctx_size, DS4_N_HEAD, DS4_N_HEAD_KV,
+                    DS4_N_HEAD_DIM, DS4_N_ROT, DS4_ROPE_FREQ_BASE) != 0;
+                if (ok) stage = "full-attention gate";
+                ok = ok && ds4_gpu_sigmoid_mul_tensor(
+                    g->attn, g->attn, gate, full_attention_dim) != 0;
             }
             ds4_gpu_tensor_free(gate);
             ds4_gpu_tensor_free(q_raw);
+            if (ok) stage = "full-attention output";
             ok = ok && qwen35_gpu_matmul(g->next, model, l->attn_output, g->attn);
         }
+        if (ok) stage = "attention residual";
         ok = ok && ds4_gpu_add_tensor(g->x, g->x, g->next, DS4_N_EMBD) != 0;
+        if (ok) stage = "post-attention norm";
         ok = ok && ds4_gpu_rms_norm_weight_tensor(
             g->norm, g->x, model->map, model->size,
             l->qwen35_attn_post_norm->abs_offset, DS4_N_EMBD, DS4_RMS_EPS) != 0;
+        if (ok) stage = "router projection";
         ok = ok && qwen35_gpu_matmul(g->router, model, l->ffn_gate_inp, g->norm);
+        if (ok) stage = "router selection";
         ok = ok && ds4_gpu_qwen35_router_select_tensor(
             g->selected, g->router_weights, g->router,
             DS4_N_EXPERT, DS4_N_EXPERT_USED) != 0;
@@ -51467,6 +51514,7 @@ static bool qwen35_gpu_forward_token(ds4_qwen35_gpu_graph *g,
         }
 
         if (ok && ssd_streaming) {
+            if (ok) stage = "selected-expert prefetch";
             const ds4_gpu_stream_expert_table table = {
                 .model_map = model->map,
                 .model_size = model->size,
@@ -51483,6 +51531,7 @@ static bool qwen35_gpu_forward_token(ds4_qwen35_gpu_graph *g,
         }
 
         if (ok) {
+            if (ok) stage = "routed experts";
             ok = ds4_gpu_routed_moe_one_tensor(
                 g->moe, g->gate, g->up, g->mid, g->down,
                 model->map, model->size,
@@ -51496,20 +51545,30 @@ static bool qwen35_gpu_forward_token(ds4_qwen35_gpu_graph *g,
                 DS4_N_EXPERT, DS4_N_EXPERT_USED, 0.0f, g->norm,
                 NULL, il, false) != 0;
         }
+        if (ok) stage = "shared-expert gate";
         ok = ok && qwen35_gpu_matmul(g->shared_gate, model,
                                      l->ffn_gate_inp_shexp, g->norm);
+        if (ok) stage = "shared-expert gate/up";
         ok = ok && qwen35_gpu_matmul_pair(
             g->gate, g->up, model,
             l->ffn_gate_shexp, l->ffn_up_shexp, g->norm);
+        if (ok) stage = "shared-expert SwiGLU";
         ok = ok && ds4_gpu_swiglu_tensor(g->mid, g->gate, g->up,
                                           DS4_N_FF_DENSE, 0.0f, 1.0f) != 0;
+        if (ok) stage = "shared-expert down";
         ok = ok && qwen35_gpu_matmul(g->shared_next, model,
                                      l->ffn_down_shexp, g->mid);
+        if (ok) stage = "shared-expert scale";
         ok = ok && ds4_gpu_sigmoid_scale_tensor(
             g->shared_next, g->shared_next, g->shared_gate, DS4_N_EMBD) != 0;
+        if (ok) stage = "expert combine";
         ok = ok && ds4_gpu_add_tensor(g->next, g->moe, g->shared_next,
                                       DS4_N_EMBD) != 0;
+        if (ok) stage = "MoE residual";
         ok = ok && ds4_gpu_add_tensor(g->x, g->x, g->next, DS4_N_EMBD) != 0;
+        if (!ok) {
+            fprintf(stderr, "ds4: Qwen3.5 layer %u failed at %s\n", il, stage);
+        }
     }
     ok = ok && ds4_gpu_rms_norm_weight_tensor(
         g->norm, g->x, model->map, model->size,

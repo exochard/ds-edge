@@ -27733,9 +27733,13 @@ static int routed_moe_launch(
     const int qwen_q4q5_path =
         gate_type == 12u && down_type == 13u &&
         n_tokens == 1u && n_expert == 8u;
+    const int qwen_q4q6_path =
+        gate_type == 12u && down_type == 14u &&
+        n_tokens == 1u && n_expert == 8u;
     const int iq2_path = (gate_type == 16u && down_type == 10u);
     const int mxfp4_path = (gate_type == 39u && down_type == 39u);
-    if (!q4k_path && !qwen_q4q5_path && !iq2_path && !mxfp4_path) return 0;
+    if (!q4k_path && !qwen_q4q5_path && !qwen_q4q6_path &&
+        !iq2_path && !mxfp4_path) return 0;
 
     /* The aligned artifacts replace the raw expert tensors on integrated
      * CUDA systems.  Route both prefill and decode before resolving a raw
@@ -28201,7 +28205,8 @@ static int routed_moe_launch(
             if (prof_ev[0]) (void)cudaEventRecord(prof_ev[0], 0);
         }
         const uint32_t pair_count = n_tokens * n_expert;
-        const uint32_t q4_decode_gate_path = q4k_path || qwen_q4q5_path;
+        const uint32_t q4_decode_gate_path =
+            q4k_path || qwen_q4q5_path || qwen_q4q6_path;
         const uint32_t use_q4_sorted_pairs =
             q4k_path && n_tokens > 1u &&
             (owned_filtered ||
@@ -28381,12 +28386,10 @@ static int routed_moe_launch(
         dim3 xq_grid(xq_blocks, n_tokens, 1);
         q8_K_quantize_kernel<<<xq_grid, 256, 0, cuda_decode_stream()>>>(xq, (const float *)x->ptr, expert_in_dim, n_tokens);
         ok = cuda_ok(cudaGetLastError(), "routed_moe x quantize launch");
-        if (ok && qwen_q4q5_path) {
-            /* This is the exact split layout shipped by the Qwen UD-Q4_K_M
-             * artifact: Q4_K gate/up, Q5_K down, top-8 decode. The generic
-             * legacy path only understands matching gate/down types, so keep
-             * this bridge explicit until a fused Q5_K/Q8_K kernel replaces
-             * the MMQ staging path. */
+        if (ok && (qwen_q4q5_path || qwen_q4q6_path)) {
+            /* The UD-Q4_K_M artifact uses Q4_K gate/up with Q5_K down in most
+             * layers and a protected Q6_K down projection in layer 46. Keep
+             * both mixed-precision paths explicit and preserve their bytes. */
             dim3 qgrid(
                 (expert_mid_dim + MOE_DECODE_ROWS_PER_BLOCK - 1u) /
                     MOE_DECODE_ROWS_PER_BLOCK,
@@ -28410,9 +28413,9 @@ static int routed_moe_launch(
                 /*write_aux=*/0u,
                 clamp);
             ok = cuda_ok(cudaGetLastError(),
-                         "qwen q4/q5 gate-up launch");
+                         "qwen mixed Q4 gate-up launch");
             if (ok) {
-                const bool use_q5_direct =
+                const bool use_q5_direct = qwen_q4q5_path &&
                     getenv("DS4_CUDA_QWEN35_DISABLE_Q5_DIRECT") == NULL;
                 if (use_q5_direct) {
                     dim3 midq_grid(midq_blocks, n_expert, 1);
@@ -28440,7 +28443,17 @@ static int routed_moe_launch(
                                      "qwen q4/q5 direct down launch");
                     }
                 } else {
-                    const int rc = ds4_mmq_q5_K_moe(
+                    const int rc = qwen_q4q5_path ? ds4_mmq_q5_K_moe(
+                        down_w,
+                        (const float *)mid->ptr,
+                        (const int32_t *)selected->ptr,
+                        (float *)down->ptr,
+                        (int)out_dim,
+                        (int)expert_mid_dim,
+                        /*n_tokens=*/1,
+                        (int)kernel_n_total_expert,
+                        /*n_expert_used=*/(int)n_expert,
+                        cuda_decode_stream()) : ds4_mmq_q6_K_moe(
                         down_w,
                         (const float *)mid->ptr,
                         (const int32_t *)selected->ptr,
@@ -28454,7 +28467,7 @@ static int routed_moe_launch(
                     ok = rc == 0;
                     if (!ok) {
                         fprintf(stderr,
-                                "ds4: Qwen Q4_K/Q5_K down MMQ failed rc=%d "
+                                "ds4: Qwen mixed Q4_K down MMQ failed rc=%d "
                                 "(layer=%u)\n",
                                 rc, layer_index);
                     }
@@ -28467,7 +28480,7 @@ static int routed_moe_launch(
                         (const float *)down->ptr,
                         out_dim);
                     ok = cuda_ok(cudaGetLastError(),
-                                 "qwen q4/q5 MMQ down sum launch");
+                                 "qwen mixed Q4 MMQ down sum launch");
                 }
             }
             if (ok && use_stream_selected_cache &&
@@ -36041,18 +36054,17 @@ extern "C" int ds4_gpu_qwen35_gdn_decode_tensor(
     return cuda_ok(cudaGetLastError(), "qwen35 GDN update launch");
 }
 
-__global__ static void qwen35_router_select_kernel(
+__global__ static void qwen35_router_select_scalar_kernel(
         int32_t *selected, float *weights, const float *logits,
         uint32_t n_expert, uint32_t n_expert_used) {
     if (blockIdx.x != 0u || threadIdx.x != 0u) return;
     float max_logit = -1.0e30f;
     for (uint32_t i = 0; i < n_expert; i++) max_logit = fmaxf(max_logit, logits[i]);
-    float total = 0.0f;
     float probs[256];
     for (uint32_t i = 0; i < n_expert; i++) {
         probs[i] = expf(logits[i] - max_logit);
-        total += probs[i];
     }
+    float selected_total = 0.0f;
     for (uint32_t k = 0; k < n_expert_used; k++) {
         int best = -1;
         float best_value = -1.0f;
@@ -36065,7 +36077,66 @@ __global__ static void qwen35_router_select_kernel(
             }
         }
         selected[k] = best;
-        weights[k] = best >= 0 ? probs[best] / total : 0.0f;
+        weights[k] = best >= 0 ? probs[best] : 0.0f;
+        selected_total += weights[k];
+    }
+    selected_total = fmaxf(selected_total, 6.103515625e-5f);
+    for (uint32_t k = 0; k < n_expert_used; k++) weights[k] /= selected_total;
+}
+
+__global__ static void qwen35_router_select_warp_kernel(
+        int32_t *selected, float *weights, const float *logits,
+        uint32_t n_expert, uint32_t n_expert_used) {
+    const uint32_t lane = threadIdx.x;
+    float local_score[8];
+    #pragma unroll
+    for (uint32_t j = 0; j < 8u; j++) {
+        const uint32_t expert = lane + j * 32u;
+        local_score[j] = expert < n_expert ? logits[expert] : -INFINITY;
+    }
+
+    float out_score[8] = {};
+    uint32_t out_idx[8] = {};
+    for (uint32_t k = 0; k < n_expert_used; k++) {
+        float best_score = -INFINITY;
+        uint32_t best_idx = UINT32_MAX;
+        #pragma unroll
+        for (uint32_t j = 0; j < 8u; j++) {
+            const uint32_t expert = lane + j * 32u;
+            if (router_score_better(local_score[j], expert, best_score, best_idx)) {
+                best_score = local_score[j];
+                best_idx = expert;
+            }
+        }
+        #pragma unroll
+        for (uint32_t mask = 16u; mask > 0u; mask >>= 1u) {
+            const float other_score = __shfl_xor_sync(0xffffffffu, best_score, mask);
+            const uint32_t other_idx = __shfl_xor_sync(0xffffffffu, best_idx, mask);
+            if (router_score_better(other_score, other_idx, best_score, best_idx)) {
+                best_score = other_score;
+                best_idx = other_idx;
+            }
+        }
+        #pragma unroll
+        for (uint32_t j = 0; j < 8u; j++) {
+            const uint32_t expert = lane + j * 32u;
+            if (expert == best_idx) local_score[j] = -INFINITY;
+        }
+        if (lane == 0u) {
+            out_score[k] = best_score;
+            out_idx[k] = best_idx;
+        }
+    }
+
+    if (lane == 0u) {
+        float selected_total = 0.0f;
+        for (uint32_t k = 0; k < n_expert_used; k++) {
+            selected[k] = (int32_t)out_idx[k];
+            weights[k] = expf(out_score[k] - out_score[0]);
+            selected_total += weights[k];
+        }
+        selected_total = fmaxf(selected_total, 6.103515625e-5f);
+        for (uint32_t k = 0; k < n_expert_used; k++) weights[k] /= selected_total;
     }
 }
 
@@ -36080,9 +36151,16 @@ extern "C" int ds4_gpu_qwen35_router_select_tensor(
         selected->bytes < (uint64_t)n_expert_used * sizeof(int32_t) ||
         weights->bytes < (uint64_t)n_expert_used * sizeof(float) ||
         logits->bytes < (uint64_t)n_expert * sizeof(float)) return 0;
-    qwen35_router_select_kernel<<<1, 1, 0, cuda_decode_stream()>>>(
-        (int32_t *)selected->ptr, (float *)weights->ptr, (const float *)logits->ptr,
-        n_expert, n_expert_used);
+    if (n_expert_used <= 8u &&
+        !cuda_env_flag_enabled("DS4_CUDA_QWEN35_DISABLE_WARP_ROUTER", 0)) {
+        qwen35_router_select_warp_kernel<<<1, 32, 0, cuda_decode_stream()>>>(
+            (int32_t *)selected->ptr, (float *)weights->ptr,
+            (const float *)logits->ptr, n_expert, n_expert_used);
+    } else {
+        qwen35_router_select_scalar_kernel<<<1, 1, 0, cuda_decode_stream()>>>(
+            (int32_t *)selected->ptr, (float *)weights->ptr,
+            (const float *)logits->ptr, n_expert, n_expert_used);
+    }
     return cuda_ok(cudaGetLastError(), "qwen35 router select launch");
 }
 

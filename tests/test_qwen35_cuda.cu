@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <cstdio>
@@ -204,26 +205,87 @@ bool test_gdn() {
 }
 
 bool test_router() {
-    constexpr uint32_t n_expert = 8;
-    constexpr uint32_t n_used = 4;
-    const float logits_host[n_expert] = {0.0f, 3.0f, -1.0f, 2.0f, 3.0f, 0.5f, 1.0f, 2.5f};
+    constexpr uint32_t n_expert = 256;
+    constexpr uint32_t n_used = 8;
+    std::vector<float> logits_host(n_expert);
+    for (uint32_t i = 0; i < n_expert; i++) {
+        logits_host[i] = 0.03125f * (float)((i * 73u) % 97u) - 1.25f;
+    }
+    logits_host[17] = 8.0f;
+    logits_host[23] = 8.0f;
+    logits_host[211] = 7.5f;
     ds4_gpu_tensor *logits = ds4_gpu_tensor_alloc(n_expert * sizeof(float));
     ds4_gpu_tensor *selected = ds4_gpu_tensor_alloc(n_used * sizeof(int32_t));
     ds4_gpu_tensor *weights = ds4_gpu_tensor_alloc(n_used * sizeof(float));
     if (!logits || !selected || !weights) return false;
-    bool ok = ds4_gpu_tensor_write(logits, 0, logits_host, sizeof(logits_host)) &&
-              ds4_gpu_qwen35_router_select_tensor(selected, weights, logits,
-                                                  n_expert, n_used) &&
-              ds4_gpu_synchronize();
-    int32_t got_selected[n_used] = {};
-    float got_weights[n_used] = {};
-    ok = ok && ds4_gpu_tensor_read(selected, 0, got_selected, sizeof(got_selected)) &&
-         ds4_gpu_tensor_read(weights, 0, got_weights, sizeof(got_weights));
-    const int32_t expected_selected[n_used] = {1, 4, 7, 3};
-    for (uint32_t i = 0; ok && i < n_used; i++) {
-        if (got_selected[i] != expected_selected[i] || !std::isfinite(got_weights[i])) ok = false;
+    bool ok = ds4_gpu_tensor_write(logits, 0, logits_host.data(),
+                                   logits_host.size() * sizeof(float));
+    std::vector<uint32_t> order(n_expert);
+    for (uint32_t i = 0; i < n_expert; i++) order[i] = i;
+    std::stable_sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) {
+        return logits_host[a] > logits_host[b];
+    });
+    float expected_weights[n_used] = {};
+    float expected_sum = 0.0f;
+    for (uint32_t k = 0; k < n_used; k++) {
+        expected_weights[k] = std::exp(logits_host[order[k]] - logits_host[order[0]]);
+        expected_sum += expected_weights[k];
     }
-    std::fprintf(stderr, "Qwen3.5 router top-%u: %s\n", n_used, ok ? "PASS" : "FAIL");
+    for (float &weight : expected_weights) weight /= expected_sum;
+
+    int32_t scalar_selected[n_used] = {};
+    float scalar_weights[n_used] = {};
+    int32_t warp_selected[n_used] = {};
+    float warp_weights[n_used] = {};
+    auto run = [&](bool scalar, int32_t *got_selected, float *got_weights) {
+        if (scalar) (void)setenv("DS4_CUDA_QWEN35_DISABLE_WARP_ROUTER", "1", 1);
+        else (void)unsetenv("DS4_CUDA_QWEN35_DISABLE_WARP_ROUTER");
+        return ds4_gpu_qwen35_router_select_tensor(selected, weights, logits,
+                                                   n_expert, n_used) &&
+               ds4_gpu_synchronize() &&
+               ds4_gpu_tensor_read(selected, 0, got_selected,
+                                   n_used * sizeof(int32_t)) &&
+               ds4_gpu_tensor_read(weights, 0, got_weights,
+                                   n_used * sizeof(float));
+    };
+    ok = ok && run(true, scalar_selected, scalar_weights) &&
+         run(false, warp_selected, warp_weights);
+    for (uint32_t k = 0; ok && k < n_used; k++) {
+        if (scalar_selected[k] != (int32_t)order[k] ||
+            warp_selected[k] != (int32_t)order[k] ||
+            std::fabs(scalar_weights[k] - expected_weights[k]) > 1.0e-6f ||
+            std::fabs(warp_weights[k] - expected_weights[k]) > 1.0e-6f) {
+            ok = false;
+        }
+    }
+
+    constexpr uint32_t iterations = 50000;
+    auto benchmark = [&](bool scalar) {
+        if (scalar) (void)setenv("DS4_CUDA_QWEN35_DISABLE_WARP_ROUTER", "1", 1);
+        else (void)unsetenv("DS4_CUDA_QWEN35_DISABLE_WARP_ROUTER");
+        for (uint32_t i = 0; i < 100u; i++) {
+            ok = ok && ds4_gpu_qwen35_router_select_tensor(
+                           selected, weights, logits, n_expert, n_used);
+        }
+        ok = ok && ds4_gpu_synchronize();
+        const auto start = std::chrono::steady_clock::now();
+        for (uint32_t i = 0; i < iterations; i++) {
+            ok = ok && ds4_gpu_qwen35_router_select_tensor(
+                           selected, weights, logits, n_expert, n_used);
+        }
+        ok = ok && ds4_gpu_synchronize();
+        const auto end = std::chrono::steady_clock::now();
+        return std::chrono::duration<double, std::micro>(end - start).count() /
+               (double)iterations;
+    };
+    const double scalar_us = benchmark(true);
+    const double warp_us = benchmark(false);
+    (void)unsetenv("DS4_CUDA_QWEN35_DISABLE_WARP_ROUTER");
+    ok = ok && warp_us < scalar_us;
+    std::fprintf(stderr,
+                 "Qwen3.5 router top-%u: %s scalar=%.3f us warp=%.3f us speedup=%.2fx\n",
+                 n_used, ok ? "PASS" : "FAIL", scalar_us, warp_us,
+                 scalar_us / warp_us);
     ds4_gpu_tensor_free(weights); ds4_gpu_tensor_free(selected); ds4_gpu_tensor_free(logits);
     return ok;
 }
@@ -486,6 +548,77 @@ bool test_q5_moe_vec_parity() {
     ds4_gpu_tensor_free(vec);
     ds4_gpu_tensor_free(ids);
     ds4_gpu_tensor_free(x);
+    return ok;
+}
+
+bool test_q6_moe_vec_parity() {
+    constexpr int rows = 257;
+    constexpr int cols = 512;
+    constexpr int n_expert = 8;
+    constexpr size_t block_bytes = 210;
+    const size_t blocks_per_row = (size_t)cols / 256u;
+    const size_t expert_bytes = (size_t)rows * blocks_per_row * block_bytes;
+    std::vector<uint8_t> weights((size_t)n_expert * expert_bytes, 0u);
+    for (size_t block = 0; block < weights.size() / block_bytes; block++) {
+        uint8_t *p = weights.data() + block * block_bytes;
+        for (size_t i = 0; i < 192; i++) p[i] = (uint8_t)(17u * i + 3u * block);
+        for (size_t i = 192; i < 208; i++) p[i] = (uint8_t)(1u + (i + block) % 11u);
+        p[208] = 0x00; p[209] = 0x3c; /* Q6_K super-block scale = 1. */
+    }
+    std::vector<float> x_host((size_t)n_expert * cols);
+    for (size_t i = 0; i < x_host.size(); i++) {
+        x_host[i] = 0.009f * (float)((int)((i * 7u) % 43u) - 21);
+    }
+    std::vector<int32_t> ids_host(n_expert);
+    for (int i = 0; i < n_expert; i++) ids_host[i] = i;
+
+    void *d_weights = nullptr;
+    ds4_gpu_tensor *x = ds4_gpu_tensor_alloc((uint64_t)x_host.size() * sizeof(float));
+    ds4_gpu_tensor *ids = ds4_gpu_tensor_alloc((uint64_t)n_expert * sizeof(int32_t));
+    ds4_gpu_tensor *moe = ds4_gpu_tensor_alloc((uint64_t)n_expert * rows * sizeof(float));
+    ds4_gpu_tensor *dense = ds4_gpu_tensor_alloc((uint64_t)n_expert * rows * sizeof(float));
+    bool ok = x && ids && moe && dense &&
+              cudaMalloc(&d_weights, weights.size()) == cudaSuccess &&
+              cudaMemcpy(d_weights, weights.data(), weights.size(),
+                         cudaMemcpyHostToDevice) == cudaSuccess &&
+              ds4_gpu_tensor_write(x, 0, x_host.data(), x_host.size() * sizeof(float)) &&
+              ds4_gpu_tensor_write(ids, 0, ids_host.data(), ids_host.size() * sizeof(int32_t));
+    if (ok) {
+        for (int token = 0; token < n_expert; token++) {
+            ok = ok && ds4_mmq_q6_K_dense(
+                (const uint8_t *)d_weights + (size_t)token * expert_bytes,
+                (const float *)ds4_gpu_tensor_contents(x) + (size_t)token * cols,
+                (float *)ds4_gpu_tensor_contents(dense) + (size_t)token * rows,
+                rows, 1, cols, 0) == 0;
+        }
+        ok = ok && ds4_mmq_q6_K_moe(
+            d_weights, (const float *)ds4_gpu_tensor_contents(x),
+            (const int32_t *)ds4_gpu_tensor_contents(ids),
+            (float *)ds4_gpu_tensor_contents(moe), rows, cols,
+            n_expert, n_expert, 1, 0) == 0 &&
+            cudaDeviceSynchronize() == cudaSuccess;
+    }
+    std::vector<float> got((size_t)n_expert * rows);
+    std::vector<float> expected((size_t)n_expert * rows);
+    ok = ok && ds4_gpu_tensor_read(moe, 0, got.data(), got.size() * sizeof(float)) &&
+         ds4_gpu_tensor_read(dense, 0, expected.data(), expected.size() * sizeof(float));
+    float worst = 0.0f;
+    float peak = 0.0f;
+    size_t outliers = 0;
+    for (size_t i = 0; ok && i < got.size(); i++) {
+        const float diff = std::fabs(got[i] - expected[i]);
+        peak = std::max(peak, std::fabs(expected[i]));
+        if (!std::isfinite(got[i]) || !std::isfinite(expected[i])) ok = false;
+        if (diff > 2.0e-4f + 2.0e-4f * std::fabs(expected[i])) outliers++;
+        worst = std::max(worst, diff);
+    }
+    ok = ok && peak > 1.0e-6f && outliers == 0;
+    std::fprintf(stderr,
+                 "Qwen3.5 Q6_K MMQ MoE bounded parity: %s max_abs=%g peak=%g outliers=%zu\n",
+                 ok ? "PASS" : "FAIL", worst, peak, outliers);
+    if (d_weights) cudaFree(d_weights);
+    ds4_gpu_tensor_free(dense); ds4_gpu_tensor_free(moe);
+    ds4_gpu_tensor_free(ids); ds4_gpu_tensor_free(x);
     return ok;
 }
 
@@ -761,7 +894,7 @@ int main() {
     if (!ds4_gpu_init()) return 1;
     const bool ok = test_gdn() && test_router() && test_q4_vec_parity() &&
                     test_q8_pair_parity() &&
-                    test_q5_moe_vec_parity() &&
+                    test_q5_moe_vec_parity() && test_q6_moe_vec_parity() &&
                     test_q4_q5_top8_route() &&
                     test_q4_top8_route();
     ds4_gpu_cleanup();
