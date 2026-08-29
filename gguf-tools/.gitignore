@@ -1,4 +1,5 @@
 deepseek4-quantize
+deepseek4-pack-experts
 gguf-requantize-dense
 quality-testing/score_official
 quality-testing/score_llama

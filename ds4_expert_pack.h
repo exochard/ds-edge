@@ -86,11 +86,16 @@ const ds4_expert_pack_entry *ds4_expert_pack_lookup(
         const ds4_expert_pack *pack, uint32_t layer, uint32_t expert);
 
 /* Destination and record length must satisfy the artifact alignment. The
- * complete aligned record is read once and its unpadded CRC32C is checked. */
+ * complete aligned record is read once. A nonzero verify checks the unpadded
+ * payload against the stored CRC32C, which costs 0.45 ms per 6.49 MB record
+ * on a Zen 5 core and belongs off the streaming path: the build already
+ * verified every record against the source, and the plain GGUF read this
+ * replaces checks nothing at all. */
 int ds4_expert_pack_read_record(const ds4_expert_pack *pack,
                                 const ds4_expert_pack_entry *entry,
                                 void *destination,
                                 uint64_t destination_bytes,
+                                int verify,
                                 char *error,
                                 size_t error_size);
 

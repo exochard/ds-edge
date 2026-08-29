@@ -263,7 +263,7 @@ int main(void) {
     if (!entry || posix_memalign(&record, DS4_EXPERT_PACK_ALIGNMENT,
                                  (size_t)entry->record_bytes) != 0 ||
         !ds4_expert_pack_read_record(&pack, entry, record,
-                                     entry->record_bytes,
+                                     entry->record_bytes, 1,
                                      error, sizeof(error))) {
         free(record);
         ds4_expert_pack_close(&pack);
@@ -316,6 +316,39 @@ int main(void) {
         result = fail("restored artifact did not verify", error);
         goto cleanup;
     }
+
+    /* The per-read CRC is a diagnostic, so a corrupt payload must be rejected
+     * when it is asked for and served when it is not. */
+    if (!flip_byte(pack_path, record_offset, &saved)) {
+        result = fail("record byte flip failed", NULL);
+        goto cleanup;
+    }
+    if (ds4_expert_pack_open(&pack, source, pack_path, error, sizeof(error))) {
+        void *probe = NULL;
+        const ds4_expert_pack_entry *probe_entry =
+                ds4_expert_pack_lookup(&pack, 2, 1);
+        if (!probe_entry ||
+            posix_memalign(&probe, DS4_EXPERT_PACK_ALIGNMENT,
+                           (size_t)probe_entry->record_bytes) != 0) {
+            result = fail("probe allocation failed", NULL);
+        } else if (ds4_expert_pack_read_record(&pack, probe_entry, probe,
+                                               probe_entry->record_bytes, 1,
+                                               error, sizeof(error))) {
+            result = fail("verified read accepted a corrupt record", NULL);
+        } else if (!ds4_expert_pack_read_record(&pack, probe_entry, probe,
+                                                probe_entry->record_bytes, 0,
+                                                error, sizeof(error))) {
+            result = fail("unverified read rejected a readable record", error);
+        }
+        free(probe);
+        ds4_expert_pack_close(&pack);
+    } else {
+        result = fail("open rejected a payload-only corruption", error);
+    }
+    if (!restore_byte(pack_path, record_offset, saved)) {
+        result = fail("record byte restore failed", NULL);
+    }
+    if (result) goto cleanup;
     if (!flip_byte(pack_path, DS4_EXPERT_PACK_ALIGNMENT, &saved) ||
         ds4_expert_pack_verify(source, pack_path, NULL,
                                error, sizeof(error)) ||

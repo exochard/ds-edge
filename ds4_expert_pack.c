@@ -1619,6 +1619,7 @@ int ds4_expert_pack_read_record(const ds4_expert_pack *pack,
                                 const ds4_expert_pack_entry *entry,
                                 void *destination,
                                 uint64_t destination_bytes,
+                                int verify,
                                 char *error,
                                 size_t error_size) {
     if (!pack || pack->direct_fd < 0 || !entry || !destination ||
@@ -1636,13 +1637,15 @@ int ds4_expert_pack_read_record(const ds4_expert_pack *pack,
                   strerror(errno));
         return 0;
     }
-    uint32_t crc = ds4_expert_pack_crc32c(destination,
-                                           (size_t)entry->payload_bytes);
+    if (verify) {
+        uint32_t crc = ds4_expert_pack_crc32c(destination,
+                                              (size_t)entry->payload_bytes);
         if (crc != entry->payload_crc32c) {
-        set_error(error, error_size,
-                  "expert-pack CRC32C mismatch at layer %u expert %u",
-                  entry->layer, entry->expert);
-        return 0;
+            set_error(error, error_size,
+                      "expert-pack CRC32C mismatch at layer %u expert %u",
+                      entry->layer, entry->expert);
+            return 0;
+        }
     }
     return 1;
 }

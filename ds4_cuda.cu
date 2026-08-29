@@ -478,6 +478,22 @@ static int cuda_expert_pack_active(void) {
            g_expert_pack.direct_fd >= 0 && g_expert_pack.entries != NULL;
 }
 
+/* Re-checking the record CRC on every fill costs 0.45 ms per 6.49 MB on a
+ * Zen 5 core, which lands on the streaming critical path and cost 21% of
+ * decode when the sidecar was first measured: 6.05 t/s against 7.66 with the
+ * sidecar off, at ctx 8192 on 2026-08-29. The artifact is verified against
+ * the source when it is built and again by --verify-only, and the plain GGUF
+ * read this replaces verifies nothing, so the per-fill check is a diagnostic
+ * rather than the contract. */
+static int cuda_expert_pack_verify_reads(void) {
+    static int cache = -1;
+    if (cache < 0) {
+        const char *env = getenv("DS4_CUDA_EXPERT_PACK_VERIFY_READS");
+        cache = env && env[0] && env[0] != '0';
+    }
+    return cache;
+}
+
 static uint64_t cuda_stream_io_alignment(void) {
     uint64_t alignment = g_model_direct_align > 1 ?
             g_model_direct_align : 1;
@@ -3035,6 +3051,7 @@ static void cuda_stream_selected_read_worker(
                     &g_expert_pack, copy.packed_entry,
                     g_stream_selected_stage[bi],
                     g_stream_selected_stage_bytes,
+                    cuda_expert_pack_verify_reads(),
                     error, sizeof(error)) != 0;
             if (ok) payload = (const char *)g_stream_selected_stage[bi];
         } else {
@@ -4164,6 +4181,7 @@ static void cuda_stream_host_fill_worker(
             ok = ds4_expert_pack_read_record(
                     &g_expert_pack, job.packed_entry,
                     job.region, job.region_bytes,
+                    cuda_expert_pack_verify_reads(),
                     error, sizeof(error)) != 0;
             if (ok) payload = job.region;
         } else {
