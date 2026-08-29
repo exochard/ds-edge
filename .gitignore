@@ -45,3 +45,7 @@ __pycache__/
 /BENCHMARKS.csv
 /PLAN.md
 /speed-bench/rtx_4060_ti_16gb.csv
+/tests/test_expert_pack
+/tests/test_qwen35_cuda
+/tests/test_qwen35_tokenizer
+cufile.log
