@@ -207,6 +207,14 @@ uint64_t ds4_gpu_recommended_working_set_size(void);
  * boundary synchronize fails. No-op (returns 1) on other backends. */
 int ds4_gpu_streaming_epoch_boundary(void);
 uint32_t ds4_gpu_stream_expert_cache_configured_count(void);
+/* Diagnostic only, and only under DS4_CUDA_DECODE_STAGE_PROFILE. The backend
+ * owns these counters because it owns the summary the rest of the stage
+ * profile prints. The three stages together account for a decode layer's
+ * routed-expert latency: the loader cannot start until the router event for
+ * this layer fires, which is where the layer's own GPU work is hidden. */
+void ds4_gpu_stream_profile_note_load_join_ns(uint64_t elapsed_ns);
+void ds4_gpu_stream_profile_note_router_wait_ns(uint64_t elapsed_ns);
+void ds4_gpu_stream_profile_note_id_read_ns(uint64_t elapsed_ns);
 uint32_t ds4_gpu_stream_expert_cache_current_count(void);
 typedef struct ds4_gpu_stream_expert_table {
     const void *model_map;

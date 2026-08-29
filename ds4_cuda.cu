@@ -425,6 +425,13 @@ typedef struct {
     uint64_t consume_wait_ns;   /* worker waiting for the uploader         */
     uint64_t upload_span_us;    /* device-side span of an upload batch     */
     uint64_t upload_batches;
+    uint64_t load_join_ns;      /* decode thread joining the routed loader */
+    uint64_t load_joins;
+    uint64_t router_wait_ns;    /* loader waiting on this layer's router    */
+    uint64_t id_read_ns;        /* loader reading the selected ids back     */
+    uint64_t begin_load_ns;     /* the whole selected-load call             */
+    uint64_t tier_lookup_ns;    /* GPU-tier lookup, eviction, slot choice   */
+    uint64_t remap_ns;          /* compact id remap and its upload          */
 } cuda_stream_stage_profile;
 
 static cuda_stream_stage_profile g_stream_stage_profile;
@@ -3512,7 +3519,9 @@ static void cuda_stream_stage_profile_report(void) {
             "host-serve=%.1f ms (%llu) stage-batch=%.1f ms (%llu) "
             "read=%.1f ms (%llu reads, %.2f GiB, %.2f GB/s) "
             "ring-wait=%.1f ms consume-wait=%.1f ms "
-            "upload-span=%.1f ms (%llu batches)\n",
+            "upload-span=%.1f ms (%llu batches) "
+            "load-join=%.1f ms (%llu) router-wait=%.1f ms id-read=%.1f ms "
+            "begin-load=%.1f ms tier-lookup=%.1f ms remap=%.1f ms\n",
             (unsigned long long)p->entry_calls,
             (double)p->entry_ready_ns / 1.0e6,
             (double)p->entry_compute_ns / 1.0e6,
@@ -3528,7 +3537,14 @@ static void cuda_stream_stage_profile_report(void) {
             (double)p->ring_wait_ns / 1.0e6,
             (double)p->consume_wait_ns / 1.0e6,
             (double)p->upload_span_us / 1000.0,
-            (unsigned long long)p->upload_batches);
+            (unsigned long long)p->upload_batches,
+            (double)p->load_join_ns / 1.0e6,
+            (unsigned long long)p->load_joins,
+            (double)p->router_wait_ns / 1.0e6,
+            (double)p->id_read_ns / 1.0e6,
+            (double)p->begin_load_ns / 1.0e6,
+            (double)p->tier_lookup_ns / 1.0e6,
+            (double)p->remap_ns / 1.0e6);
     memset(&g_stream_stage_profile, 0, sizeof(g_stream_stage_profile));
 }
 
@@ -4708,6 +4724,8 @@ static int cuda_stream_persistent_cache_load_selected(
         (!direct && (!gate_dst || !up_dst || !down_dst))) {
         return 0;
     }
+    const uint64_t tier_lookup_t0 = cuda_stream_stage_profile_enabled() ?
+            cuda_stream_now_ns() : 0;
     std::vector<uint32_t> load_order;
     std::vector<uint32_t> physical_for_compact;
     std::vector<uint8_t> load_miss;
@@ -4805,6 +4823,11 @@ static int cuda_stream_persistent_cache_load_selected(
             physical_for_compact[i] = physical;
             load_miss[i] = 1;
         }
+    }
+
+    if (cuda_stream_stage_profile_enabled()) {
+        cuda_stream_profile_add(&g_stream_stage_profile.tier_lookup_ns,
+                                cuda_stream_now_ns() - tier_lookup_t0);
     }
 
     /* Host tier first: hits skip the SSD entirely, misses fill their host
@@ -30807,6 +30830,8 @@ static int cuda_stream_selected_cache_begin_load(
     }
     g_stream_selected_last_layer = table->layer;
     g_stream_selected_route_seen = 1;
+    cuda_stream_profile_scope begin_load_timer(
+            &g_stream_stage_profile.begin_load_ns);
     /* Diagnostic route-trace dump for the offline cache replayer
      * (tools/sim_expert_cache.py): one line per selected-expert load with
      * the phase flag, layer, and router-selected ids, in execution order.
@@ -30957,18 +30982,28 @@ static int cuda_stream_selected_cache_begin_load(
                         "prefill before compact allocation" :
                         "decode before compact allocation");
     }
-    for (uint32_t order_i = 0; order_i < load_order.size(); order_i++) {
-        const uint64_t expert = (uint32_t)compact_ids[load_order[order_i]];
-        if (cuda_expert_pack_entry(table, (uint32_t)expert)) continue;
-        cuda_model_willneed_file_pages(
-            table->gate_offset + expert * table->gate_expert_bytes,
-            table->gate_expert_bytes);
-        cuda_model_willneed_file_pages(
-            table->up_offset + expert * table->gate_expert_bytes,
-            table->gate_expert_bytes);
-        cuda_model_willneed_file_pages(
-            table->down_offset + expert * table->down_expert_bytes,
-            table->down_expert_bytes);
+    /* Priming the page cache only pays for the mmap fallback reader. Once the
+     * host tier is up it serves every miss with an O_DIRECT read into its own
+     * pinned slot, so the readahead is never consumed: it competes with those
+     * reads for the same drive and fills RAM with pages nothing will touch.
+     * cuda_stream_persistent_cache_load_selected already skips it for that
+     * reason; this loop runs a layer earlier and has to make the same call.
+     * Measured 2026-08-29 at ctx 8192: 5.17 to 7.66 t/s decode, 162 to 229 t/s
+     * prefill, with the per-token fetch falling from 134 ms to 62 ms. */
+    if (!cuda_stream_host_tier_ready(table)) {
+        for (uint32_t order_i = 0; order_i < load_order.size(); order_i++) {
+            const uint64_t expert = (uint32_t)compact_ids[load_order[order_i]];
+            if (cuda_expert_pack_entry(table, (uint32_t)expert)) continue;
+            cuda_model_willneed_file_pages(
+                table->gate_offset + expert * table->gate_expert_bytes,
+                table->gate_expert_bytes);
+            cuda_model_willneed_file_pages(
+                table->up_offset + expert * table->gate_expert_bytes,
+                table->gate_expert_bytes);
+            cuda_model_willneed_file_pages(
+                table->down_offset + expert * table->down_expert_bytes,
+                table->down_expert_bytes);
+        }
     }
     const int logical_tier = 0;
     if (g_stream_selected_cache.logical_tier != logical_tier &&
@@ -31153,6 +31188,8 @@ static int cuda_stream_selected_cache_begin_load(
         }
     }
     if (g_stream_selected_upload_stream) {
+        cuda_stream_profile_scope remap_timer(
+                &g_stream_stage_profile.remap_ns);
         const uint64_t selected_bytes =
             (uint64_t)slot_count * sizeof(int32_t);
         int async_ready = 0;
@@ -35864,6 +35901,22 @@ extern "C" void ds4_gpu_set_streaming_expert_cache_expert_bytes(uint64_t bytes) 
 
 extern "C" uint32_t ds4_gpu_stream_expert_cache_configured_count(void) {
     return 0;
+}
+
+extern "C" void ds4_gpu_stream_profile_note_load_join_ns(uint64_t elapsed_ns) {
+    if (!cuda_stream_stage_profile_enabled()) return;
+    cuda_stream_profile_add(&g_stream_stage_profile.load_join_ns, elapsed_ns);
+    cuda_stream_profile_add(&g_stream_stage_profile.load_joins, 1);
+}
+
+extern "C" void ds4_gpu_stream_profile_note_router_wait_ns(uint64_t elapsed_ns) {
+    if (!cuda_stream_stage_profile_enabled()) return;
+    cuda_stream_profile_add(&g_stream_stage_profile.router_wait_ns, elapsed_ns);
+}
+
+extern "C" void ds4_gpu_stream_profile_note_id_read_ns(uint64_t elapsed_ns) {
+    if (!cuda_stream_stage_profile_enabled()) return;
+    cuda_stream_profile_add(&g_stream_stage_profile.id_read_ns, elapsed_ns);
 }
 
 extern "C" uint32_t ds4_gpu_stream_expert_cache_current_count(void) {

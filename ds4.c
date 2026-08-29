@@ -22456,10 +22456,20 @@ static void metal_graph_selected_async_load_run(
             return;
         }
 #else
+        /* The router for this layer has to finish before the loader knows
+         * which experts to fetch, so this wait carries the layer's own GPU
+         * work and is not idle time. Splitting it from the fetch is what
+         * separates a compute problem from an I/O one. */
+        struct timespec stage_t0, stage_t1;
+        clock_gettime(CLOCK_MONOTONIC, &stage_t0);
         if (ds4_gpu_wait_selected_readback_ready(job->event_value,
                                                  "selected-id async expert load") == 0) {
             return;
         }
+        clock_gettime(CLOCK_MONOTONIC, &stage_t1);
+        ds4_gpu_stream_profile_note_router_wait_ns(
+            (uint64_t)(stage_t1.tv_sec - stage_t0.tv_sec) * 1000000000ull +
+            (uint64_t)(stage_t1.tv_nsec - stage_t0.tv_nsec));
         if (ds4_gpu_tensor_read(job->router_selected,
                                 0,
                                 job->selected_ids,
@@ -22467,6 +22477,10 @@ static void metal_graph_selected_async_load_run(
                                     sizeof(job->selected_ids[0])) == 0) {
             return;
         }
+        clock_gettime(CLOCK_MONOTONIC, &stage_t0);
+        ds4_gpu_stream_profile_note_id_read_ns(
+            (uint64_t)(stage_t0.tv_sec - stage_t1.tv_sec) * 1000000000ull +
+            (uint64_t)(stage_t0.tv_nsec - stage_t1.tv_nsec));
 #endif
     }
     for (uint32_t i = 0; i < DS4_N_EXPERT_USED; i++) {
@@ -25685,11 +25699,28 @@ static bool metal_graph_encode_decode_layer_phase(
         }
         DS4_METAL_PROFILE_DECODE_STAGE("shared_down");
         if (async_load_started) {
+#if !defined(DS4_ROCM_BUILD) && !defined(DS4_NO_GPU) && !defined(__APPLE__)
+            /* The shared expert's GEMM has been issued; whatever is left here
+             * is the decode thread waiting on routed-expert bytes, which is
+             * the quantity that says whether prefetching further ahead has
+             * anything to hide. */
+            struct timespec join_t0;
+            clock_gettime(CLOCK_MONOTONIC, &join_t0);
+#endif
             const bool flush_ok =
                 !metal_graph_streaming_async_load_requires_flush() ||
                 ds4_gpu_flush_commands() != 0;
             bool finish_ok =
                 metal_graph_selected_async_load_finish(&async_load);
+#if !defined(DS4_ROCM_BUILD) && !defined(DS4_NO_GPU) && !defined(__APPLE__)
+            {
+                struct timespec join_t1;
+                clock_gettime(CLOCK_MONOTONIC, &join_t1);
+                ds4_gpu_stream_profile_note_load_join_ns(
+                    (uint64_t)(join_t1.tv_sec - join_t0.tv_sec) * 1000000000ull +
+                    (uint64_t)(join_t1.tv_nsec - join_t0.tv_nsec));
+            }
+#endif
             if (!finish_ok && async_load.ids_ok) {
                 /* The worker read valid ids but could not stage the load
                  * (it is not allowed to wait on in-flight cache entries).
