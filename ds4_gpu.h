@@ -642,8 +642,9 @@ int ds4_gpu_matmul_quant_tensor(
         const ds4_gpu_tensor *x,
         uint64_t                n_tok);
 
-/* Decode-width Q4_K matvec. Returns 1 on success, 0 when the shape/type is
- * not eligible, and -1 after an eligible launch or weight-resolution error. */
+/* Decode-width direct-f32 Q8_0/Q4_K/Q6_K matvec. Returns 1 on success, 0 when the
+ * shape/type is not eligible, and -1 after an eligible launch or
+ * weight-resolution error. */
 int ds4_gpu_matmul_quant_decode_vec_tensor(
         ds4_gpu_tensor       *out,
         const void             *model_map,
@@ -1081,6 +1082,46 @@ int ds4_gpu_llama_attention_tensor(
         uint32_t              n_rot,
         float                 freq_base);
 
+/* Qwen3.5/3.8 text attention uses the MRoPE channel layout.  Text supplies
+ * the same position to every MRoPE plane, but rotation still pairs the first
+ * and second halves of the rotary prefix rather than adjacent channels. */
+int ds4_gpu_qwen35_attention_tensor(
+        ds4_gpu_tensor       *heads,
+        ds4_gpu_tensor       *q,
+        ds4_gpu_tensor       *k,
+        const ds4_gpu_tensor *v,
+        ds4_gpu_tensor       *key_cache,
+        ds4_gpu_tensor       *value_cache,
+        ds4_gpu_tensor       *scores,
+        const ds4_gpu_tensor *rope_freqs,
+        uint32_t              layer,
+        uint32_t              pos,
+        uint32_t              ctx_cap,
+        uint32_t              n_head,
+        uint32_t              n_head_kv,
+        uint32_t              head_dim,
+        uint32_t              n_rot,
+        float                 freq_base);
+
+int ds4_gpu_qwen35_attention_rows_tensor(
+        ds4_gpu_tensor       *heads,
+        ds4_gpu_tensor       *q,
+        ds4_gpu_tensor       *k,
+        const ds4_gpu_tensor *v,
+        ds4_gpu_tensor       *key_cache,
+        ds4_gpu_tensor       *value_cache,
+        ds4_gpu_tensor       *scores,
+        const ds4_gpu_tensor *rope_freqs,
+        uint32_t              layer,
+        uint32_t              pos,
+        uint32_t              n_rows,
+        uint32_t              ctx_cap,
+        uint32_t              n_head,
+        uint32_t              n_head_kv,
+        uint32_t              head_dim,
+        uint32_t              n_rot,
+        float                 freq_base);
+
 /* Qwen3.5 hybrid decode primitives.  The recurrent Gated DeltaNet state is
  * kept device-resident; static control tensors are uploaded once per layer
  * by the graph allocator.  qkv/z/beta/alpha and all outputs are F32. */
@@ -1102,6 +1143,62 @@ int ds4_gpu_qwen35_gdn_decode_tensor(
         uint32_t              value_head_dim,
         uint32_t              conv_kernel,
         float                 eps);
+
+int ds4_gpu_qwen35_gdn_decode2_tensor(
+        ds4_gpu_tensor       *out,
+        ds4_gpu_tensor       *conv_state,
+        ds4_gpu_tensor       *ssm_state,
+        ds4_gpu_tensor       *qkv,
+        const ds4_gpu_tensor *z,
+        const ds4_gpu_tensor *beta,
+        const ds4_gpu_tensor *alpha,
+        const ds4_gpu_tensor *conv_weight,
+        const ds4_gpu_tensor *dt_bias,
+        const ds4_gpu_tensor *a_log,
+        const ds4_gpu_tensor *norm_weight,
+        ds4_gpu_tensor       *saved_conv_oldest,
+        ds4_gpu_tensor       *saved_k,
+        ds4_gpu_tensor       *saved_delta,
+        ds4_gpu_tensor       *saved_decay,
+        uint32_t              layer,
+        uint32_t              key_heads,
+        uint32_t              value_heads,
+        uint32_t              key_head_dim,
+        uint32_t              value_head_dim,
+        uint32_t              conv_kernel,
+        float                 eps);
+
+int ds4_gpu_qwen35_gdn_rollback_second_tensor(
+        ds4_gpu_tensor       *conv_state,
+        ds4_gpu_tensor       *ssm_state,
+        const ds4_gpu_tensor *saved_conv_oldest,
+        const ds4_gpu_tensor *saved_k,
+        const ds4_gpu_tensor *saved_delta,
+        const ds4_gpu_tensor *saved_decay,
+        uint32_t              layer,
+        uint32_t              key_heads,
+        uint32_t              value_heads,
+        uint32_t              key_head_dim,
+        uint32_t              value_head_dim,
+        uint32_t              conv_dim,
+        uint32_t              conv_kernel);
+
+/* Split Qwen full-attention's per-head [Q, gate] projection layout into
+ * contiguous [head][lane] tensors. */
+int ds4_gpu_qwen35_split_q_gate_tensor(
+        ds4_gpu_tensor       *q,
+        ds4_gpu_tensor       *gate,
+        const ds4_gpu_tensor *q_gate,
+        uint32_t              n_head,
+        uint32_t              head_dim);
+
+int ds4_gpu_qwen35_split_q_gate_rows_tensor(
+        ds4_gpu_tensor       *q,
+        ds4_gpu_tensor       *gate,
+        const ds4_gpu_tensor *q_gate,
+        uint32_t              n_rows,
+        uint32_t              n_head,
+        uint32_t              head_dim);
 
 int ds4_gpu_qwen35_router_select_tensor(
         ds4_gpu_tensor       *selected,

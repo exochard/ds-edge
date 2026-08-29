@@ -364,6 +364,7 @@ static bool is_rendered_chat_prompt(const char *prompt) {
         "<|user|>",
         "<|assistant|>",
         "<|observation|>",
+        "<|im_start|>",
     };
     if (!prompt) return false;
     for (size_t i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); i++) {
@@ -2063,9 +2064,14 @@ int main(int argc, char **argv) {
             free(cfg.prompt_owned);
             return 2;
         }
-        int rc = ds4_dump_text_tokenization(cfg.engine.model_path,
-                                            cfg.gen.prompt,
-                                            stdout);
+        int rc = ds4_dump_prompt_tokenization(
+            cfg.engine.model_path,
+            cfg.gen.system,
+            cfg.gen.prompt,
+            cli_effective_think_mode(&cfg.gen),
+            cfg.gen.raw_prompt,
+            is_rendered_chat_prompt(cfg.gen.prompt),
+            stdout);
         ds4_dist_options_free(cfg.dist);
         free(cfg.prompt_owned);
         return rc;

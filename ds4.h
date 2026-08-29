@@ -284,7 +284,14 @@ int ds4_engine_collect_imatrix(ds4_engine *e,
                                int max_prompts,
                                int max_tokens);
 void ds4_engine_dump_tokens(ds4_engine *e, const ds4_tokens *tokens);
-int ds4_dump_text_tokenization(const char *model_path, const char *text, FILE *fp);
+int ds4_dump_prompt_tokenization(
+        const char *model_path,
+        const char *system,
+        const char *prompt,
+        ds4_think_mode think_mode,
+        bool raw_prompt,
+        bool rendered_chat,
+        FILE *fp);
 int ds4_engine_head_test(ds4_engine *e, const ds4_tokens *prompt);
 bool ds4_engine_is_glm_dsa(ds4_engine *e);
 int ds4_engine_first_token_test(ds4_engine *e, const ds4_tokens *prompt);
@@ -375,6 +382,7 @@ int ds4_test_sample_logits(const float *logits, uint32_t n_vocab,
                            float *prob_scratch);
 int ds4_test_argmax_excluding_logits(const float *logits, uint32_t n_vocab,
                                      int excluded_id);
+int ds4_test_qwen35_piece_lengths(const char *text, uint32_t *lengths, int cap);
 uint64_t ds4_test_mixed_native_count(void);
 #endif
 int ds4_session_top_logprobs(ds4_session *s, ds4_token_score *out, int k);

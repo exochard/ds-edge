@@ -22023,6 +22023,31 @@ __global__ static void llama_rope_kernel(
     head[i + 1u] = a * s + b * c;
 }
 
+__global__ static void qwen35_mrope_text_kernel(
+        float *x,
+        uint32_t n_head,
+        uint32_t head_dim,
+        uint32_t n_rot,
+        uint32_t pos,
+        const float *rope_freqs,
+        float freq_base) {
+    const uint64_t pair = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const uint64_t pairs_per_head = n_rot / 2u;
+    const uint64_t total = (uint64_t)n_head * pairs_per_head;
+    if (pair >= total) return;
+    const uint32_t h = (uint32_t)(pair / pairs_per_head);
+    const uint32_t p = (uint32_t)(pair % pairs_per_head);
+    const float raw = powf(freq_base, -2.0f * (float)p / (float)n_rot);
+    const float theta = (float)pos * raw / rope_freqs[p];
+    const float c = cosf(theta);
+    const float s = sinf(theta);
+    float *head = x + (uint64_t)h * head_dim;
+    const float a = head[p];
+    const float b = head[p + pairs_per_head];
+    head[p] = a * c - b * s;
+    head[p + pairs_per_head] = a * s + b * c;
+}
+
 __global__ static void llama_store_kv_kernel(
         float *key_cache,
         float *value_cache,
@@ -22118,7 +22143,7 @@ __global__ static void llama_attention_values_kernel(
     }
 }
 
-extern "C" int ds4_gpu_llama_attention_tensor(
+static int llama_attention_tensor_impl(
         ds4_gpu_tensor       *heads,
         ds4_gpu_tensor       *q,
         ds4_gpu_tensor       *k,
@@ -22134,7 +22159,8 @@ extern "C" int ds4_gpu_llama_attention_tensor(
         uint32_t              n_head_kv,
         uint32_t              head_dim,
         uint32_t              n_rot,
-        float                 freq_base) {
+        float                 freq_base,
+        bool                  qwen_mrope) {
     const uint64_t kv_dim = (uint64_t)n_head_kv * head_dim;
     const uint64_t layer_bytes = (uint64_t)ctx_cap * kv_dim * sizeof(float);
     const uint64_t layer_offset = (uint64_t)layer * layer_bytes / sizeof(float);
@@ -22155,12 +22181,21 @@ extern "C" int ds4_gpu_llama_attention_tensor(
         return 0;
     }
     cudaStream_t stream = cuda_decode_stream();
-    llama_rope_kernel<<<(n_head * (n_rot / 2u) + 255u) / 256u, 256, 0, stream>>>(
-            (float *)q->ptr, n_head, head_dim, n_rot, pos,
-            (const float *)rope_freqs->ptr, freq_base);
-    llama_rope_kernel<<<(n_head_kv * (n_rot / 2u) + 255u) / 256u, 256, 0, stream>>>(
-            (float *)k->ptr, n_head_kv, head_dim, n_rot, pos,
-            (const float *)rope_freqs->ptr, freq_base);
+    if (qwen_mrope) {
+        qwen35_mrope_text_kernel<<<(n_head * (n_rot / 2u) + 255u) / 256u, 256, 0, stream>>>(
+                (float *)q->ptr, n_head, head_dim, n_rot, pos,
+                (const float *)rope_freqs->ptr, freq_base);
+        qwen35_mrope_text_kernel<<<(n_head_kv * (n_rot / 2u) + 255u) / 256u, 256, 0, stream>>>(
+                (float *)k->ptr, n_head_kv, head_dim, n_rot, pos,
+                (const float *)rope_freqs->ptr, freq_base);
+    } else {
+        llama_rope_kernel<<<(n_head * (n_rot / 2u) + 255u) / 256u, 256, 0, stream>>>(
+                (float *)q->ptr, n_head, head_dim, n_rot, pos,
+                (const float *)rope_freqs->ptr, freq_base);
+        llama_rope_kernel<<<(n_head_kv * (n_rot / 2u) + 255u) / 256u, 256, 0, stream>>>(
+                (float *)k->ptr, n_head_kv, head_dim, n_rot, pos,
+                (const float *)rope_freqs->ptr, freq_base);
+    }
     llama_store_kv_kernel<<<(kv_dim + 255u) / 256u, 256, 0, stream>>>(
             (float *)key_cache->ptr, (float *)value_cache->ptr,
             (const float *)k->ptr, (const float *)v->ptr,
@@ -22174,6 +22209,74 @@ extern "C" int ds4_gpu_llama_attention_tensor(
             (const float *)value_cache->ptr, layer_offset, ctx_cap, pos,
             n_head, n_head_kv, head_dim);
     return cuda_ok(cudaGetLastError(), "llama attention launch");
+}
+
+extern "C" int ds4_gpu_llama_attention_tensor(
+        ds4_gpu_tensor *heads, ds4_gpu_tensor *q, ds4_gpu_tensor *k,
+        const ds4_gpu_tensor *v, ds4_gpu_tensor *key_cache,
+        ds4_gpu_tensor *value_cache, ds4_gpu_tensor *scores,
+        const ds4_gpu_tensor *rope_freqs, uint32_t layer, uint32_t pos,
+        uint32_t ctx_cap, uint32_t n_head, uint32_t n_head_kv,
+        uint32_t head_dim, uint32_t n_rot, float freq_base) {
+    return llama_attention_tensor_impl(
+        heads, q, k, v, key_cache, value_cache, scores, rope_freqs,
+        layer, pos, ctx_cap, n_head, n_head_kv, head_dim, n_rot,
+        freq_base, false);
+}
+
+extern "C" int ds4_gpu_qwen35_attention_tensor(
+        ds4_gpu_tensor *heads, ds4_gpu_tensor *q, ds4_gpu_tensor *k,
+        const ds4_gpu_tensor *v, ds4_gpu_tensor *key_cache,
+        ds4_gpu_tensor *value_cache, ds4_gpu_tensor *scores,
+        const ds4_gpu_tensor *rope_freqs, uint32_t layer, uint32_t pos,
+        uint32_t ctx_cap, uint32_t n_head, uint32_t n_head_kv,
+        uint32_t head_dim, uint32_t n_rot, float freq_base) {
+    return llama_attention_tensor_impl(
+        heads, q, k, v, key_cache, value_cache, scores, rope_freqs,
+        layer, pos, ctx_cap, n_head, n_head_kv, head_dim, n_rot,
+        freq_base, true);
+}
+
+extern "C" int ds4_gpu_qwen35_attention_rows_tensor(
+        ds4_gpu_tensor *heads, ds4_gpu_tensor *q, ds4_gpu_tensor *k,
+        const ds4_gpu_tensor *v, ds4_gpu_tensor *key_cache,
+        ds4_gpu_tensor *value_cache, ds4_gpu_tensor *scores,
+        const ds4_gpu_tensor *rope_freqs, uint32_t layer, uint32_t pos,
+        uint32_t n_rows, uint32_t ctx_cap, uint32_t n_head,
+        uint32_t n_head_kv, uint32_t head_dim, uint32_t n_rot,
+        float freq_base) {
+    if (!heads || !q || !k || !v || n_rows == 0u || pos > ctx_cap ||
+        n_rows > ctx_cap - pos) return 0;
+    const uint64_t q_bytes = (uint64_t)n_head * head_dim * sizeof(float);
+    const uint64_t kv_bytes = (uint64_t)n_head_kv * head_dim * sizeof(float);
+    if (heads->bytes < (uint64_t)n_rows * q_bytes ||
+        q->bytes < (uint64_t)n_rows * q_bytes ||
+        k->bytes < (uint64_t)n_rows * kv_bytes ||
+        v->bytes < (uint64_t)n_rows * kv_bytes) return 0;
+    for (uint32_t row = 0; row < n_rows; row++) {
+        ds4_gpu_tensor heads_row = *heads;
+        ds4_gpu_tensor q_row = *q;
+        ds4_gpu_tensor k_row = *k;
+        ds4_gpu_tensor v_row = *v;
+        heads_row.ptr = (char *)heads->ptr + (uint64_t)row * q_bytes;
+        heads_row.bytes = q_bytes;
+        heads_row.owner = 0;
+        q_row.ptr = (char *)q->ptr + (uint64_t)row * q_bytes;
+        q_row.bytes = q_bytes;
+        q_row.owner = 0;
+        k_row.ptr = (char *)k->ptr + (uint64_t)row * kv_bytes;
+        k_row.bytes = kv_bytes;
+        k_row.owner = 0;
+        v_row.ptr = (char *)v->ptr + (uint64_t)row * kv_bytes;
+        v_row.bytes = kv_bytes;
+        v_row.owner = 0;
+        if (!llama_attention_tensor_impl(
+                &heads_row, &q_row, &k_row, &v_row,
+                key_cache, value_cache, scores, rope_freqs,
+                layer, pos + row, ctx_cap, n_head, n_head_kv,
+                head_dim, n_rot, freq_base, true)) return 0;
+    }
+    return 1;
 }
 
 /* ---- Dense Llama layer residency controller --------------------------
@@ -34930,9 +35033,9 @@ extern "C" int ds4_gpu_matmul_quant_tensor(
     }
 }
 
-/* Decode-width Q4_K path for Qwen3.5 projections. MMVQ consumes the same
- * GGUF Q4_K records and canonical quantized activations as the reference
- * dense path, but avoids MMQ's matrix-tile setup when n_tok is one. */
+/* Decode/verify-width Q4_K/Q6_K path for Qwen projections. MMVQ consumes the
+ * same GGUF records as dense MMQ but uses its row-vector activation quantizer
+ * and reduction, avoiding matrix-tile setup for up to eight rows. */
 extern "C" int ds4_gpu_matmul_quant_decode_vec_tensor(
         ds4_gpu_tensor       *out,
         const void             *model_map,
@@ -34943,11 +35046,13 @@ extern "C" int ds4_gpu_matmul_quant_decode_vec_tensor(
         uint64_t                out_dim,
         const ds4_gpu_tensor *x,
         uint64_t                n_tok) {
-    if (!out || !model_map || !x || weight_type != 12u || n_tok != 1u ||
+    if (!out || !model_map || !x ||
+        (weight_type != 12u && weight_type != 14u) ||
+        n_tok == 0u || n_tok > 8u ||
         in_dim == 0 || out_dim == 0 || in_dim % 256u != 0u ||
         in_dim > INT_MAX || out_dim > INT_MAX ||
-        x->bytes < in_dim * sizeof(float) ||
-        out->bytes < out_dim * sizeof(float)) {
+        x->bytes < n_tok * in_dim * sizeof(float) ||
+        out->bytes < n_tok * out_dim * sizeof(float)) {
         return 0;
     }
     const uint64_t block_bytes = llama_k_quant_block_bytes(weight_type);
@@ -34962,11 +35067,16 @@ extern "C" int ds4_gpu_matmul_quant_decode_vec_tensor(
     }
     const int logical_tier = ds4_tensor_device_idx(out);
     const void *weight_ptr = cuda_resolve_weight_ptr(
-        model_map, weight_offset, weight_bytes, logical_tier, "qwen35_q4_vec");
+        model_map, weight_offset, weight_bytes, logical_tier, "qwen35_quant_vec");
     if (!weight_ptr) return -1;
-    return ds4_mmq_q4_K_vec(
-        weight_ptr, (const float *)x->ptr, (float *)out->ptr,
-        (int)out_dim, (int)in_dim, cuda_decode_stream()) == 0 ? 1 : -1;
+    const int rc = weight_type == 12u
+        ? ds4_mmq_q4_K_dense_vec(
+              weight_ptr, (const float *)x->ptr, (float *)out->ptr,
+              (int)out_dim, (int)n_tok, (int)in_dim, cuda_decode_stream())
+        : ds4_mmq_q6_K_dense_vec(
+              weight_ptr, (const float *)x->ptr, (float *)out->ptr,
+              (int)out_dim, (int)n_tok, (int)in_dim, cuda_decode_stream());
+    return rc == 0 ? 1 : -1;
 }
 
 /* Same dense K-quant dispatch as cuda_matmul_llama_k_quant_tensor above, but
@@ -35883,6 +35993,9 @@ __global__ static void qwen35_gdn_update_kernel(
         const float *dt_bias,
         const float *a_log,
         const float *norm_weight,
+        float       *saved_k,
+        float       *saved_delta,
+        float       *saved_decay,
         uint32_t     key_heads,
         uint32_t     value_heads,
         uint32_t     key_head_dim,
@@ -35948,6 +36061,9 @@ __global__ static void qwen35_gdn_update_kernel(
     q_shared[lane] *= q_scale;
     k_shared[lane] *= k_scale;
     __syncthreads();
+    if (saved_k && vh < key_heads && lane < key_head_dim) {
+        saved_k[(uint64_t)vh * key_head_dim + lane] = k_shared[lane];
+    }
 
     float a = alpha[vh] + dt_bias[vh];
     const float softplus = a > 20.0f ? a : log1pf(expf(a));
@@ -35955,6 +36071,7 @@ __global__ static void qwen35_gdn_update_kernel(
      * converter.  Do not exponentiate it a second time. */
     const float decay = expf(a_log[vh] * softplus);
     const float b = 1.0f / (1.0f + expf(-beta[vh]));
+    if (saved_decay && lane == 0u) saved_decay[vh] = decay;
     float *s = state + (uint64_t)vh * key_head_dim * value_head_dim;
 
     float result = 0.0f;
@@ -35967,12 +36084,19 @@ __global__ static void qwen35_gdn_update_kernel(
         }
         const float value = qkv[value_base + lane];
         const float delta = (value - memory) * b;
+        if (saved_delta) {
+            saved_delta[(uint64_t)vh * value_head_dim + lane] = delta;
+        }
         for (uint32_t k = 0; k < key_head_dim; k++) {
             float *cell = s + (uint64_t)k * value_head_dim + lane;
             *cell += k_shared[k] * delta;
             result += *cell * q_shared[k];
         }
     }
+    /* ggml_gated_delta_net scales S^T q by 1/sqrt(S_v) before Qwen's
+     * gated RMSNorm.  This does not cancel through RMSNorm when eps is
+     * finite, and omitting it distorts low-magnitude recurrent outputs. */
+    result *= rsqrtf((float)value_head_dim);
     float result_sq_sum = result * result;
     for (uint32_t offset = 16u; offset != 0u; offset >>= 1u) {
         result_sq_sum += __shfl_down_sync(0xffffffffu, result_sq_sum, offset);
@@ -35994,7 +36118,7 @@ __global__ static void qwen35_gdn_update_kernel(
     const float norm = rsqrtf(result_sq_sum / (float)value_head_dim + eps);
     if (lane < value_head_dim) {
         const float gated = result * norm * norm_weight[lane];
-        const float gate = z[value_base + lane];
+        const float gate = z[(uint64_t)vh * value_head_dim + lane];
         out[(uint64_t)vh * value_head_dim + lane] =
             gated * (gate / (1.0f + expf(-gate)));
     }
@@ -36049,9 +36173,201 @@ extern "C" int ds4_gpu_qwen35_gdn_decode_tensor(
         (float *)out->ptr, (float *)ssm_state->ptr, (const float *)qkv->ptr,
         (const float *)z->ptr, (const float *)beta->ptr, (const float *)alpha->ptr,
         (const float *)dt_bias->ptr, (const float *)a_log->ptr,
-        (const float *)norm_weight->ptr, key_heads, value_heads,
+        (const float *)norm_weight->ptr, NULL, NULL, NULL,
+        key_heads, value_heads,
         key_head_dim, value_head_dim, eps);
     return cuda_ok(cudaGetLastError(), "qwen35 GDN update launch");
+}
+
+__global__ static void qwen35_conv_save_oldest_kernel(
+        float *oldest, const float *conv_state,
+        uint32_t conv_dim, uint32_t state_len) {
+    const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c < conv_dim) oldest[c] = conv_state[(uint64_t)c * state_len];
+}
+
+__global__ static void qwen35_conv_rollback_kernel(
+        float *conv_state, const float *oldest,
+        uint32_t conv_dim, uint32_t state_len) {
+    const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= conv_dim) return;
+    float *row = conv_state + (uint64_t)c * state_len;
+    for (uint32_t j = state_len; j > 1u; j--) row[j - 1u] = row[j - 2u];
+    row[0] = oldest[c];
+}
+
+__global__ static void qwen35_gdn_rollback_kernel(
+        float *state, const float *saved_k, const float *saved_delta,
+        const float *saved_decay, uint32_t key_heads,
+        uint32_t value_heads, uint32_t key_head_dim,
+        uint32_t value_head_dim) {
+    const uint32_t vh = blockIdx.x;
+    const uint32_t lane = threadIdx.x;
+    if (vh >= value_heads || lane >= value_head_dim) return;
+    const uint32_t kh = vh % key_heads;
+    const float decay = saved_decay[vh];
+    const float delta = saved_delta[(uint64_t)vh * value_head_dim + lane];
+    float *s = state + (uint64_t)vh * key_head_dim * value_head_dim;
+    for (uint32_t k = 0; k < key_head_dim; k++) {
+        float *cell = s + (uint64_t)k * value_head_dim + lane;
+        *cell = (*cell - saved_k[(uint64_t)kh * key_head_dim + k] * delta) /
+                decay;
+    }
+}
+
+extern "C" int ds4_gpu_qwen35_gdn_decode2_tensor(
+        ds4_gpu_tensor *out, ds4_gpu_tensor *conv_state,
+        ds4_gpu_tensor *ssm_state, ds4_gpu_tensor *qkv,
+        const ds4_gpu_tensor *z, const ds4_gpu_tensor *beta,
+        const ds4_gpu_tensor *alpha, const ds4_gpu_tensor *conv_weight,
+        const ds4_gpu_tensor *dt_bias, const ds4_gpu_tensor *a_log,
+        const ds4_gpu_tensor *norm_weight, ds4_gpu_tensor *saved_conv_oldest,
+        ds4_gpu_tensor *saved_k, ds4_gpu_tensor *saved_delta,
+        ds4_gpu_tensor *saved_decay, uint32_t layer,
+        uint32_t key_heads, uint32_t value_heads,
+        uint32_t key_head_dim, uint32_t value_head_dim,
+        uint32_t conv_kernel, float eps) {
+    if (!out || !conv_state || !ssm_state || !qkv || !z || !beta || !alpha ||
+        !conv_weight || !dt_bias || !a_log || !norm_weight ||
+        !saved_conv_oldest || !saved_k || !saved_delta || !saved_decay ||
+        key_heads == 0u || value_heads == 0u || key_head_dim == 0u ||
+        value_head_dim == 0u || conv_kernel < 2u || key_head_dim > 128u ||
+        value_head_dim > 128u) return 0;
+    const uint32_t key_dim = key_heads * key_head_dim;
+    const uint32_t value_dim = value_heads * value_head_dim;
+    const uint32_t conv_dim = 2u * key_dim + value_dim;
+    const uint32_t state_len = conv_kernel - 1u;
+    const uint64_t oldest_off = (uint64_t)layer * conv_dim;
+    const uint64_t k_off = (uint64_t)layer * key_dim;
+    const uint64_t delta_off = (uint64_t)layer * value_dim;
+    const uint64_t decay_off = (uint64_t)layer * value_heads;
+    if (qkv->bytes < 2ull * conv_dim * sizeof(float) ||
+        z->bytes < 2ull * value_dim * sizeof(float) ||
+        beta->bytes < 2ull * value_heads * sizeof(float) ||
+        alpha->bytes < 2ull * value_heads * sizeof(float) ||
+        out->bytes < 2ull * value_dim * sizeof(float) ||
+        conv_state->bytes < (uint64_t)conv_dim * state_len * sizeof(float) ||
+        ssm_state->bytes < (uint64_t)value_heads * key_head_dim * value_head_dim * sizeof(float) ||
+        conv_weight->bytes < (uint64_t)conv_dim * conv_kernel * sizeof(float) ||
+        dt_bias->bytes < (uint64_t)value_heads * sizeof(float) ||
+        a_log->bytes < (uint64_t)value_heads * sizeof(float) ||
+        norm_weight->bytes < (uint64_t)value_head_dim * sizeof(float) ||
+        saved_conv_oldest->bytes < (oldest_off + conv_dim) * sizeof(float) ||
+        saved_k->bytes < (k_off + key_dim) * sizeof(float) ||
+        saved_delta->bytes < (delta_off + value_dim) * sizeof(float) ||
+        saved_decay->bytes < (decay_off + value_heads) * sizeof(float)) return 0;
+
+    float *qkv_ptr = (float *)qkv->ptr;
+    float *out_ptr = (float *)out->ptr;
+    const float *z_ptr = (const float *)z->ptr;
+    const float *beta_ptr = (const float *)beta->ptr;
+    const float *alpha_ptr = (const float *)alpha->ptr;
+    qwen35_conv_update_kernel<<<(conv_dim + 255u) / 256u, 256u, 0,
+                                  cuda_decode_stream()>>>(
+        qkv_ptr, (float *)conv_state->ptr, (const float *)conv_weight->ptr,
+        conv_dim, conv_kernel);
+    qwen35_gdn_update_kernel<<<value_heads, 128u, 0, cuda_decode_stream()>>>(
+        out_ptr, (float *)ssm_state->ptr, qkv_ptr, z_ptr, beta_ptr, alpha_ptr,
+        (const float *)dt_bias->ptr, (const float *)a_log->ptr,
+        (const float *)norm_weight->ptr, NULL, NULL, NULL,
+        key_heads, value_heads, key_head_dim, value_head_dim, eps);
+    qwen35_conv_save_oldest_kernel<<<(conv_dim + 255u) / 256u, 256u, 0,
+                                      cuda_decode_stream()>>>(
+        (float *)saved_conv_oldest->ptr + oldest_off,
+        (const float *)conv_state->ptr, conv_dim, state_len);
+    qwen35_conv_update_kernel<<<(conv_dim + 255u) / 256u, 256u, 0,
+                                  cuda_decode_stream()>>>(
+        qkv_ptr + conv_dim, (float *)conv_state->ptr,
+        (const float *)conv_weight->ptr, conv_dim, conv_kernel);
+    qwen35_gdn_update_kernel<<<value_heads, 128u, 0, cuda_decode_stream()>>>(
+        out_ptr + value_dim, (float *)ssm_state->ptr, qkv_ptr + conv_dim,
+        z_ptr + value_dim, beta_ptr + value_heads, alpha_ptr + value_heads,
+        (const float *)dt_bias->ptr, (const float *)a_log->ptr,
+        (const float *)norm_weight->ptr,
+        (float *)saved_k->ptr + k_off,
+        (float *)saved_delta->ptr + delta_off,
+        (float *)saved_decay->ptr + decay_off,
+        key_heads, value_heads, key_head_dim, value_head_dim, eps);
+    return cuda_ok(cudaGetLastError(), "qwen35 GDN decode2 launch");
+}
+
+extern "C" int ds4_gpu_qwen35_gdn_rollback_second_tensor(
+        ds4_gpu_tensor *conv_state, ds4_gpu_tensor *ssm_state,
+        const ds4_gpu_tensor *saved_conv_oldest,
+        const ds4_gpu_tensor *saved_k,
+        const ds4_gpu_tensor *saved_delta,
+        const ds4_gpu_tensor *saved_decay,
+        uint32_t layer, uint32_t key_heads, uint32_t value_heads,
+        uint32_t key_head_dim, uint32_t value_head_dim,
+        uint32_t conv_dim, uint32_t conv_kernel) {
+    if (!conv_state || !ssm_state || !saved_conv_oldest || !saved_k ||
+        !saved_delta || !saved_decay || conv_kernel < 2u) return 0;
+    const uint32_t key_dim = key_heads * key_head_dim;
+    const uint32_t value_dim = value_heads * value_head_dim;
+    const uint32_t state_len = conv_kernel - 1u;
+    const uint64_t oldest_off = (uint64_t)layer * conv_dim;
+    const uint64_t k_off = (uint64_t)layer * key_dim;
+    const uint64_t delta_off = (uint64_t)layer * value_dim;
+    const uint64_t decay_off = (uint64_t)layer * value_heads;
+    if (saved_conv_oldest->bytes < (oldest_off + conv_dim) * sizeof(float) ||
+        saved_k->bytes < (k_off + key_dim) * sizeof(float) ||
+        saved_delta->bytes < (delta_off + value_dim) * sizeof(float) ||
+        saved_decay->bytes < (decay_off + value_heads) * sizeof(float)) return 0;
+    qwen35_conv_rollback_kernel<<<(conv_dim + 255u) / 256u, 256u, 0,
+                                    cuda_decode_stream()>>>(
+        (float *)conv_state->ptr,
+        (const float *)saved_conv_oldest->ptr + oldest_off,
+        conv_dim, state_len);
+    qwen35_gdn_rollback_kernel<<<value_heads, 128u, 0,
+                                  cuda_decode_stream()>>>(
+        (float *)ssm_state->ptr,
+        (const float *)saved_k->ptr + k_off,
+        (const float *)saved_delta->ptr + delta_off,
+        (const float *)saved_decay->ptr + decay_off,
+        key_heads, value_heads, key_head_dim, value_head_dim);
+    return cuda_ok(cudaGetLastError(), "qwen35 GDN rollback launch");
+}
+
+__global__ static void qwen35_split_q_gate_rows_kernel(
+        float *q, float *gate, const float *q_gate,
+        uint32_t n_rows, uint32_t n_head, uint32_t head_dim) {
+    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t row_size = n_head * head_dim;
+    const uint32_t n = n_rows * row_size;
+    if (i >= n) return;
+    const uint32_t row = i / row_size;
+    const uint32_t within = i - row * row_size;
+    const uint32_t head = within / head_dim;
+    const uint32_t lane = within - head * head_dim;
+    const uint64_t src = (uint64_t)row * 2u * row_size +
+                         (uint64_t)head * 2u * head_dim + lane;
+    q[i] = q_gate[src];
+    gate[i] = q_gate[src + head_dim];
+}
+
+extern "C" int ds4_gpu_qwen35_split_q_gate_rows_tensor(
+        ds4_gpu_tensor *q, ds4_gpu_tensor *gate,
+        const ds4_gpu_tensor *q_gate, uint32_t n_rows,
+        uint32_t n_head, uint32_t head_dim) {
+    if (!q || !gate || !q_gate || n_rows == 0u ||
+        n_head == 0u || head_dim == 0u) return 0;
+    const uint64_t n = (uint64_t)n_rows * n_head * head_dim;
+    if (n > UINT32_MAX || q->bytes < n * sizeof(float) ||
+        gate->bytes < n * sizeof(float) ||
+        q_gate->bytes < 2u * n * sizeof(float)) return 0;
+    qwen35_split_q_gate_rows_kernel<<<((uint32_t)n + 255u) / 256u, 256u, 0,
+                                        cuda_decode_stream()>>>(
+        (float *)q->ptr, (float *)gate->ptr, (const float *)q_gate->ptr,
+        n_rows, n_head, head_dim);
+    return cuda_ok(cudaGetLastError(), "qwen35 Q/gate split launch");
+}
+
+extern "C" int ds4_gpu_qwen35_split_q_gate_tensor(
+        ds4_gpu_tensor *q, ds4_gpu_tensor *gate,
+        const ds4_gpu_tensor *q_gate, uint32_t n_head,
+        uint32_t head_dim) {
+    return ds4_gpu_qwen35_split_q_gate_rows_tensor(
+        q, gate, q_gate, 1u, n_head, head_dim);
 }
 
 __global__ static void qwen35_router_select_scalar_kernel(
@@ -36169,7 +36485,7 @@ __global__ static void sigmoid_mul_kernel(float *out, const float *x,
     const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     const float g = gate[i];
-    out[i] = x[i] * (g / (1.0f + expf(-g)));
+    out[i] = x[i] / (1.0f + expf(-g));
 }
 
 extern "C" int ds4_gpu_sigmoid_mul_tensor(
@@ -36188,7 +36504,7 @@ __global__ static void sigmoid_scale_kernel(float *out, const float *x,
     const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     const float g = gate[0];
-    out[i] = x[i] * (g / (1.0f + expf(-g)));
+    out[i] = x[i] / (1.0f + expf(-g));
 }
 
 extern "C" int ds4_gpu_sigmoid_scale_tensor(

@@ -166,6 +166,17 @@ int ds4_mmq_q4_K_vec(
     int           K,
     cudaStream_t  stream);
 
+/* Short-matrix Q4_K MMVQ path. N is the number of contiguous activation
+ * rows and must not exceed MMVQ_MAX_BATCH_SIZE. Output is [N, M]. */
+int ds4_mmq_q4_K_dense_vec(
+    const void  * W_q4_K,
+    const float * X_f32,
+    float       * out_f32,
+    int           M,
+    int           N,
+    int           K,
+    cudaStream_t  stream);
+
 int ds4_mmq_q5_K_dense(
     const void  * W_q5_K,
     const float * X_f32,
@@ -176,6 +187,15 @@ int ds4_mmq_q5_K_dense(
     cudaStream_t  stream);
 
 int ds4_mmq_q6_K_dense(
+    const void  * W_q6_K,
+    const float * X_f32,
+    float       * out_f32,
+    int           M,
+    int           N,
+    int           K,
+    cudaStream_t  stream);
+
+int ds4_mmq_q6_K_dense_vec(
     const void  * W_q6_K,
     const float * X_f32,
     float       * out_f32,

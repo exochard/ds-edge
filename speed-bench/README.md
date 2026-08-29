@@ -14,6 +14,27 @@ Run `ds4-bench` as:
   --gen-tokens 128
 ```
 
+On the constrained RTX 4060 Ti workstation, use the protected native wrapper
+for evidence-bearing runs. It verifies the shared hardware profile, refuses an
+active llama-swap model or concurrent model/download workload, restricts the
+executable to this repository, and delegates cgroup/no-swap enforcement and
+the append-only run record to ai-stack:
+
+```sh
+python3 tools/native_runtime.py check
+python3 tools/native_runtime.py run -- \
+  ./ds4-bench \
+  -m ds4flash.gguf \
+  --prompt-file speed-bench/promessi_sposi.txt \
+  --ctx-start 2048 --ctx-max 65536 --step-incr 2048 \
+  --gen-tokens 128 --ssd-streaming \
+  --csv-append speed-bench/rtx_4060_ti_16gb.csv
+```
+
+The wrapper records a local artifact identity from the resolved path, size,
+and modification time. Performance or quality promotion still requires the
+repository's exact artifact hash/provenance and model-specific quality gates.
+
 For the RTX 4060 Ti 16 GB target, append every sweep to the dedicated ledger
 instead of overwriting earlier measurements:
 

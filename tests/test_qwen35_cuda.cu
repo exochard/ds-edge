@@ -100,12 +100,15 @@ void reference_step(std::vector<float> &out,
                 result[lane] += cell * q[key];
             }
         }
+        const float gdn_scale = 1.0f / std::sqrt((float)kValueDim);
         float result_sq = 0.0f;
+        for (float &value : result) value *= gdn_scale;
         for (float value : result) result_sq += value * value;
         const float norm = 1.0f / std::sqrt(result_sq / kValueDim + kEps);
         for (uint32_t lane = 0; lane < kValueDim; lane++) {
             out[(uint64_t)vh * kValueDim + lane] =
-                result[lane] * norm * norm_weight[lane] * silu(z[value_base + lane]);
+                result[lane] * norm * norm_weight[lane] *
+                silu(z[(uint64_t)vh * kValueDim + lane]);
         }
     }
 }
@@ -204,6 +207,126 @@ bool test_gdn() {
     return ok;
 }
 
+bool test_gdn_decode2_rollback() {
+    const uint32_t key_dim = kKeyHeads * kKeyDim;
+    const uint32_t value_dim = kValueHeads * kValueDim;
+    const uint32_t conv_dim = 2u * key_dim + value_dim;
+    const uint64_t state_elems = (uint64_t)kValueHeads * kKeyDim * kValueDim;
+    const uint64_t conv_state_elems = (uint64_t)conv_dim * (kConvKernel - 1u);
+
+    std::vector<float> conv_weight((uint64_t)conv_dim * kConvKernel);
+    std::vector<float> dt_bias(kValueHeads), a_log(kValueHeads);
+    std::vector<float> norm_weight(kValueDim, 1.0f);
+    for (size_t i = 0; i < conv_weight.size(); i++) {
+        conv_weight[i] = 0.015f * (float)((int)(i % 13u) - 6);
+    }
+    for (uint32_t i = 0; i < kValueHeads; i++) {
+        dt_bias[i] = -0.3f + 0.08f * (float)i;
+        a_log[i] = -0.9f + 0.04f * (float)i;
+    }
+    std::vector<float> conv_initial(conv_state_elems);
+    std::vector<float> state_initial(state_elems);
+    for (size_t i = 0; i < conv_initial.size(); i++) {
+        conv_initial[i] = 0.02f * (float)((int)(i % 11u) - 5);
+    }
+    for (size_t i = 0; i < state_initial.size(); i++) {
+        state_initial[i] = 0.003f * (float)((int)(i % 17u) - 8);
+    }
+    std::vector<float> qkv_host(2ull * conv_dim);
+    std::vector<float> z_host(2ull * value_dim);
+    std::vector<float> beta_host(2ull * kValueHeads);
+    std::vector<float> alpha_host(2ull * kValueHeads);
+    for (size_t i = 0; i < qkv_host.size(); i++) {
+        qkv_host[i] = 0.025f * (float)((int)((i * 5u) % 29u) - 14);
+    }
+    for (size_t i = 0; i < z_host.size(); i++) {
+        z_host[i] = -0.35f + 0.018f * (float)(i % 23u);
+    }
+    for (size_t i = 0; i < beta_host.size(); i++) {
+        beta_host[i] = -0.25f + 0.06f * (float)i;
+        alpha_host[i] = 0.12f + 0.035f * (float)i;
+    }
+
+    std::vector<float> conv_ref = conv_initial;
+    std::vector<float> state_ref = state_initial;
+    std::vector<float> expected0, expected1;
+    std::vector<float> qkv0(qkv_host.begin(), qkv_host.begin() + conv_dim);
+    std::vector<float> qkv1(qkv_host.begin() + conv_dim, qkv_host.end());
+    std::vector<float> z0(z_host.begin(), z_host.begin() + value_dim);
+    std::vector<float> z1(z_host.begin() + value_dim, z_host.end());
+    std::vector<float> beta0(beta_host.begin(), beta_host.begin() + kValueHeads);
+    std::vector<float> beta1(beta_host.begin() + kValueHeads, beta_host.end());
+    std::vector<float> alpha0(alpha_host.begin(), alpha_host.begin() + kValueHeads);
+    std::vector<float> alpha1(alpha_host.begin() + kValueHeads, alpha_host.end());
+    reference_step(expected0, conv_ref, state_ref, qkv0, z0, beta0, alpha0,
+                   conv_weight, dt_bias, a_log, norm_weight);
+    const std::vector<float> conv_after1 = conv_ref;
+    const std::vector<float> state_after1 = state_ref;
+    reference_step(expected1, conv_ref, state_ref, qkv1, z1, beta1, alpha1,
+                   conv_weight, dt_bias, a_log, norm_weight);
+    std::vector<float> expected = expected0;
+    expected.insert(expected.end(), expected1.begin(), expected1.end());
+
+    ds4_gpu_tensor *out = ds4_gpu_tensor_alloc(2ull * value_dim * sizeof(float));
+    ds4_gpu_tensor *conv_state = ds4_gpu_tensor_alloc(conv_state_elems * sizeof(float));
+    ds4_gpu_tensor *ssm_state = ds4_gpu_tensor_alloc(state_elems * sizeof(float));
+    ds4_gpu_tensor *qkv = ds4_gpu_tensor_alloc(qkv_host.size() * sizeof(float));
+    ds4_gpu_tensor *z = ds4_gpu_tensor_alloc(z_host.size() * sizeof(float));
+    ds4_gpu_tensor *beta = ds4_gpu_tensor_alloc(beta_host.size() * sizeof(float));
+    ds4_gpu_tensor *alpha = ds4_gpu_tensor_alloc(alpha_host.size() * sizeof(float));
+    ds4_gpu_tensor *conv_w = ds4_gpu_tensor_alloc(conv_weight.size() * sizeof(float));
+    ds4_gpu_tensor *dt = ds4_gpu_tensor_alloc(dt_bias.size() * sizeof(float));
+    ds4_gpu_tensor *a = ds4_gpu_tensor_alloc(a_log.size() * sizeof(float));
+    ds4_gpu_tensor *norm = ds4_gpu_tensor_alloc(norm_weight.size() * sizeof(float));
+    ds4_gpu_tensor *saved_oldest = ds4_gpu_tensor_alloc(conv_dim * sizeof(float));
+    ds4_gpu_tensor *saved_k = ds4_gpu_tensor_alloc(key_dim * sizeof(float));
+    ds4_gpu_tensor *saved_delta = ds4_gpu_tensor_alloc(value_dim * sizeof(float));
+    ds4_gpu_tensor *saved_decay = ds4_gpu_tensor_alloc(kValueHeads * sizeof(float));
+    bool ok = out && conv_state && ssm_state && qkv && z && beta && alpha &&
+              conv_w && dt && a && norm && saved_oldest && saved_k &&
+              saved_delta && saved_decay;
+    ok = ok && ds4_gpu_tensor_write(conv_state, 0, conv_initial.data(),
+                                    conv_initial.size() * sizeof(float)) &&
+         ds4_gpu_tensor_write(ssm_state, 0, state_initial.data(),
+                              state_initial.size() * sizeof(float)) &&
+         ds4_gpu_tensor_write(qkv, 0, qkv_host.data(), qkv_host.size() * sizeof(float)) &&
+         ds4_gpu_tensor_write(z, 0, z_host.data(), z_host.size() * sizeof(float)) &&
+         ds4_gpu_tensor_write(beta, 0, beta_host.data(), beta_host.size() * sizeof(float)) &&
+         ds4_gpu_tensor_write(alpha, 0, alpha_host.data(), alpha_host.size() * sizeof(float)) &&
+         ds4_gpu_tensor_write(conv_w, 0, conv_weight.data(), conv_weight.size() * sizeof(float)) &&
+         ds4_gpu_tensor_write(dt, 0, dt_bias.data(), dt_bias.size() * sizeof(float)) &&
+         ds4_gpu_tensor_write(a, 0, a_log.data(), a_log.size() * sizeof(float)) &&
+         ds4_gpu_tensor_write(norm, 0, norm_weight.data(), norm_weight.size() * sizeof(float));
+    ok = ok && ds4_gpu_qwen35_gdn_decode2_tensor(
+        out, conv_state, ssm_state, qkv, z, beta, alpha, conv_w, dt, a, norm,
+        saved_oldest, saved_k, saved_delta, saved_decay, 0u,
+        kKeyHeads, kValueHeads, kKeyDim, kValueDim, kConvKernel, kEps) &&
+        ds4_gpu_synchronize();
+    std::vector<float> got(expected.size());
+    ok = ok && ds4_gpu_tensor_read(out, 0, got.data(), got.size() * sizeof(float));
+    if (ok) ok = close(got, expected, "Qwen3.5 GDN decode2");
+
+    ok = ok && ds4_gpu_qwen35_gdn_rollback_second_tensor(
+        conv_state, ssm_state, saved_oldest, saved_k, saved_delta, saved_decay,
+        0u, kKeyHeads, kValueHeads, kKeyDim, kValueDim,
+        conv_dim, kConvKernel) && ds4_gpu_synchronize();
+    std::vector<float> conv_got(conv_after1.size()), state_got(state_after1.size());
+    ok = ok && ds4_gpu_tensor_read(conv_state, 0, conv_got.data(),
+                                   conv_got.size() * sizeof(float)) &&
+         ds4_gpu_tensor_read(ssm_state, 0, state_got.data(),
+                             state_got.size() * sizeof(float));
+    if (ok) ok = close(conv_got, conv_after1, "Qwen3.5 GDN conv rollback");
+    if (ok) ok = close(state_got, state_after1, "Qwen3.5 GDN state rollback");
+
+    ds4_gpu_tensor_free(saved_decay); ds4_gpu_tensor_free(saved_delta);
+    ds4_gpu_tensor_free(saved_k); ds4_gpu_tensor_free(saved_oldest);
+    ds4_gpu_tensor_free(norm); ds4_gpu_tensor_free(a); ds4_gpu_tensor_free(dt);
+    ds4_gpu_tensor_free(conv_w); ds4_gpu_tensor_free(alpha); ds4_gpu_tensor_free(beta);
+    ds4_gpu_tensor_free(z); ds4_gpu_tensor_free(qkv); ds4_gpu_tensor_free(ssm_state);
+    ds4_gpu_tensor_free(conv_state); ds4_gpu_tensor_free(out);
+    return ok;
+}
+
 bool test_router() {
     constexpr uint32_t n_expert = 256;
     constexpr uint32_t n_used = 8;
@@ -291,12 +414,13 @@ bool test_router() {
 }
 
 bool test_q4_vec_parity() {
-    constexpr int rows = 257;
+    constexpr int out_rows = 257;
+    constexpr int tokens = 2;
     constexpr int cols = 512;
     constexpr size_t block_bytes = 144;
     const size_t blocks_per_row = (size_t)cols / 256u;
-    std::vector<uint8_t> weights((size_t)rows * blocks_per_row * block_bytes, 0u);
-    for (size_t block = 0; block < (size_t)rows * blocks_per_row; block++) {
+    std::vector<uint8_t> weights((size_t)out_rows * blocks_per_row * block_bytes, 0u);
+    for (size_t block = 0; block < (size_t)out_rows * blocks_per_row; block++) {
         uint8_t *p = weights.data() + block * block_bytes;
         /* d and dmin = 1.0 in IEEE-754 half; the remaining fields form a
          * finite, non-degenerate Q4_K oracle with both low/high scales used. */
@@ -307,15 +431,15 @@ bool test_q4_vec_parity() {
             p[i] = (uint8_t)(17u * i + 5u * block);
         }
     }
-    std::vector<float> x_host(cols);
-    for (int i = 0; i < cols; i++) {
+    std::vector<float> x_host((size_t)tokens * cols);
+    for (int i = 0; i < tokens * cols; i++) {
         x_host[i] = 0.013f * (float)((i * 7) % 31 - 15);
     }
 
     void *d_weights = nullptr;
-    ds4_gpu_tensor *x = ds4_gpu_tensor_alloc((uint64_t)cols * sizeof(float));
-    ds4_gpu_tensor *dense = ds4_gpu_tensor_alloc((uint64_t)rows * sizeof(float));
-    ds4_gpu_tensor *vec = ds4_gpu_tensor_alloc((uint64_t)rows * sizeof(float));
+    ds4_gpu_tensor *x = ds4_gpu_tensor_alloc((uint64_t)tokens * cols * sizeof(float));
+    ds4_gpu_tensor *dense = ds4_gpu_tensor_alloc((uint64_t)tokens * out_rows * sizeof(float));
+    ds4_gpu_tensor *vec = ds4_gpu_tensor_alloc((uint64_t)tokens * out_rows * sizeof(float));
     bool ok = x && dense && vec &&
               cudaMalloc(&d_weights, weights.size()) == cudaSuccess &&
               cudaMemcpy(d_weights, weights.data(), weights.size(), cudaMemcpyHostToDevice) == cudaSuccess &&
@@ -323,13 +447,14 @@ bool test_q4_vec_parity() {
     if (ok) {
         ok = ds4_mmq_q4_K_dense(
                  d_weights, (const float *)ds4_gpu_tensor_contents(x),
-                 (float *)ds4_gpu_tensor_contents(dense), rows, 1, cols, 0) == 0 &&
-             ds4_mmq_q4_K_vec(
+                 (float *)ds4_gpu_tensor_contents(dense), out_rows, tokens, cols, 0) == 0 &&
+             ds4_mmq_q4_K_dense_vec(
                  d_weights, (const float *)ds4_gpu_tensor_contents(x),
-                 (float *)ds4_gpu_tensor_contents(vec), rows, cols, 0) == 0 &&
+                 (float *)ds4_gpu_tensor_contents(vec), out_rows, tokens, cols, 0) == 0 &&
              cudaDeviceSynchronize() == cudaSuccess;
     }
-    std::vector<float> dense_host(rows), vec_host(rows);
+    std::vector<float> dense_host((size_t)tokens * out_rows);
+    std::vector<float> vec_host((size_t)tokens * out_rows);
     if (ok) {
         ok = ds4_gpu_tensor_read(dense, 0, dense_host.data(),
                                  dense_host.size() * sizeof(float)) &&
@@ -348,10 +473,105 @@ bool test_q4_vec_parity() {
         }
     }
     ok = ok && finite && worst <= 0.1f;
-    std::fprintf(stderr, "Qwen3.5 Q4_K MMVQ bounded parity: %s max_abs=%g at=%zu\n",
+    std::fprintf(stderr, "Qwen3.5 Q4_K MMVQ N=2 bounded parity: %s max_abs=%g at=%zu\n",
                  ok ? "PASS" : "FAIL", worst, worst_i);
     if (!ok) {
         std::fprintf(stderr, "Qwen3.5 Q4_K MMVQ detail: dense=%g vec=%g\n",
+                     dense_host[worst_i], vec_host[worst_i]);
+    }
+    if (d_weights) cudaFree(d_weights);
+    ds4_gpu_tensor_free(vec);
+    ds4_gpu_tensor_free(dense);
+    ds4_gpu_tensor_free(x);
+    return ok;
+}
+
+bool test_q6_vec_parity() {
+    constexpr int out_rows = 257;
+    constexpr int tokens = 8;
+    constexpr int cols = 512;
+    constexpr size_t block_bytes = 210;
+    const size_t blocks_per_row = (size_t)cols / 256u;
+    std::vector<uint8_t> weights((size_t)out_rows * blocks_per_row * block_bytes, 0u);
+    for (size_t block = 0; block < weights.size() / block_bytes; block++) {
+        uint8_t *p = weights.data() + block * block_bytes;
+        for (size_t i = 0; i < 192; i++) {
+            p[i] = (uint8_t)(17u * i + 3u * block);
+        }
+        for (size_t i = 192; i < 208; i++) {
+            p[i] = (uint8_t)(1u + (i + block) % 11u);
+        }
+        p[208] = 0x00;
+        p[209] = 0x3c; /* Q6_K super-block scale = 1. */
+    }
+    std::vector<float> x_host((size_t)tokens * cols);
+    for (size_t i = 0; i < x_host.size(); i++) {
+        x_host[i] = 0.009f * (float)((int)((i * 7u) % 43u) - 21);
+    }
+
+    void *d_weights = nullptr;
+    ds4_gpu_tensor *x = ds4_gpu_tensor_alloc((uint64_t)tokens * cols * sizeof(float));
+    ds4_gpu_tensor *dense = ds4_gpu_tensor_alloc((uint64_t)tokens * out_rows * sizeof(float));
+    ds4_gpu_tensor *vec = ds4_gpu_tensor_alloc((uint64_t)tokens * out_rows * sizeof(float));
+    bool ok = x && dense && vec &&
+              cudaMalloc(&d_weights, weights.size()) == cudaSuccess &&
+              cudaMemcpy(d_weights, weights.data(), weights.size(),
+                         cudaMemcpyHostToDevice) == cudaSuccess &&
+              ds4_gpu_tensor_write(x, 0, x_host.data(), x_host.size() * sizeof(float));
+    if (ok) {
+        ok = ds4_mmq_q6_K_dense(
+                 d_weights, (const float *)ds4_gpu_tensor_contents(x),
+                 (float *)ds4_gpu_tensor_contents(dense), out_rows, tokens, cols, 0) == 0 &&
+             ds4_mmq_q6_K_dense_vec(
+                 d_weights, (const float *)ds4_gpu_tensor_contents(x),
+                 (float *)ds4_gpu_tensor_contents(vec), out_rows, tokens, cols, 0) == 0 &&
+             cudaDeviceSynchronize() == cudaSuccess;
+    }
+    std::vector<float> dense_host((size_t)tokens * out_rows);
+    std::vector<float> vec_host((size_t)tokens * out_rows);
+    if (ok) {
+        ok = ds4_gpu_tensor_read(dense, 0, dense_host.data(),
+                                 dense_host.size() * sizeof(float)) &&
+             ds4_gpu_tensor_read(vec, 0, vec_host.data(),
+                                 vec_host.size() * sizeof(float));
+    }
+    float worst = 0.0f;
+    float peak = 0.0f;
+    size_t worst_i = 0;
+    double sum_squared_error = 0.0;
+    double dot = 0.0;
+    double dense_norm = 0.0;
+    double vec_norm = 0.0;
+    for (size_t i = 0; ok && i < dense_host.size(); i++) {
+        const float reference = dense_host[i];
+        const float got = vec_host[i];
+        const float diff = std::fabs(reference - got);
+        if (!std::isfinite(reference) || !std::isfinite(got)) ok = false;
+        sum_squared_error += (double)diff * diff;
+        dot += (double)reference * got;
+        dense_norm += (double)reference * reference;
+        vec_norm += (double)got * got;
+        peak = std::max(peak, std::fabs(reference));
+        if (diff > worst) {
+            worst = diff;
+            worst_i = i;
+        }
+    }
+    const double rmse = std::sqrt(sum_squared_error / dense_host.size());
+    const double cosine = dot / std::sqrt(dense_norm * vec_norm);
+    /* MMQ and MMVQ use different Q8_1 activation quantizers and reduction
+     * orders. Compare the whole projection so near-cancelled elements do not
+     * turn harmless accumulation differences into unbounded relative error. */
+    ok = ok && peak > 1.0e-6f &&
+         worst <= 5.0e-4f * peak &&
+         rmse <= 1.0e-4 * peak &&
+         cosine >= 0.999999;
+    std::fprintf(stderr,
+                 "Qwen3.5 Q6_K MMVQ N=8 bounded parity: %s max_abs=%g "
+                 "peak=%g rmse=%g cosine=%.9f at=%zu\n",
+                 ok ? "PASS" : "FAIL", worst, peak, rmse, cosine, worst_i);
+    if (!ok && worst_i < dense_host.size()) {
+        std::fprintf(stderr, "Qwen3.5 Q6_K MMVQ detail: dense=%g vec=%g\n",
                      dense_host[worst_i], vec_host[worst_i]);
     }
     if (d_weights) cudaFree(d_weights);
@@ -441,6 +661,256 @@ bool test_q8_pair_parity() {
                  ok ? "PASS" : "FAIL", worst, worst_i);
     ds4_gpu_tensor_free(ref1); ds4_gpu_tensor_free(ref0);
     ds4_gpu_tensor_free(pair1); ds4_gpu_tensor_free(pair0); ds4_gpu_tensor_free(x);
+    return ok;
+}
+
+bool test_q_gate_split_and_sigmoid() {
+    constexpr uint32_t n_head = 3;
+    constexpr uint32_t head_dim = 4;
+    constexpr uint32_t n = n_head * head_dim;
+    std::vector<float> mixed(2u * n);
+    std::vector<float> x(n);
+    std::vector<float> expected_q(n);
+    std::vector<float> expected_out(n);
+    std::vector<float> expected_scaled(n);
+    const float scale_gate = -0.75f;
+    for (uint32_t head = 0; head < n_head; head++) {
+        for (uint32_t lane = 0; lane < head_dim; lane++) {
+            const uint32_t i = head * head_dim + lane;
+            const uint32_t src = head * 2u * head_dim + lane;
+            expected_q[i] = 10.0f * (float)head + (float)lane + 0.25f;
+            const float gate = (float)((int)i - 5) * 0.375f;
+            x[i] = 0.5f + 0.125f * (float)i;
+            mixed[src] = expected_q[i];
+            mixed[src + head_dim] = gate;
+            expected_out[i] = x[i] * sigmoid(gate);
+            expected_scaled[i] = x[i] * sigmoid(scale_gate);
+        }
+    }
+
+    ds4_gpu_tensor *d_mixed = ds4_gpu_tensor_alloc(mixed.size() * sizeof(float));
+    ds4_gpu_tensor *d_q = ds4_gpu_tensor_alloc(n * sizeof(float));
+    ds4_gpu_tensor *d_gate = ds4_gpu_tensor_alloc(n * sizeof(float));
+    ds4_gpu_tensor *d_x = ds4_gpu_tensor_alloc(n * sizeof(float));
+    ds4_gpu_tensor *d_out = ds4_gpu_tensor_alloc(n * sizeof(float));
+    ds4_gpu_tensor *d_scale_gate = ds4_gpu_tensor_alloc(sizeof(float));
+    ds4_gpu_tensor *d_scaled = ds4_gpu_tensor_alloc(n * sizeof(float));
+    bool ok = d_mixed && d_q && d_gate && d_x && d_out && d_scale_gate && d_scaled;
+    ok = ok && ds4_gpu_tensor_write(d_mixed, 0, mixed.data(),
+                                     mixed.size() * sizeof(float));
+    ok = ok && ds4_gpu_tensor_write(d_x, 0, x.data(), x.size() * sizeof(float));
+    ok = ok && ds4_gpu_tensor_write(d_scale_gate, 0, &scale_gate, sizeof(scale_gate));
+    ok = ok && ds4_gpu_qwen35_split_q_gate_tensor(
+                   d_q, d_gate, d_mixed, n_head, head_dim);
+    ok = ok && ds4_gpu_sigmoid_mul_tensor(d_out, d_x, d_gate, n);
+    ok = ok && ds4_gpu_sigmoid_scale_tensor(d_scaled, d_x, d_scale_gate, n);
+
+    std::vector<float> got_q(n);
+    std::vector<float> got_out(n);
+    std::vector<float> got_scaled(n);
+    ok = ok && ds4_gpu_tensor_read(d_q, 0, got_q.data(), n * sizeof(float));
+    ok = ok && ds4_gpu_tensor_read(d_out, 0, got_out.data(), n * sizeof(float));
+    ok = ok && ds4_gpu_tensor_read(d_scaled, 0, got_scaled.data(), n * sizeof(float));
+    ok = ok && close(got_q, expected_q, "Qwen3.5 Q/gate split") &&
+         close(got_out, expected_out, "Qwen3.5 sigmoid gate") &&
+         close(got_scaled, expected_scaled, "Qwen3.5 shared sigmoid gate");
+    std::fprintf(stderr, "Qwen3.5 interleaved Q/gate + sigmoid gates: %s\n",
+                 ok ? "PASS" : "FAIL");
+    ds4_gpu_tensor_free(d_scaled); ds4_gpu_tensor_free(d_scale_gate);
+    ds4_gpu_tensor_free(d_out); ds4_gpu_tensor_free(d_x);
+    ds4_gpu_tensor_free(d_gate); ds4_gpu_tensor_free(d_q);
+    ds4_gpu_tensor_free(d_mixed);
+    return ok;
+}
+
+bool test_qwen_mrope_layout() {
+    constexpr uint32_t n_head = 2;
+    constexpr uint32_t n_head_kv = 1;
+    constexpr uint32_t head_dim = 8;
+    constexpr uint32_t n_rot = 4;
+    constexpr uint32_t ctx = 4;
+    constexpr uint32_t pos = 3;
+    constexpr float freq_base = 10000.0f;
+    std::vector<float> q(n_head * head_dim);
+    std::vector<float> k(n_head_kv * head_dim);
+    std::vector<float> v(n_head_kv * head_dim, 0.25f);
+    for (uint32_t i = 0; i < q.size(); i++) q[i] = 0.125f * (float)(i + 1u);
+    for (uint32_t i = 0; i < k.size(); i++) k[i] = -0.2f * (float)(i + 1u);
+    std::vector<float> expected_q = q;
+    std::vector<float> expected_k = k;
+    const float rope_freqs[n_rot / 2u] = {1.0f, 1.0f};
+
+    auto rotate = [&](std::vector<float> &x, uint32_t heads) {
+        for (uint32_t h = 0; h < heads; h++) {
+            float *row = x.data() + (uint64_t)h * head_dim;
+            for (uint32_t p = 0; p < n_rot / 2u; p++) {
+                const float theta = (float)pos *
+                    std::pow(freq_base, -2.0f * (float)p / (float)n_rot) /
+                    rope_freqs[p];
+                const float c = std::cos(theta);
+                const float s = std::sin(theta);
+                const float a = row[p];
+                const float b = row[p + n_rot / 2u];
+                row[p] = a * c - b * s;
+                row[p + n_rot / 2u] = a * s + b * c;
+            }
+        }
+    };
+    rotate(expected_q, n_head);
+    rotate(expected_k, n_head_kv);
+
+    ds4_gpu_tensor *d_q = ds4_gpu_tensor_alloc(q.size() * sizeof(float));
+    ds4_gpu_tensor *d_k = ds4_gpu_tensor_alloc(k.size() * sizeof(float));
+    ds4_gpu_tensor *d_v = ds4_gpu_tensor_alloc(v.size() * sizeof(float));
+    ds4_gpu_tensor *heads = ds4_gpu_tensor_alloc(q.size() * sizeof(float));
+    ds4_gpu_tensor *key_cache = ds4_gpu_tensor_alloc(
+        (uint64_t)ctx * n_head_kv * head_dim * sizeof(float));
+    ds4_gpu_tensor *value_cache = ds4_gpu_tensor_alloc(
+        (uint64_t)ctx * n_head_kv * head_dim * sizeof(float));
+    ds4_gpu_tensor *scores = ds4_gpu_tensor_alloc(
+        (uint64_t)n_head * ctx * sizeof(float));
+    ds4_gpu_tensor *freqs = ds4_gpu_tensor_alloc(sizeof(rope_freqs));
+    bool ok = d_q && d_k && d_v && heads && key_cache && value_cache && scores && freqs;
+    ok = ok && ds4_gpu_tensor_write(d_q, 0, q.data(), q.size() * sizeof(float)) &&
+         ds4_gpu_tensor_write(d_k, 0, k.data(), k.size() * sizeof(float)) &&
+         ds4_gpu_tensor_write(d_v, 0, v.data(), v.size() * sizeof(float)) &&
+         ds4_gpu_tensor_write(freqs, 0, rope_freqs, sizeof(rope_freqs)) &&
+         ds4_gpu_tensor_fill_f32(key_cache, 0.0f, (uint64_t)ctx * n_head_kv * head_dim) &&
+         ds4_gpu_tensor_fill_f32(value_cache, 0.0f, (uint64_t)ctx * n_head_kv * head_dim) &&
+         ds4_gpu_qwen35_attention_tensor(
+             heads, d_q, d_k, d_v, key_cache, value_cache, scores, freqs,
+             0u, pos, ctx, n_head, n_head_kv, head_dim, n_rot, freq_base) &&
+         ds4_gpu_synchronize();
+    std::vector<float> got_q(q.size());
+    std::vector<float> got_k(k.size());
+    ok = ok && ds4_gpu_tensor_read(d_q, 0, got_q.data(), got_q.size() * sizeof(float)) &&
+         ds4_gpu_tensor_read(d_k, 0, got_k.data(), got_k.size() * sizeof(float)) &&
+         close(got_q, expected_q, "Qwen3.5 MRoPE Q") &&
+         close(got_k, expected_k, "Qwen3.5 MRoPE K");
+    std::fprintf(stderr, "Qwen3.5 split-half MRoPE layout: %s\n", ok ? "PASS" : "FAIL");
+    ds4_gpu_tensor_free(freqs); ds4_gpu_tensor_free(scores);
+    ds4_gpu_tensor_free(value_cache); ds4_gpu_tensor_free(key_cache);
+    ds4_gpu_tensor_free(heads); ds4_gpu_tensor_free(d_v);
+    ds4_gpu_tensor_free(d_k); ds4_gpu_tensor_free(d_q);
+    return ok;
+}
+
+bool test_qwen_attention_sequence() {
+    constexpr uint32_t n_head = 4;
+    constexpr uint32_t n_head_kv = 2;
+    constexpr uint32_t head_dim = 8;
+    constexpr uint32_t n_rot = 4;
+    constexpr uint32_t ctx = 4;
+    constexpr float freq_base = 10000.0f;
+    const float rope_freqs[n_rot / 2u] = {1.0f, 1.0f};
+    const uint32_t q_dim = n_head * head_dim;
+    const uint32_t kv_dim = n_head_kv * head_dim;
+
+    std::vector<float> key_ref((uint64_t)ctx * kv_dim, 0.0f);
+    std::vector<float> value_ref((uint64_t)ctx * kv_dim, 0.0f);
+    ds4_gpu_tensor *q = ds4_gpu_tensor_alloc((uint64_t)q_dim * sizeof(float));
+    ds4_gpu_tensor *k = ds4_gpu_tensor_alloc((uint64_t)kv_dim * sizeof(float));
+    ds4_gpu_tensor *v = ds4_gpu_tensor_alloc((uint64_t)kv_dim * sizeof(float));
+    ds4_gpu_tensor *heads = ds4_gpu_tensor_alloc((uint64_t)q_dim * sizeof(float));
+    ds4_gpu_tensor *key_cache = ds4_gpu_tensor_alloc(
+        (uint64_t)ctx * kv_dim * sizeof(float));
+    ds4_gpu_tensor *value_cache = ds4_gpu_tensor_alloc(
+        (uint64_t)ctx * kv_dim * sizeof(float));
+    ds4_gpu_tensor *scores = ds4_gpu_tensor_alloc(
+        (uint64_t)n_head * ctx * sizeof(float));
+    ds4_gpu_tensor *freqs = ds4_gpu_tensor_alloc(sizeof(rope_freqs));
+    bool ok = q && k && v && heads && key_cache && value_cache && scores && freqs;
+    ok = ok && ds4_gpu_tensor_fill_f32(key_cache, 0.0f, (uint64_t)ctx * kv_dim) &&
+         ds4_gpu_tensor_fill_f32(value_cache, 0.0f, (uint64_t)ctx * kv_dim) &&
+         ds4_gpu_tensor_write(freqs, 0, rope_freqs, sizeof(rope_freqs));
+    float worst = 0.0f;
+    size_t worst_i = 0;
+
+    auto rotate = [&](std::vector<float> &x, uint32_t heads_count, uint32_t pos) {
+        for (uint32_t h = 0; h < heads_count; h++) {
+            float *row = x.data() + (uint64_t)h * head_dim;
+            for (uint32_t p = 0; p < n_rot / 2u; p++) {
+                const float theta = (float)pos *
+                    std::pow(freq_base, -2.0f * (float)p / (float)n_rot);
+                const float c = std::cos(theta);
+                const float s = std::sin(theta);
+                const float a = row[p];
+                const float b = row[p + n_rot / 2u];
+                row[p] = a * c - b * s;
+                row[p + n_rot / 2u] = a * s + b * c;
+            }
+        }
+    };
+
+    for (uint32_t pos = 0; ok && pos < ctx; pos++) {
+        std::vector<float> q_host(q_dim), k_host(kv_dim), v_host(kv_dim);
+        for (uint32_t i = 0; i < q_dim; i++) {
+            q_host[i] = 0.07f * (float)((int)((i * 11u + pos * 7u) % 31u) - 15);
+        }
+        for (uint32_t i = 0; i < kv_dim; i++) {
+            k_host[i] = 0.05f * (float)((int)((i * 13u + pos * 5u) % 29u) - 14);
+            v_host[i] = 0.03f * (float)((int)((i * 17u + pos * 3u) % 37u) - 18);
+        }
+        std::vector<float> q_expected = q_host;
+        std::vector<float> k_expected = k_host;
+        rotate(q_expected, n_head, pos);
+        rotate(k_expected, n_head_kv, pos);
+        std::copy(k_expected.begin(), k_expected.end(),
+                  key_ref.begin() + (uint64_t)pos * kv_dim);
+        std::copy(v_host.begin(), v_host.end(),
+                  value_ref.begin() + (uint64_t)pos * kv_dim);
+
+        std::vector<float> expected(q_dim, 0.0f);
+        const uint32_t group = n_head / n_head_kv;
+        for (uint32_t h = 0; h < n_head; h++) {
+            const uint32_t kvh = h / group;
+            float score[ctx] = {0.0f};
+            float max_score = -INFINITY;
+            for (uint32_t t = 0; t <= pos; t++) {
+                for (uint32_t d = 0; d < head_dim; d++) {
+                    score[t] += q_expected[(uint64_t)h * head_dim + d] *
+                                key_ref[(uint64_t)t * kv_dim +
+                                        (uint64_t)kvh * head_dim + d];
+                }
+                score[t] /= std::sqrt((float)head_dim);
+                max_score = std::max(max_score, score[t]);
+            }
+            float denom = 0.0f;
+            for (uint32_t t = 0; t <= pos; t++) denom += std::exp(score[t] - max_score);
+            for (uint32_t d = 0; d < head_dim; d++) {
+                for (uint32_t t = 0; t <= pos; t++) {
+                    expected[(uint64_t)h * head_dim + d] +=
+                        std::exp(score[t] - max_score) / denom *
+                        value_ref[(uint64_t)t * kv_dim +
+                                  (uint64_t)kvh * head_dim + d];
+                }
+            }
+        }
+
+        ok = ds4_gpu_tensor_write(q, 0, q_host.data(), q_dim * sizeof(float)) &&
+             ds4_gpu_tensor_write(k, 0, k_host.data(), kv_dim * sizeof(float)) &&
+             ds4_gpu_tensor_write(v, 0, v_host.data(), kv_dim * sizeof(float)) &&
+             ds4_gpu_qwen35_attention_tensor(
+                 heads, q, k, v, key_cache, value_cache, scores, freqs,
+                 0u, pos, ctx, n_head, n_head_kv, head_dim, n_rot, freq_base) &&
+             ds4_gpu_synchronize();
+        std::vector<float> got(q_dim);
+        ok = ok && ds4_gpu_tensor_read(heads, 0, got.data(), q_dim * sizeof(float));
+        for (size_t i = 0; ok && i < got.size(); i++) {
+            const float diff = std::fabs(got[i] - expected[i]);
+            if (diff > worst) {
+                worst = diff;
+                worst_i = (size_t)pos * q_dim + i;
+            }
+            if (!std::isfinite(got[i]) || diff > 2.0e-5f) ok = false;
+        }
+    }
+    std::fprintf(stderr, "Qwen3.5 causal GQA sequence: %s max_abs=%g at=%zu\n",
+                 ok ? "PASS" : "FAIL", worst, worst_i);
+    ds4_gpu_tensor_free(freqs); ds4_gpu_tensor_free(scores);
+    ds4_gpu_tensor_free(value_cache); ds4_gpu_tensor_free(key_cache);
+    ds4_gpu_tensor_free(heads); ds4_gpu_tensor_free(v);
+    ds4_gpu_tensor_free(k); ds4_gpu_tensor_free(q);
     return ok;
 }
 
@@ -892,8 +1362,10 @@ bool test_q4_top8_route() {
 
 int main() {
     if (!ds4_gpu_init()) return 1;
-    const bool ok = test_gdn() && test_router() && test_q4_vec_parity() &&
-                    test_q8_pair_parity() &&
+    const bool ok = test_gdn() && test_gdn_decode2_rollback() &&
+                    test_router() && test_q4_vec_parity() && test_q6_vec_parity() &&
+                    test_q8_pair_parity() && test_q_gate_split_and_sigmoid() &&
+                    test_qwen_mrope_layout() && test_qwen_attention_sequence() &&
                     test_q5_moe_vec_parity() && test_q6_moe_vec_parity() &&
                     test_q4_q5_top8_route() &&
                     test_q4_top8_route();

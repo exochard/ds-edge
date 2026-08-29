@@ -43257,3 +43257,67 @@ int ds4_gpu_matmul_q8_0_hc_expand_tensor(
 void ds4_gpu_set_glm_mtp_verify_mode(bool enabled) {
     (void)enabled;
 }
+
+/* The first Qwen3.5 hybrid graph is CUDA-only.  Keep these explicit stubs so
+ * its narrow C API does not change the link contract of the default Metal
+ * product; a future Metal graph must replace them as one coherent path. */
+int ds4_gpu_qwen35_gdn_decode_tensor(
+        ds4_gpu_tensor *out, ds4_gpu_tensor *conv_state,
+        ds4_gpu_tensor *ssm_state, const ds4_gpu_tensor *qkv,
+        const ds4_gpu_tensor *z, const ds4_gpu_tensor *beta,
+        const ds4_gpu_tensor *alpha, const ds4_gpu_tensor *conv_weight,
+        const ds4_gpu_tensor *dt_bias, const ds4_gpu_tensor *a_log,
+        const ds4_gpu_tensor *norm_weight, uint32_t key_heads,
+        uint32_t value_heads, uint32_t key_head_dim,
+        uint32_t value_head_dim, uint32_t conv_kernel, float eps) {
+    (void)out; (void)conv_state; (void)ssm_state; (void)qkv; (void)z;
+    (void)beta; (void)alpha; (void)conv_weight; (void)dt_bias; (void)a_log;
+    (void)norm_weight; (void)key_heads; (void)value_heads;
+    (void)key_head_dim; (void)value_head_dim; (void)conv_kernel; (void)eps;
+    return 0;
+}
+
+int ds4_gpu_qwen35_attention_tensor(
+        ds4_gpu_tensor *heads, ds4_gpu_tensor *q, ds4_gpu_tensor *k,
+        const ds4_gpu_tensor *v, ds4_gpu_tensor *key_cache,
+        ds4_gpu_tensor *value_cache, ds4_gpu_tensor *scores,
+        const ds4_gpu_tensor *rope_freqs, uint32_t layer, uint32_t pos,
+        uint32_t ctx_cap, uint32_t n_head, uint32_t n_head_kv,
+        uint32_t head_dim, uint32_t n_rot, float freq_base) {
+    (void)heads; (void)q; (void)k; (void)v; (void)key_cache;
+    (void)value_cache; (void)scores; (void)rope_freqs; (void)layer;
+    (void)pos; (void)ctx_cap; (void)n_head; (void)n_head_kv;
+    (void)head_dim; (void)n_rot; (void)freq_base;
+    return 0;
+}
+
+int ds4_gpu_qwen35_split_q_gate_tensor(
+        ds4_gpu_tensor *q, ds4_gpu_tensor *gate,
+        const ds4_gpu_tensor *q_gate, uint32_t n_head,
+        uint32_t head_dim) {
+    (void)q; (void)gate; (void)q_gate; (void)n_head; (void)head_dim;
+    return 0;
+}
+
+int ds4_gpu_qwen35_router_select_tensor(
+        ds4_gpu_tensor *selected, ds4_gpu_tensor *weights,
+        const ds4_gpu_tensor *logits, uint32_t n_expert,
+        uint32_t n_expert_used) {
+    (void)selected; (void)weights; (void)logits;
+    (void)n_expert; (void)n_expert_used;
+    return 0;
+}
+
+int ds4_gpu_sigmoid_mul_tensor(
+        ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
+        const ds4_gpu_tensor *gate, uint32_t n) {
+    (void)out; (void)x; (void)gate; (void)n;
+    return 0;
+}
+
+int ds4_gpu_sigmoid_scale_tensor(
+        ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
+        const ds4_gpu_tensor *gate, uint32_t n) {
+    (void)out; (void)x; (void)gate; (void)n;
+    return 0;
+}

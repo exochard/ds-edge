@@ -848,6 +848,13 @@ extern "C" int ds4_mmq_q4_K_vec(
         "ds4_mmq_q4_K_vec", W, X, out, M, 1, K, stream);
 }
 
+extern "C" int ds4_mmq_q4_K_dense_vec(
+        const void * W, const float * X, float * out,
+        int M, int N, int K, cudaStream_t stream) {
+    return ds4_mmq_dense_vec_impl<GGML_TYPE_Q4_K>(
+        "ds4_mmq_q4_K_dense_vec", W, X, out, M, N, K, stream);
+}
+
 extern "C" int ds4_mmq_q5_K_dense(
         const void * W, const float * X, float * out,
         int M, int N, int K, cudaStream_t stream) {
@@ -858,6 +865,13 @@ extern "C" int ds4_mmq_q6_K_dense(
         const void * W, const float * X, float * out,
         int M, int N, int K, cudaStream_t stream) {
     return ds4_mmq_dense_impl<GGML_TYPE_Q6_K>("ds4_mmq_q6_K_dense", W, X, out, M, N, K, stream);
+}
+
+extern "C" int ds4_mmq_q6_K_dense_vec(
+        const void * W, const float * X, float * out,
+        int M, int N, int K, cudaStream_t stream) {
+    return ds4_mmq_dense_vec_impl<GGML_TYPE_Q6_K>(
+        "ds4_mmq_q6_K_dense_vec", W, X, out, M, N, K, stream);
 }
 
 extern "C" int ds4_mmq_mxfp4_dense(
