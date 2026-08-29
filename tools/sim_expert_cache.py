@@ -247,10 +247,16 @@ class OptTier(Tier):
         if len(self.entries) >= self.capacity:
             while self.heap:
                 negative, candidate = heapq.heappop(self.heap)
-                if self.entries.get(candidate) == -negative:
-                    victim = candidate
-                    del self.entries[candidate]
-                    break
+                if self.entries.get(candidate) != -negative:
+                    continue
+                if -negative <= self.next_use[pos]:
+                    # Everything resident is needed sooner than the
+                    # candidate, so caching it would cost a nearer key.
+                    heapq.heappush(self.heap, (negative, candidate))
+                    return False, None
+                victim = candidate
+                del self.entries[candidate]
+                break
         self._record(key, pos)
         return True, victim
 
@@ -494,6 +500,11 @@ def make_gpu_tier(name, capacity, tokens, sequence, pin_fraction):
 
 def replay_two_tier(tokens, gpu_slots, host_slots, policy,
                     gpu_policy="lru", pin_fraction=0.25):
+    if policy == "inclusive" and gpu_policy == "pinned":
+        raise SystemExit(
+            "pinned residency and an inclusive host tier are incompatible: a "
+            "pinned key nothing requests ages out of the host tier while "
+            "staying in VRAM, so GPU residency stops being a subset")
     sequence = flatten(tokens)
     gpu = make_gpu_tier(gpu_policy, gpu_slots, tokens, sequence, pin_fraction)
     host = LruTier(host_slots)
@@ -604,6 +615,8 @@ def two_tier_args(argv):
     if "inclusive" in args.policy and any(
             slots < args.gpu_slots for slots in args.host_slots):
         parser.error("inclusive policy requires host slots >= GPU slots")
+    if "inclusive" in args.policy and "pinned" in args.gpu_policy:
+        parser.error("--gpu-policy pinned cannot pair with --policy inclusive")
     return args
 
 
