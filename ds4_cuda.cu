@@ -402,6 +402,67 @@ static uint64_t g_stream_host_total_evictions;
 static uint64_t g_stream_host_total_fill_bytes;
 static uint32_t g_stream_host_peak_slots;
 
+/* Decode stage profile: where a token's wall clock goes on the streaming
+ * routed-expert path. DS4_CUDA_DECODE_STAGE_PROFILE turns it on and the
+ * summary lands beside the cache summaries at release. It is deliberately
+ * not ds4.c's decode_stage_profile: that flag gates off the routed/shared
+ * overlap, so reusing it would time a schedule the release path never runs.
+ * Reader threads accumulate with relaxed atomics, which cost nothing while
+ * the profile is off because the whole update is behind the enable check. */
+typedef struct {
+    uint64_t entry_ready_ns;    /* waiting on the previous id-remap copy   */
+    uint64_t entry_compute_ns;  /* waiting on the previous routed GEMM     */
+    uint64_t entry_default_ns;  /* the same, default-stream variant        */
+    uint64_t entry_calls;
+    uint64_t host_serve_ns;     /* host-tier lookup, fill, and upload      */
+    uint64_t host_serve_calls;
+    uint64_t stage_batch_ns;    /* threaded SSD read plus upload enqueue   */
+    uint64_t stage_batch_calls;
+    uint64_t read_ns;           /* O_DIRECT pread, on the worker threads   */
+    uint64_t read_bytes;
+    uint64_t read_count;
+    uint64_t ring_wait_ns;      /* worker waiting for a staging slot       */
+    uint64_t consume_wait_ns;   /* worker waiting for the uploader         */
+    uint64_t upload_span_us;    /* device-side span of an upload batch     */
+    uint64_t upload_batches;
+} cuda_stream_stage_profile;
+
+static cuda_stream_stage_profile g_stream_stage_profile;
+static cudaEvent_t g_stream_upload_begin_event;
+static cudaEvent_t g_stream_upload_end_event;
+static int g_stream_upload_span_recorded;
+
+static int cuda_stream_stage_profile_enabled(void) {
+    static int enabled = -1;
+    if (enabled < 0) {
+        enabled = getenv("DS4_CUDA_DECODE_STAGE_PROFILE") != NULL ? 1 : 0;
+    }
+    return enabled;
+}
+
+static uint64_t cuda_stream_now_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+static void cuda_stream_profile_add(uint64_t *sink, uint64_t delta) {
+    __atomic_fetch_add(sink, delta, __ATOMIC_RELAXED);
+}
+
+/* Scope timer. The streaming helpers return early in several places, and a
+ * guard keeps the accounting honest without an exit path through each one. */
+struct cuda_stream_profile_scope {
+    uint64_t *sink;
+    uint64_t start;
+    explicit cuda_stream_profile_scope(uint64_t *target)
+        : sink(cuda_stream_stage_profile_enabled() ? target : NULL),
+          start(sink != NULL ? cuda_stream_now_ns() : 0) {}
+    ~cuda_stream_profile_scope() {
+        if (sink) cuda_stream_profile_add(sink, cuda_stream_now_ns() - start);
+    }
+};
+
 static void cuda_stream_persistent_cache_release(void);
 static void cuda_stream_host_tier_release(void);
 
@@ -509,6 +570,15 @@ static void cuda_stream_selected_cache_release(void) {
     if (g_stream_selected_upload_stream) {
         (void)cudaStreamSynchronize(g_stream_selected_upload_stream);
     }
+    if (g_stream_upload_begin_event) {
+        (void)cudaEventDestroy(g_stream_upload_begin_event);
+        g_stream_upload_begin_event = NULL;
+    }
+    if (g_stream_upload_end_event) {
+        (void)cudaEventDestroy(g_stream_upload_end_event);
+        g_stream_upload_end_event = NULL;
+    }
+    g_stream_upload_span_recorded = 0;
     if (g_stream_selected_ready_event) {
         if (g_stream_selected_ready_recorded) {
             (void)cudaEventSynchronize(g_stream_selected_ready_event);
@@ -2904,13 +2974,35 @@ static int cuda_stream_selected_stage_pool_alloc(uint64_t bytes) {
     return 1;
 }
 
+/* Timing-enabled pair for the upload-batch span. The ready event cannot
+ * serve here: it is created with cudaEventDisableTiming because the decode
+ * stream only ever waits on it. */
+static int cuda_stream_upload_span_events_ensure(void) {
+    if (g_stream_upload_begin_event && g_stream_upload_end_event) return 1;
+    if (!g_stream_upload_begin_event &&
+        cudaEventCreate(&g_stream_upload_begin_event) != cudaSuccess) {
+        (void)cudaGetLastError();
+        g_stream_upload_begin_event = NULL;
+        return 0;
+    }
+    if (!g_stream_upload_end_event &&
+        cudaEventCreate(&g_stream_upload_end_event) != cudaSuccess) {
+        (void)cudaGetLastError();
+        g_stream_upload_end_event = NULL;
+        return 0;
+    }
+    return 1;
+}
+
 static void cuda_stream_selected_read_worker(
         cuda_stream_selected_read_batch *batch,
         uint32_t worker_id,
         uint32_t worker_count) {
     const std::vector<cuda_stream_selected_copy> &copies = *batch->copies;
     for (uint32_t i = worker_id; i < copies.size(); i += worker_count) {
+        const int profile = cuda_stream_stage_profile_enabled();
         const uint32_t bi = i % g_stream_selected_stage_count;
+        const uint64_t ring_t0 = profile ? cuda_stream_now_ns() : 0;
         if (g_stream_selected_stage_recorded[bi] &&
             cudaEventSynchronize(g_stream_selected_stage_event[bi]) !=
                 cudaSuccess) {
@@ -2921,9 +3013,15 @@ static void cuda_stream_selected_read_worker(
             return;
         }
 
+        if (profile) {
+            cuda_stream_profile_add(&g_stream_stage_profile.ring_wait_ns,
+                                    cuda_stream_now_ns() - ring_t0);
+        }
+
         const cuda_stream_selected_copy &copy = copies[i];
         const char *payload = NULL;
         bool ok;
+        const uint64_t read_t0 = profile ? cuda_stream_now_ns() : 0;
         if (copy.packed_entry) {
             char error[256] = {0};
             ok = ds4_expert_pack_read_record(
@@ -2940,6 +3038,13 @@ static void cuda_stream_selected_read_worker(
                     copy.bytes,
                     &payload) != 0;
         }
+        if (profile) {
+            cuda_stream_profile_add(&g_stream_stage_profile.read_ns,
+                                    cuda_stream_now_ns() - read_t0);
+            cuda_stream_profile_add(&g_stream_stage_profile.read_bytes,
+                                    copy.bytes);
+            cuda_stream_profile_add(&g_stream_stage_profile.read_count, 1);
+        }
         std::unique_lock<std::mutex> lock(batch->mutex);
         batch->states[i] = ok ? 1 : 2;
         if (ok) {
@@ -2949,9 +3054,14 @@ static void cuda_stream_selected_read_worker(
         }
         batch->condition.notify_all();
         if (!ok) return;
+        const uint64_t consume_t0 = profile ? cuda_stream_now_ns() : 0;
         batch->condition.wait(lock, [batch, i] {
             return batch->consumed[i] != 0 || batch->failed;
         });
+        if (profile) {
+            cuda_stream_profile_add(&g_stream_stage_profile.consume_wait_ns,
+                                    cuda_stream_now_ns() - consume_t0);
+        }
         if (batch->failed) return;
     }
 }
@@ -2959,6 +3069,11 @@ static void cuda_stream_selected_read_worker(
 static int cuda_stream_selected_copy_blocks_readahead(
         const std::vector<cuda_stream_selected_copy> &copies) {
     if (copies.empty()) return 1;
+    cuda_stream_profile_scope batch_timer(
+            &g_stream_stage_profile.stage_batch_ns);
+    if (cuda_stream_stage_profile_enabled()) {
+        cuda_stream_profile_add(&g_stream_stage_profile.stage_batch_calls, 1);
+    }
     if (g_model_fd < 0 ||
         (g_model_fd_host_base != NULL &&
          copies[0].model_map != g_model_fd_host_base)) {
@@ -3023,6 +3138,16 @@ static int cuda_stream_selected_copy_blocks_readahead(
     }
 
     int ok = 1;
+    const int profile_batch = cuda_stream_stage_profile_enabled();
+    if (profile_batch && g_stream_selected_upload_stream &&
+        cuda_stream_upload_span_events_ensure()) {
+        if (cudaEventRecord(g_stream_upload_begin_event,
+                            g_stream_selected_upload_stream) == cudaSuccess) {
+            g_stream_upload_span_recorded = 1;
+        } else {
+            (void)cudaGetLastError();
+        }
+    }
     for (uint32_t i = 0; i < copies.size(); i++) {
         std::unique_lock<std::mutex> lock(batch.mutex);
         batch.condition.wait(lock, [&batch, i] {
@@ -3092,6 +3217,14 @@ static int cuda_stream_selected_copy_blocks_readahead(
         batch.consumed[i] = 1;
         lock.unlock();
         batch.condition.notify_all();
+    }
+
+    if (g_stream_upload_span_recorded) {
+        if (cudaEventRecord(g_stream_upload_end_event,
+                            g_stream_selected_upload_stream) != cudaSuccess) {
+            (void)cudaGetLastError();
+            g_stream_upload_span_recorded = 0;
+        }
     }
 
     {
@@ -3361,6 +3494,44 @@ static int cuda_selected_readback_stream_ensure(void) {
     return 1;
 }
 
+/* One line per stage, in the order a request meets them. read-GB/s is the
+ * rate the O_DIRECT workers actually achieved; upload-span is the device
+ * time from the first to the last copy of a batch and includes stream idle
+ * while a read is outstanding, so it measures the schedule rather than the
+ * link. */
+static void cuda_stream_stage_profile_report(void) {
+    const cuda_stream_stage_profile *p = &g_stream_stage_profile;
+    if (!cuda_stream_stage_profile_enabled()) return;
+    if (p->entry_calls == 0 && p->read_count == 0) return;
+    const double read_s = (double)p->read_ns / 1.0e9;
+    const double read_rate = read_s > 0.0 ?
+            (double)p->read_bytes / read_s / 1.0e9 : 0.0;
+    fprintf(stderr,
+            "ds4: CUDA decode stage profile: layer-loads=%llu "
+            "entry-ready=%.1f ms entry-compute=%.1f ms entry-default=%.1f ms "
+            "host-serve=%.1f ms (%llu) stage-batch=%.1f ms (%llu) "
+            "read=%.1f ms (%llu reads, %.2f GiB, %.2f GB/s) "
+            "ring-wait=%.1f ms consume-wait=%.1f ms "
+            "upload-span=%.1f ms (%llu batches)\n",
+            (unsigned long long)p->entry_calls,
+            (double)p->entry_ready_ns / 1.0e6,
+            (double)p->entry_compute_ns / 1.0e6,
+            (double)p->entry_default_ns / 1.0e6,
+            (double)p->host_serve_ns / 1.0e6,
+            (unsigned long long)p->host_serve_calls,
+            (double)p->stage_batch_ns / 1.0e6,
+            (unsigned long long)p->stage_batch_calls,
+            (double)p->read_ns / 1.0e6,
+            (unsigned long long)p->read_count,
+            (double)p->read_bytes / 1073741824.0,
+            read_rate,
+            (double)p->ring_wait_ns / 1.0e6,
+            (double)p->consume_wait_ns / 1.0e6,
+            (double)p->upload_span_us / 1000.0,
+            (unsigned long long)p->upload_batches);
+    memset(&g_stream_stage_profile, 0, sizeof(g_stream_stage_profile));
+}
+
 static void cuda_stream_persistent_cache_fold_stats(void) {
     cuda_stream_expert_persistent_cache *cache =
             &g_stream_expert_persistent_cache;
@@ -3427,6 +3598,7 @@ static void cuda_stream_persistent_cache_release(void) {
         g_stream_host_total_evictions = 0;
         g_stream_host_total_fill_bytes = 0;
         g_stream_host_peak_slots = 0;
+        cuda_stream_stage_profile_report();
     }
     if (cache->arena) (void)cudaFree(cache->arena);
     free(cache->key_for_physical);
@@ -4641,9 +4813,16 @@ static int cuda_stream_persistent_cache_load_selected(
      * the GPU tier never takes collateral damage. */
     int host_served = 0;
     if (host_active) {
+        const int host_profile = cuda_stream_stage_profile_enabled();
+        const uint64_t host_t0 = host_profile ? cuda_stream_now_ns() : 0;
         host_served = cuda_stream_host_tier_serve(
                 table, compact_ids, load_miss, physical_for_compact,
                 load_order);
+        if (host_profile) {
+            cuda_stream_profile_add(&g_stream_stage_profile.host_serve_ns,
+                                    cuda_stream_now_ns() - host_t0);
+            cuda_stream_profile_add(&g_stream_stage_profile.host_serve_calls, 1);
+        }
         if (!host_served) {
             if (g_stream_selected_upload_stream &&
                 !cuda_ok(cudaStreamSynchronize(g_stream_selected_upload_stream),
@@ -30650,27 +30829,66 @@ static int cuda_stream_selected_cache_begin_load(
             fputc('\n', trace_fp);
         }
     }
+    /* These waits are what a double-buffered compact table would delete:
+     * the compact gate/up/down triple is a single allocation, so the next
+     * layer cannot overwrite it until the previous layer's routed GEMM has
+     * read it. Timed apart because only the compute wait is a real hazard
+     * guard; the ready wait is implied by it whenever compute ran. */
+    const int entry_profile = cuda_stream_stage_profile_enabled();
+    if (entry_profile) {
+        cuda_stream_profile_add(&g_stream_stage_profile.entry_calls, 1);
+    }
     if (g_stream_selected_ready_event && g_stream_selected_ready_recorded) {
+        const uint64_t t0 = entry_profile ? cuda_stream_now_ns() : 0;
         if (!cuda_ok(cudaEventSynchronize(g_stream_selected_ready_event),
                      "stream selected expert previous load wait")) {
             return 0;
         }
+        if (entry_profile) {
+            cuda_stream_profile_add(&g_stream_stage_profile.entry_ready_ns,
+                                    cuda_stream_now_ns() - t0);
+        }
         g_stream_selected_ready_recorded = 0;
+    }
+    /* The upload batch's end event precedes the ready event on the same
+     * stream, so by here the span is complete and readable without a sync
+     * of its own. */
+    if (entry_profile && g_stream_upload_span_recorded) {
+        float span_ms = 0.0f;
+        if (cudaEventElapsedTime(&span_ms, g_stream_upload_begin_event,
+                                 g_stream_upload_end_event) == cudaSuccess) {
+            cuda_stream_profile_add(&g_stream_stage_profile.upload_span_us,
+                                    (uint64_t)(span_ms * 1000.0f));
+            cuda_stream_profile_add(&g_stream_stage_profile.upload_batches, 1);
+        } else {
+            (void)cudaGetLastError();
+        }
+        g_stream_upload_span_recorded = 0;
     }
     if (g_stream_selected_compute_done_event &&
         g_stream_selected_compute_done_recorded) {
+        const uint64_t t0 = entry_profile ? cuda_stream_now_ns() : 0;
         if (!cuda_ok(cudaEventSynchronize(g_stream_selected_compute_done_event),
                      "stream selected expert previous compute wait")) {
             return 0;
+        }
+        if (entry_profile) {
+            cuda_stream_profile_add(&g_stream_stage_profile.entry_compute_ns,
+                                    cuda_stream_now_ns() - t0);
         }
         g_stream_selected_compute_done_recorded = 0;
     }
     if (g_stream_selected_default_compute_done_event &&
         g_stream_selected_default_compute_done_recorded) {
+        const uint64_t t0 = entry_profile ? cuda_stream_now_ns() : 0;
         if (!cuda_ok(cudaEventSynchronize(
                          g_stream_selected_default_compute_done_event),
                      "stream selected expert previous default-stream compute wait")) {
             return 0;
+        }
+        if (entry_profile) {
+            cuda_stream_profile_add(&g_stream_stage_profile.entry_default_ns,
+                                    cuda_stream_now_ns() - t0);
         }
         g_stream_selected_default_compute_done_recorded = 0;
     }
