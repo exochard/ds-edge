@@ -49,3 +49,5 @@ __pycache__/
 /tests/test_qwen35_cuda
 /tests/test_qwen35_tokenizer
 cufile.log
+/tools/h2d_probe
+/speed-bench/streaming-baseline/
