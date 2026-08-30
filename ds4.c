@@ -19101,7 +19101,8 @@ static bool metal_graph_cuda_stream_prefill_batch_selected_addr_enabled(
         const bool iq2 =
             layer->ffn_gate_exps->type == DS4_TENSOR_IQ2_XXS &&
             layer->ffn_up_exps->type == DS4_TENSOR_IQ2_XXS &&
-            layer->ffn_down_exps->type == DS4_TENSOR_Q2_K;
+            (layer->ffn_down_exps->type == DS4_TENSOR_Q2_K ||
+             layer->ffn_down_exps->type == DS4_TENSOR_IQ2_XXS);
         if (q4 || iq2) return true;
     }
     return false;
@@ -21697,10 +21698,14 @@ static bool metal_graph_decode_cuda_selected_slots_expected(
         layer->ffn_up_exps->type == DS4_TENSOR_Q4_K &&
         layer->ffn_down_exps->type == DS4_TENSOR_Q4_K &&
         getenv("DS4_METAL_DISABLE_Q4_SELECTED_EXPERT_VIEWS") == NULL;
+    /* Routed experts are IQ2_XXS on the gate side; the down projection is
+     * Q2_K in the shipped artifact and IQ2_XXS in a uniformly IQ2 one.  Both
+     * stream through the same selected-expert slots. */
     const bool iq2 =
         layer->ffn_gate_exps->type == DS4_TENSOR_IQ2_XXS &&
         layer->ffn_up_exps->type == DS4_TENSOR_IQ2_XXS &&
-        layer->ffn_down_exps->type == DS4_TENSOR_Q2_K &&
+        (layer->ffn_down_exps->type == DS4_TENSOR_Q2_K ||
+         layer->ffn_down_exps->type == DS4_TENSOR_IQ2_XXS) &&
         getenv("DS4_METAL_DISABLE_IQ2_SELECTED_EXPERT_VIEWS") == NULL;
     const bool mxfp4 =
         layer->ffn_gate_exps->type == DS4_TENSOR_MXFP4 &&
