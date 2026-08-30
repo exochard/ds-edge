@@ -7,7 +7,11 @@
 #include <time.h>
 #include <stdlib.h>
 
-#define SLOT_BYTES 6488064ull
+/* The three GGUF fills are not equal: gate and up are iq2_xxs, down is q2_K. */
+#define GATE_BYTES 2162688ull
+#define UP_BYTES   2162688ull
+#define DOWN_BYTES 2752512ull
+#define SLOT_BYTES (GATE_BYTES + UP_BYTES + DOWN_BYTES)
 #define ITERS 200
 
 static double now_sec(void) {
@@ -26,12 +30,12 @@ static void run(const char *label, void *host, void *dev, int split3) {
     const double t0 = now_sec();
     for (int i = 0; i < ITERS; i++) {
         if (split3) {
-            const size_t third = SLOT_BYTES / 3;
-            cudaMemcpyAsync(dev, host, third, cudaMemcpyHostToDevice, s);
-            cudaMemcpyAsync((char *)dev + third, (char *)host + third,
-                            third, cudaMemcpyHostToDevice, s);
-            cudaMemcpyAsync((char *)dev + 2 * third, (char *)host + 2 * third,
-                            SLOT_BYTES - 2 * third, cudaMemcpyHostToDevice, s);
+            cudaMemcpyAsync(dev, host, GATE_BYTES, cudaMemcpyHostToDevice, s);
+            cudaMemcpyAsync((char *)dev + GATE_BYTES, (char *)host + GATE_BYTES,
+                            UP_BYTES, cudaMemcpyHostToDevice, s);
+            cudaMemcpyAsync((char *)dev + GATE_BYTES + UP_BYTES,
+                            (char *)host + GATE_BYTES + UP_BYTES,
+                            DOWN_BYTES, cudaMemcpyHostToDevice, s);
         } else {
             cudaMemcpyAsync(dev, host, SLOT_BYTES, cudaMemcpyHostToDevice, s);
         }
