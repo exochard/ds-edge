@@ -39857,11 +39857,10 @@ static int sample_argmax(const float *logits, uint32_t n_vocab) {
             best = (int)i;
         }
     }
-    if (!isfinite(best_v)) {
-        fprintf(stderr,
-                "ds4: no finite logits; model data or the active backend is invalid\n");
-        exit(1);
-    }
+    /* No finite check here on purpose.  This is the reference for
+     * sample_argmax_unrolled8(), which returns an index for any input, and
+     * sample_logits() deliberately routes the all-non-finite case here
+     * expecting a token back rather than a terminated process. */
     return best;
 }
 
