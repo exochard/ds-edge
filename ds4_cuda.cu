@@ -28634,8 +28634,14 @@ static int routed_moe_launch(
              (getenv("DS4_CUDA_MOE_NO_Q4_SORTED") == NULL &&
               getenv("DS4_CUDA_MOE_NO_EXPERT_TILES") == NULL &&
               getenv("DS4_CUDA_MOE_TILE4") == NULL));
+        /* The sorted and expert-tile down kernels read cuda_block_q2_K, which
+         * was safe while IQ2 gate/up always came with a Q2_K down.  A uniformly
+         * IQ2_XXS expert set has to steer off them the way q4k_path does, or
+         * every multi-token batch that misses the MMQ tier decodes IQ2_XXS
+         * bytes as Q2_K.  Gate and up then run moe_gate_up_mid_qwarp32_kernel
+         * and down runs moe_down_iq2_qwarp32_kernel, both token-indexed. */
         const uint32_t use_sorted_pairs =
-            n_tokens > 1u &&
+            n_tokens > 1u && !iq2w2_path &&
             (owned_filtered || !q4k_path || use_q4_sorted_pairs);
         const uint32_t use_expert_tiles =
             use_sorted_pairs &&

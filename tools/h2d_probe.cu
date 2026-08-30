@@ -7,11 +7,13 @@
 #include <time.h>
 #include <stdlib.h>
 
-/* The three GGUF fills are not equal: gate and up are iq2_xxs, down is q2_K. */
-#define GATE_BYTES 2162688ull
-#define UP_BYTES   2162688ull
-#define DOWN_BYTES 2752512ull
-#define SLOT_BYTES (GATE_BYTES + UP_BYTES + DOWN_BYTES)
+/* The three GGUF fills need not be equal.  In the shipped Flash arm gate and up
+ * are iq2_xxs and down is q2_K; in a uniformly iq2_xxs arm all three match.
+ * Pass the three sizes to probe a different artifact. */
+static unsigned long long gate_bytes = 2162688ull;
+static unsigned long long up_bytes   = 2162688ull;
+static unsigned long long down_bytes = 2752512ull;
+static unsigned long long slot_bytes;
 #define ITERS 200
 
 static double now_sec(void) {
@@ -21,6 +23,10 @@ static double now_sec(void) {
 }
 
 static void run(const char *label, void *host, void *dev, int split3) {
+    const unsigned long long SLOT_BYTES = slot_bytes;
+    const unsigned long long GATE_BYTES = gate_bytes;
+    const unsigned long long UP_BYTES = up_bytes;
+    const unsigned long long DOWN_BYTES = down_bytes;
     cudaStream_t s;
     cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking);
     for (int w = 0; w < 10; w++) {
@@ -47,7 +53,17 @@ static void run(const char *label, void *host, void *dev, int split3) {
     cudaStreamDestroy(s);
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    if (argc == 4) {
+        gate_bytes = strtoull(argv[1], NULL, 10);
+        up_bytes = strtoull(argv[2], NULL, 10);
+        down_bytes = strtoull(argv[3], NULL, 10);
+    } else if (argc != 1) {
+        fprintf(stderr, "usage: %s [gate_bytes up_bytes down_bytes]\n", argv[0]);
+        return 2;
+    }
+    slot_bytes = gate_bytes + up_bytes + down_bytes;
+    const unsigned long long SLOT_BYTES = slot_bytes;
     void *dev = NULL, *pinned = NULL;
     void *pageable = malloc(SLOT_BYTES);
     if (cudaMalloc(&dev, SLOT_BYTES) != cudaSuccess ||
