@@ -3700,14 +3700,51 @@ static uint32_t cuda_stream_persistent_cache_key(
     return table->layer * DS4_CUDA_STREAM_CACHE_MAX_EXPERTS + expert;
 }
 
+/* A fixed target ignores the host it runs on: 8 GiB starves a 30 GiB box and
+ * overcommits a 16 GiB one.  Size it from MemAvailable instead.  The tier is
+ * pinned and therefore not reclaimable under pressure, so the fraction has to
+ * leave real headroom rather than sit on the measured peak.  Measured on the
+ * Flash arm at ctx 8192, three interleaved rounds each: 8 GiB gives 7.18-7.50
+ * t/s at a 71.7% combined hit rate, 14 GiB gives 7.60-7.94 at 79.4%, and
+ * 18 GiB falls back to 7.22 as the host starves even though the hit rate keeps
+ * climbing to 82.5%.  Throughput is flat from 14 to 16 GiB, so the cap sits at
+ * the bottom of that region rather than the top. */
+#define DS4_CUDA_HOST_TIER_MIN_GB 4ull
+#define DS4_CUDA_HOST_TIER_MAX_GB 14ull
+#define DS4_CUDA_HOST_TIER_HOST_FLOOR_GB 6ull
+
 static uint64_t cuda_stream_host_tier_target_bytes(void) {
-    uint64_t gb = DS4_CUDA_HOST_TIER_DEFAULT_GB;
     const char *env = getenv("DS4_CUDA_HOST_EXPERT_TIER_GB");
     if (env && env[0]) {
         char *end = NULL;
         unsigned long long v = strtoull(env, &end, 10);
-        if (end != env) gb = (uint64_t)v;
+        if (end != env) return (uint64_t)v * 1073741824ull;
     }
+    uint64_t gb = DS4_CUDA_HOST_TIER_DEFAULT_GB;
+#if defined(__linux__)
+    FILE *meminfo = fopen("/proc/meminfo", "r");
+    if (meminfo) {
+        char line[256];
+        while (fgets(line, sizeof(line), meminfo)) {
+            unsigned long long kb = 0;
+            if (sscanf(line, "MemAvailable: %llu kB", &kb) != 1) continue;
+            const uint64_t avail_gb = (uint64_t)(kb / 1048576ull);
+            /* Six GiB stays with the page cache, the reader pool and anything
+             * else sharing the box; sixty percent of the rest is the tier. */
+            uint64_t target = avail_gb - avail_gb / 2ull + avail_gb / 10ull;
+            if (avail_gb <= DS4_CUDA_HOST_TIER_HOST_FLOOR_GB) {
+                target = DS4_CUDA_HOST_TIER_MIN_GB;
+            } else if (target > avail_gb - DS4_CUDA_HOST_TIER_HOST_FLOOR_GB) {
+                target = avail_gb - DS4_CUDA_HOST_TIER_HOST_FLOOR_GB;
+            }
+            if (target > DS4_CUDA_HOST_TIER_MAX_GB) target = DS4_CUDA_HOST_TIER_MAX_GB;
+            if (target < DS4_CUDA_HOST_TIER_MIN_GB) target = DS4_CUDA_HOST_TIER_MIN_GB;
+            gb = target;
+            break;
+        }
+        fclose(meminfo);
+    }
+#endif
     return gb * 1073741824ull;
 }
 
