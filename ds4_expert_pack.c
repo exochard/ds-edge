@@ -1650,6 +1650,48 @@ int ds4_expert_pack_read_record(const ds4_expert_pack *pack,
     return 1;
 }
 
+int ds4_expert_pack_read_span(const ds4_expert_pack *pack,
+                              const ds4_expert_pack_entry *entry,
+                              uint64_t payload_offset,
+                              void *destination,
+                              uint64_t destination_bytes,
+                              char *error,
+                              size_t error_size) {
+    uint64_t file_offset;
+    if (!pack || pack->fd < 0 || !entry || !destination ||
+        payload_offset > entry->payload_bytes ||
+        destination_bytes == 0 ||
+        destination_bytes > entry->payload_bytes - payload_offset ||
+        entry->record_file_offset > UINT64_MAX - payload_offset) {
+        set_error(error, error_size, "expert-pack span is outside its payload");
+        return 0;
+    }
+    file_offset = entry->record_file_offset + payload_offset;
+
+    /* O_DIRECT has a stricter contract than the sidecar format: individual
+     * tensors are contiguous but not guaranteed to be alignment-sized.  Keep
+     * its fast path when possible, and otherwise read exactly this bounded
+     * component through the normal descriptor instead of reconstructing the
+     * old full-record dependency. */
+    const int direct_ok = pack->direct_fd >= 0 && pack->alignment != 0 &&
+        (uintptr_t)destination % pack->alignment == 0 &&
+        file_offset % pack->alignment == 0 &&
+        destination_bytes % pack->alignment == 0;
+    const int fd = direct_ok ? pack->direct_fd : pack->fd;
+    if (!pread_full(fd, destination, destination_bytes, file_offset)) {
+        set_error(error, error_size, "expert-pack span read failed: %s",
+                  strerror(errno));
+        return 0;
+    }
+#if defined(POSIX_FADV_DONTNEED)
+    if (!direct_ok) {
+        (void)posix_fadvise(pack->fd, (off_t)file_offset,
+                            (off_t)destination_bytes, POSIX_FADV_DONTNEED);
+    }
+#endif
+    return 1;
+}
+
 static int verify_records(const char *model_path, const char *pack_path,
                           ds4_expert_pack_summary *summary,
                           char *error, size_t error_size) {

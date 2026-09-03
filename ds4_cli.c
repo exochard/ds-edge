@@ -38,6 +38,16 @@ static bool cli_splitkv_spec_requested(void) {
     return cli_env_flag_enabled("DS4_CUDA_SPLITKV_SPEC", false);
 }
 
+/* A temperature-zero command is the reproducible control path.  Merely
+ * loading an MTP head used to change it into speculative decoding, which made
+ * two otherwise identical CLI invocations unsuitable for a performance A/B.
+ * Positive-temperature requests retain opportunistic speculation; a greedy
+ * speculative experiment has to opt in visibly through this diagnostic knob. */
+static bool cli_mtp_spec_requested(float temperature) {
+    return temperature > 0.0f ||
+        cli_env_flag_enabled("DS4_MTP_SPEC_ENABLE", false);
+}
+
 static bool cli_greedy_fast_attention_requested(void) {
     if (!cli_env_flag_enabled("DS4_CUDA_NO_GREEDY_SPLITKV", false) &&
         cli_env_flag_enabled("DS4_CUDA_GREEDY_SPLITKV", false))
@@ -576,10 +586,10 @@ static int run_sampled_generation(ds4_engine *engine, const cli_config *cfg, con
     uint64_t rng = cfg->gen.seed ? cfg->gen.seed :
         ((uint64_t)time(NULL) ^ ((uint64_t)getpid() << 32) ^ (uint64_t)clock());
     int generated = 0;
+    const bool mtp_speculative = ds4_engine_mtp_draft_tokens(engine) > 1 &&
+        cli_mtp_spec_requested(cfg->gen.temperature);
     const bool speculative_argmax = cfg->gen.temperature <= 0.0f &&
-        ((ds4_engine_mtp_draft_tokens(engine) > 1 &&
-          getenv("DS4_MTP_SPEC_DISABLE") == NULL) ||
-         cli_splitkv_spec_requested());
+        (mtp_speculative || cli_splitkv_spec_requested());
     const bool greedy_argmax = cfg->gen.temperature <= 0.0f &&
         cli_greedy_argmax_requested(speculative_argmax);
     bool have_greedy_next = false;
@@ -598,8 +608,7 @@ static int run_sampled_generation(ds4_engine *engine, const cli_config *cfg, con
 
         int toks[17];
         int ntok = 0;
-        if (ds4_engine_mtp_draft_tokens(engine) > 1 &&
-            getenv("DS4_MTP_SPEC_DISABLE") == NULL) {
+        if (mtp_speculative) {
             cli_dist_busy_set(cfg, true);
             ntok = ds4_session_eval_speculative(
                 session, token, max_tokens - generated,
@@ -1478,10 +1487,10 @@ static int run_chat_turn(ds4_engine *engine, cli_config *cfg, repl_chat *chat, c
     uint64_t rng = cfg->gen.seed ? cfg->gen.seed :
         ((uint64_t)time(NULL) ^ ((uint64_t)getpid() << 32) ^ (uint64_t)clock());
     int generated = 0;
+    const bool mtp_speculative = ds4_engine_mtp_draft_tokens(engine) > 1 &&
+        cli_mtp_spec_requested(cfg->gen.temperature);
     const bool speculative_argmax = cfg->gen.temperature <= 0.0f &&
-        ((ds4_engine_mtp_draft_tokens(engine) > 1 &&
-          getenv("DS4_MTP_SPEC_DISABLE") == NULL) ||
-         cli_splitkv_spec_requested());
+        (mtp_speculative || cli_splitkv_spec_requested());
     const bool greedy_argmax = cfg->gen.temperature <= 0.0f &&
         cli_greedy_argmax_requested(speculative_argmax);
     bool have_greedy_next = false;
@@ -1504,8 +1513,7 @@ static int run_chat_turn(ds4_engine *engine, cli_config *cfg, repl_chat *chat, c
 
         int toks[17];
         int ntok = 0;
-        if (ds4_engine_mtp_draft_tokens(engine) > 1 &&
-            getenv("DS4_MTP_SPEC_DISABLE") == NULL) {
+        if (mtp_speculative) {
             cli_dist_busy_set(cfg, true);
             ntok = ds4_session_eval_speculative(
                 chat->session, token, max_tokens - generated,

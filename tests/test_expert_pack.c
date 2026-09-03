@@ -274,6 +274,27 @@ int main(void) {
     if (bytes[0] != 8 || bytes[8] != 40 || bytes[16] != 72) {
         result = fail("packed gate/up/down order mismatch", NULL);
     }
+    uint8_t component[TEST_TENSOR_BYTES] = {0};
+    if (!result &&
+        (!ds4_expert_pack_read_span(&pack, entry, 0, component,
+                                    entry->gate_bytes, error, sizeof(error)) ||
+         component[0] != 8 ||
+         !ds4_expert_pack_read_span(&pack, entry, entry->gate_bytes,
+                                    component, entry->up_bytes,
+                                    error, sizeof(error)) ||
+         component[0] != 40 ||
+         !ds4_expert_pack_read_span(&pack, entry,
+                                    entry->gate_bytes + entry->up_bytes,
+                                    component, entry->down_bytes,
+                                    error, sizeof(error)) ||
+         component[0] != 72)) {
+        result = fail("packed component read mismatch", error);
+    }
+    if (!result &&
+        ds4_expert_pack_read_span(&pack, entry, entry->payload_bytes,
+                                  component, 1, error, sizeof(error))) {
+        result = fail("packed component read accepted payload overrun", NULL);
+    }
     record_offset = entry->record_file_offset;
     free(record);
     ds4_expert_pack_close(&pack);

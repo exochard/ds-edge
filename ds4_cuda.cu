@@ -494,6 +494,21 @@ static int cuda_expert_pack_verify_reads(void) {
     return cache;
 }
 
+/* The packed sidecar normally trades three independently pipelined reads for
+ * one faster large read.  This diagnostic reverses only the dependency: the
+ * artifact stays source-verified and contiguous, but each payload component
+ * becomes uploadable as soon as its bounded read completes.  It is off until
+ * a matched protected-host run proves that the additional read submission is
+ * worth more than the raw path's accidental pipeline. */
+static int cuda_expert_pack_sectioned_reads(void) {
+    static int cache = -1;
+    if (cache < 0) {
+        const char *env = getenv("DS4_CUDA_EXPERT_PACK_SECTIONS");
+        cache = env && env[0] && env[0] != '0';
+    }
+    return cache && !cuda_expert_pack_verify_reads();
+}
+
 static uint64_t cuda_stream_io_alignment(void) {
     uint64_t alignment = g_model_direct_align > 1 ?
             g_model_direct_align : 1;
@@ -957,7 +972,69 @@ struct cuda_stream_selected_copy {
     const ds4_expert_pack_entry *packed_entry;
     char       *up_dst;
     char       *down_dst;
+    uint8_t     packed_component; /* 0 = complete record, 1..3 = payload span */
 };
+
+/* Sidecar payloads are gate, up, then down without padding between them.
+ * Keep that one format invariant checked here so the persistent cache, the
+ * compact cache, and the host tier cannot drift into subtly different spans. */
+static int cuda_expert_pack_component_layout(
+        const ds4_expert_pack_entry *entry, uint32_t component,
+        uint64_t *payload_offset, uint64_t *payload_bytes) {
+    if (!entry || component >= 3u || !payload_offset || !payload_bytes ||
+        entry->record_bytes == 0 || entry->payload_bytes > entry->record_bytes ||
+        entry->gate_bytes > entry->payload_bytes ||
+        entry->up_bytes > entry->payload_bytes - entry->gate_bytes ||
+        entry->down_bytes != entry->payload_bytes - entry->gate_bytes -
+                entry->up_bytes) {
+        return 0;
+    }
+    if (component == 0u) {
+        *payload_offset = 0;
+        *payload_bytes = entry->gate_bytes;
+    } else if (component == 1u) {
+        *payload_offset = entry->gate_bytes;
+        *payload_bytes = entry->up_bytes;
+    } else {
+        *payload_offset = entry->gate_bytes + entry->up_bytes;
+        *payload_bytes = entry->down_bytes;
+    }
+    return *payload_bytes != 0;
+}
+
+static int cuda_stream_selected_append_packed_copies(
+        std::vector<cuda_stream_selected_copy> *copies,
+        const void *model_map, uint64_t model_size,
+        const ds4_expert_pack_entry *entry,
+        char *gate_dst, char *up_dst, char *down_dst) {
+    uint64_t ignored_offset, ignored_bytes;
+    if (!copies || !entry || !gate_dst || !up_dst || !down_dst ||
+        !cuda_expert_pack_component_layout(entry, 2u, &ignored_offset,
+                                            &ignored_bytes)) {
+        return 0;
+    }
+    if (!cuda_expert_pack_sectioned_reads()) {
+        copies->push_back({gate_dst, model_map, model_size,
+                           entry->record_file_offset, entry->record_bytes,
+                           entry, up_dst, down_dst, 0});
+        return 1;
+    }
+    char *component_dst[3] = {gate_dst, up_dst, down_dst};
+    for (uint32_t component = 0; component < 3u; component++) {
+        uint64_t component_offset, component_bytes;
+        if (!cuda_expert_pack_component_layout(entry, component,
+                                               &component_offset,
+                                               &component_bytes) ||
+            component_offset > UINT64_MAX - entry->record_file_offset) {
+            return 0;
+        }
+        copies->push_back({component_dst[component], model_map, model_size,
+                           entry->record_file_offset + component_offset,
+                           component_bytes, entry, NULL, NULL,
+                           (uint8_t)(component + 1u)});
+    }
+    return 1;
+}
 
 struct cuda_stream_selected_read_batch {
     const std::vector<cuda_stream_selected_copy> *copies;
@@ -3047,12 +3124,30 @@ static void cuda_stream_selected_read_worker(
         const uint64_t read_t0 = profile ? cuda_stream_now_ns() : 0;
         if (copy.packed_entry) {
             char error[256] = {0};
-            ok = ds4_expert_pack_read_record(
-                    &g_expert_pack, copy.packed_entry,
-                    g_stream_selected_stage[bi],
-                    g_stream_selected_stage_bytes,
-                    cuda_expert_pack_verify_reads(),
-                    error, sizeof(error)) != 0;
+            if (copy.packed_component != 0) {
+                const uint32_t component = copy.packed_component - 1u;
+                uint64_t component_offset, component_bytes;
+                ok = cuda_expert_pack_component_layout(
+                            copy.packed_entry, component, &component_offset,
+                            &component_bytes) &&
+                    component_offset <= UINT64_MAX -
+                            copy.packed_entry->record_file_offset &&
+                    copy.bytes == component_bytes &&
+                    copy.offset == copy.packed_entry->record_file_offset +
+                            component_offset &&
+                    ds4_expert_pack_read_span(
+                            &g_expert_pack, copy.packed_entry,
+                            component_offset,
+                            g_stream_selected_stage[bi], copy.bytes,
+                            error, sizeof(error)) != 0;
+            } else {
+                ok = ds4_expert_pack_read_record(
+                        &g_expert_pack, copy.packed_entry,
+                        g_stream_selected_stage[bi],
+                        g_stream_selected_stage_bytes,
+                        cuda_expert_pack_verify_reads(),
+                        error, sizeof(error)) != 0;
+            }
             if (ok) payload = (const char *)g_stream_selected_stage[bi];
         } else {
             ok = cuda_model_stage_read_parallel(
@@ -3187,7 +3282,7 @@ static int cuda_stream_selected_copy_blocks_readahead(
         const uint32_t bi = i % g_stream_selected_stage_count;
         const cuda_stream_selected_copy &copy = copies[i];
         cudaError_t err;
-        if (copy.packed_entry) {
+        if (copy.packed_entry && copy.packed_component == 0) {
             const ds4_expert_pack_entry *entry = copy.packed_entry;
             err = cudaMemcpyAsync(copy.dst, payload,
                                   (size_t)entry->gate_bytes,
@@ -3224,8 +3319,14 @@ static int cuda_stream_selected_copy_blocks_readahead(
         }
         g_stream_selected_stage_recorded[bi] = 1;
         if (copy.packed_entry) {
-            g_expert_pack_reads++;
-            g_expert_pack_bytes += copy.bytes;
+            /* A sectioned expert still represents one source-verified fill;
+             * count it once at the final down component while the profiler's
+             * read-count field exposes the three physical reads. */
+            if (copy.packed_component == 0 || copy.packed_component == 3) {
+                g_expert_pack_reads++;
+                g_expert_pack_bytes += copy.packed_component == 0 ?
+                        copy.bytes : copy.packed_entry->payload_bytes;
+            }
         } else {
             if (g_expert_pack_failed_session) {
                 g_expert_pack_fallback_reads++;
@@ -4186,6 +4287,7 @@ struct cuda_stream_host_fill_job {
     char *gpu_dst;
     const ds4_expert_pack_entry *packed_entry;
     char *packed_gpu_dst[3];
+    uint8_t packed_component; /* 0 = whole record; 1..3 = gate/up/down */
 };
 
 struct cuda_stream_host_fill_batch {
@@ -4215,11 +4317,30 @@ static void cuda_stream_host_fill_worker(
         bool ok;
         if (job.packed_entry) {
             char error[256] = {0};
-            ok = ds4_expert_pack_read_record(
-                    &g_expert_pack, job.packed_entry,
-                    job.region, job.region_bytes,
-                    cuda_expert_pack_verify_reads(),
-                    error, sizeof(error)) != 0;
+            if (job.packed_component != 0) {
+                const uint32_t component = job.packed_component - 1u;
+                uint64_t component_offset, component_bytes;
+                ok = cuda_expert_pack_component_layout(
+                            job.packed_entry, component, &component_offset,
+                            &component_bytes) &&
+                    component_offset <= UINT64_MAX -
+                            job.packed_entry->record_file_offset &&
+                    job.tensor_kind == component &&
+                    job.bytes == component_bytes &&
+                    job.region_bytes == component_bytes &&
+                    job.src_offset == job.packed_entry->record_file_offset +
+                            component_offset &&
+                    ds4_expert_pack_read_span(
+                            &g_expert_pack, job.packed_entry,
+                            component_offset, job.region,
+                            job.bytes, error, sizeof(error)) != 0;
+            } else {
+                ok = ds4_expert_pack_read_record(
+                        &g_expert_pack, job.packed_entry,
+                        job.region, job.region_bytes,
+                        cuda_expert_pack_verify_reads(),
+                        error, sizeof(error)) != 0;
+            }
             if (ok) payload = job.region;
         } else {
             ok = cuda_model_stage_read_parallel(
@@ -4372,8 +4493,11 @@ static int cuda_stream_host_tier_serve(
         host_slot[i] = physical;
     }
 
-    /* Pass 2: the sidecar emits one record job per expert. The GGUF fallback
-     * keeps the established tensor-major, ascending-expert shape. */
+    /* Pass 2: normally the sidecar emits one aligned record job per expert.
+     * The diagnostic section mode instead lets a worker make each component
+     * DMA-eligible independently, preserving the raw path's read/upload
+     * overlap while retaining the sidecar's bounded source record.  The GGUF
+     * fallback keeps the established tensor-major, ascending-expert shape. */
     try {
         if (tier->packed) {
             for (uint32_t order_i = 0; order_i < load_order.size();
@@ -4387,23 +4511,56 @@ static int cuda_stream_host_tier_serve(
                 if (!entry || entry->record_bytes != tier->slot_stride) {
                     return 0;
                 }
-                cuda_stream_host_fill_job job;
-                memset(&job, 0, sizeof(job));
-                job.compact_i = i;
-                job.physical = host_slot[i];
-                job.src_offset = entry->record_file_offset;
-                job.bytes = entry->record_bytes;
-                job.region = cuda_stream_host_tier_slot_base(
-                        tier, host_slot[i]);
-                job.region_bytes = tier->slot_stride;
-                job.packed_entry = entry;
-                job.packed_gpu_dst[0] = cache->gate_ptr +
-                        (uint64_t)gpu_slot * table->gate_expert_bytes;
-                job.packed_gpu_dst[1] = cache->up_ptr +
-                        (uint64_t)gpu_slot * table->gate_expert_bytes;
-                job.packed_gpu_dst[2] = cache->down_ptr +
-                        (uint64_t)gpu_slot * table->down_expert_bytes;
-                jobs.push_back(job);
+                char *gpu_dst[3] = {
+                    cache->gate_ptr +
+                            (uint64_t)gpu_slot * table->gate_expert_bytes,
+                    cache->up_ptr +
+                            (uint64_t)gpu_slot * table->gate_expert_bytes,
+                    cache->down_ptr +
+                            (uint64_t)gpu_slot * table->down_expert_bytes
+                };
+                if (cuda_expert_pack_sectioned_reads()) {
+                    for (uint32_t kind = 0; kind < 3u; kind++) {
+                        uint64_t component_offset, component_bytes;
+                        if (!cuda_expert_pack_component_layout(
+                                    entry, kind, &component_offset,
+                                    &component_bytes) ||
+                            component_offset > UINT64_MAX -
+                                    entry->record_file_offset) {
+                            return 0;
+                        }
+                        cuda_stream_host_fill_job job;
+                        memset(&job, 0, sizeof(job));
+                        job.compact_i = i;
+                        job.physical = host_slot[i];
+                        job.tensor_kind = kind;
+                        job.src_offset = entry->record_file_offset +
+                                component_offset;
+                        job.bytes = component_bytes;
+                        job.region = cuda_stream_host_tier_region(
+                                tier, host_slot[i], kind);
+                        job.region_bytes = component_bytes;
+                        job.gpu_dst = gpu_dst[kind];
+                        job.packed_entry = entry;
+                        job.packed_component = (uint8_t)(kind + 1u);
+                        jobs.push_back(job);
+                    }
+                } else {
+                    cuda_stream_host_fill_job job;
+                    memset(&job, 0, sizeof(job));
+                    job.compact_i = i;
+                    job.physical = host_slot[i];
+                    job.src_offset = entry->record_file_offset;
+                    job.bytes = entry->record_bytes;
+                    job.region = cuda_stream_host_tier_slot_base(
+                            tier, host_slot[i]);
+                    job.region_bytes = tier->slot_stride;
+                    job.packed_entry = entry;
+                    job.packed_gpu_dst[0] = gpu_dst[0];
+                    job.packed_gpu_dst[1] = gpu_dst[1];
+                    job.packed_gpu_dst[2] = gpu_dst[2];
+                    jobs.push_back(job);
+                }
             }
         } else {
             for (uint32_t tensor_kind = 0; tensor_kind < 3u;
@@ -4499,7 +4656,7 @@ static int cuda_stream_host_tier_serve(
             }
         }
         const cuda_stream_host_fill_job &job = jobs[i];
-        if (job.packed_entry) {
+        if (job.packed_entry && job.packed_component == 0) {
             const uint64_t component_bytes[3] = {
                 job.packed_entry->gate_bytes,
                 job.packed_entry->up_bytes,
@@ -4520,8 +4677,13 @@ static int cuda_stream_host_tier_serve(
         } else if (!cuda_stream_host_tier_enqueue(
                            tier, job.physical, job.tensor_kind,
                            job.gpu_dst, job.bytes)) {
-                ok = 0;
-                break;
+            ok = 0;
+            break;
+        } else if (job.packed_entry && job.packed_component == 3) {
+            /* Keep the public sidecar counters logical: a sectioned record
+             * has three physical requests but one expert fill. */
+            g_expert_pack_reads++;
+            g_expert_pack_bytes += job.packed_entry->payload_bytes;
         }
         if (--remaining[job.physical] == 0 && tier->pinned) {
             if (!cuda_ok(cudaEventRecord(tier->upload_event[job.physical],
@@ -4929,27 +5091,24 @@ static int cuda_stream_persistent_cache_load_selected(
             }
         }
         if (packed_batch) {
-            copies.reserve(compact_ids.size());
-            for (uint32_t order_i = 0; order_i < load_order.size(); order_i++) {
+            copies.reserve(compact_ids.size() *
+                           (cuda_expert_pack_sectioned_reads() ? 3u : 1u));
+            for (uint32_t order_i = 0;
+                 copies_built && order_i < load_order.size(); order_i++) {
                 const uint32_t i = load_order[order_i];
                 if (!load_miss[i]) continue;
                 const uint32_t expert = (uint32_t)compact_ids[i];
                 const uint32_t physical = physical_for_compact[i];
                 const ds4_expert_pack_entry *entry =
                         cuda_expert_pack_entry(table, expert);
-                copies.push_back({
-                    cache->gate_ptr + (uint64_t)physical *
-                            table->gate_expert_bytes,
-                    table->model_map,
-                    table->model_size,
-                    entry->record_file_offset,
-                    entry->record_bytes,
-                    entry,
-                    cache->up_ptr + (uint64_t)physical *
-                            table->gate_expert_bytes,
-                    cache->down_ptr + (uint64_t)physical *
-                            table->down_expert_bytes
-                });
+                copies_built = cuda_stream_selected_append_packed_copies(
+                        &copies, table->model_map, table->model_size, entry,
+                        cache->gate_ptr + (uint64_t)physical *
+                                table->gate_expert_bytes,
+                        cache->up_ptr + (uint64_t)physical *
+                                table->gate_expert_bytes,
+                        cache->down_ptr + (uint64_t)physical *
+                                table->down_expert_bytes) != 0;
             }
         } else {
             if (copies_built) copies.reserve(compact_ids.size() * 3u);
@@ -23092,18 +23251,31 @@ extern "C" int ds4_gpu_router_select_tensor(ds4_gpu_tensor *selected, ds4_gpu_te
     if (ok) {
         if (getenv("DS4_CUDA_NO_WARP_ROUTER_SELECT") == NULL &&
             getenv("DS4_CUDA_NO_PARALLEL_ROUTER_SELECT") == NULL) {
-            dim3 block(32, 4, 1);
-            router_select_warp_topk_kernel<<<1, block, 0, cuda_decode_stream()>>>((int32_t *)selected->ptr, (float *)weights->ptr, (float *)probs->ptr,
-                                                         bias, hash, (const float *)logits->ptr, NULL, tok, hash_rows, 1,
-                                                         has_bias && !hash_mode, hash_mode);
+            /* Decode has one row; avoid launching the three idle row warps
+             * reserved by the batched selector while keeping its arithmetic
+             * and tie ordering byte-identical. The four-row form remains a
+             * diagnostic A/B via DS4_CUDA_DECODE_ROUTER_4WARPS. */
+            const uint32_t rows = cuda_env_flag_enabled(
+                    "DS4_CUDA_DECODE_ROUTER_4WARPS", 0) ? 4u : 1u;
+            dim3 block(32, rows, 1);
+            router_select_warp_topk_kernel<<<1, block, 0,
+                                            cuda_decode_stream()>>>(
+                    (int32_t *)selected->ptr, (float *)weights->ptr,
+                    (float *)probs->ptr, bias, hash,
+                    (const float *)logits->ptr, NULL, tok, hash_rows, 1,
+                    has_bias && !hash_mode, hash_mode);
         } else if (getenv("DS4_CUDA_NO_PARALLEL_ROUTER_SELECT") == NULL) {
-            router_select_parallel_kernel<<<1, 256, 0, cuda_decode_stream()>>>((int32_t *)selected->ptr, (float *)weights->ptr, (float *)probs->ptr,
-                                                      bias, hash, (const float *)logits->ptr, NULL, tok, hash_rows, 1,
-                                                      has_bias && !hash_mode, hash_mode);
+            router_select_parallel_kernel<<<1, 256, 0, cuda_decode_stream()>>>(
+                    (int32_t *)selected->ptr, (float *)weights->ptr,
+                    (float *)probs->ptr, bias, hash,
+                    (const float *)logits->ptr, NULL, tok, hash_rows, 1,
+                    has_bias && !hash_mode, hash_mode);
         } else {
-            router_select_kernel<<<1, 1, 0, cuda_decode_stream()>>>((int32_t *)selected->ptr, (float *)weights->ptr, (float *)probs->ptr,
-                                          bias, hash, (const float *)logits->ptr, NULL, tok, hash_rows, 1,
-                                          has_bias && !hash_mode, hash_mode);
+            router_select_kernel<<<1, 1, 0, cuda_decode_stream()>>>(
+                    (int32_t *)selected->ptr, (float *)weights->ptr,
+                    (float *)probs->ptr, bias, hash,
+                    (const float *)logits->ptr, NULL, tok, hash_rows, 1,
+                    has_bias && !hash_mode, hash_mode);
         }
         ok = cuda_ok(cudaGetLastError(), "router_select launch");
     }
@@ -31286,26 +31458,25 @@ static int cuda_stream_selected_cache_begin_load(
                 }
             }
             if (packed_batch) {
-                copies.reserve(compact_ids.size());
+                copies.reserve(compact_ids.size() *
+                               (cuda_expert_pack_sectioned_reads() ? 3u : 1u));
                 for (uint32_t order_i = 0; order_i < load_order.size();
                      order_i++) {
                     const uint32_t i = load_order[order_i];
                     const ds4_expert_pack_entry *entry =
                             cuda_expert_pack_entry(
                                     table, (uint32_t)compact_ids[i]);
-                    copies.push_back({
-                        g_stream_selected_cache.gate_ptr +
-                                (uint64_t)i * table->gate_expert_bytes,
-                        table->model_map,
-                        table->model_size,
-                        entry->record_file_offset,
-                        entry->record_bytes,
-                        entry,
-                        g_stream_selected_cache.up_ptr +
-                                (uint64_t)i * table->gate_expert_bytes,
-                        g_stream_selected_cache.down_ptr +
-                                (uint64_t)i * table->down_expert_bytes
-                    });
+                    if (!cuda_stream_selected_append_packed_copies(
+                            &copies, table->model_map, table->model_size, entry,
+                            g_stream_selected_cache.gate_ptr +
+                                    (uint64_t)i * table->gate_expert_bytes,
+                            g_stream_selected_cache.up_ptr +
+                                    (uint64_t)i * table->gate_expert_bytes,
+                            g_stream_selected_cache.down_ptr +
+                                    (uint64_t)i * table->down_expert_bytes)) {
+                        copies_built = false;
+                        break;
+                    }
                 }
             } else {
                 copies.reserve(compact_ids.size() * 3u);

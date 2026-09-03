@@ -99,6 +99,20 @@ int ds4_expert_pack_read_record(const ds4_expert_pack *pack,
                                 char *error,
                                 size_t error_size);
 
+/* Read one gate/up/down payload span from a verified record.  CUDA streaming
+ * uses this experimental primitive to begin DMA before the rest of a packed
+ * expert reaches host memory.  A direct read is used when the component is
+ * aligned; otherwise the ordinary descriptor is deliberately used for this
+ * one bounded span.  Per-record CRC validation remains a full-record
+ * diagnostic, so callers must not combine this with verify=1 semantics. */
+int ds4_expert_pack_read_span(const ds4_expert_pack *pack,
+                              const ds4_expert_pack_entry *entry,
+                              uint64_t payload_offset,
+                              void *destination,
+                              uint64_t destination_bytes,
+                              char *error,
+                              size_t error_size);
+
 uint32_t ds4_expert_pack_crc32c(const void *data, size_t bytes);
 
 #ifdef __cplusplus
