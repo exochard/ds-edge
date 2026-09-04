@@ -15,7 +15,16 @@ its own directory:
 
 A GGUF whose name contains `0731` must use `flash-0731`. The older undated
 GGUF uses `flash-pre-0731`. A mismatch between checkpoint and fixture is an
-invalid test, not a model-quality result.
+invalid test, not a model-quality result. Checkpoint identity alone is still
+not enough for a local GGUF: a new imatrix or tensor policy can retain the same
+checkpoint label while changing logits.
+
+The active `chat-v2-imatrix-0731` artifact has no matching tracked
+local-golden fixture yet. The older `flash-0731` local and official vectors are
+evidence for their recorded artifact, not an admission gate for this one. Do
+not update a fixture from one convenient run. First retain an exact artifact
+identity, then collect repeated controls and review them against the official
+100-case continuation scorer.
 
 Files:
 
@@ -103,3 +112,17 @@ To inspect a local top-logprob dump manually:
   --dump-logprobs /tmp/long_code_audit.ds4.json \
   --logprobs-top-k 20
 ```
+
+For a CUDA optimization, capture a greedy baseline and candidate from the same
+artifact, prompt, context, and top-k, then compare them before considering
+throughput:
+
+```sh
+python3 tools/compare_logprob_dumps.py control.json candidate.json
+```
+
+The paired gate requires identical selected tokens, full top-k overlap, and a
+maximum matched-top-k logit change of `0.05` by default. It is a local
+no-regression control, not evidence that a new GGUF matches the hosted API.
+The native adapter also allowlists `ds4_test`, so live vector checks can use
+the same exclusive-GPU admission gate as product binaries.

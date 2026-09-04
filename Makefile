@@ -537,6 +537,7 @@ test: ds4_test ds4_agent_test ds4-eval q4k-dot-test mxfp4-dot-test \
 	python3 tools/record_test.py --name gpu-args -- ./tests/test_gpu_args
 	python3 tools/record_test.py --name gpu-args-cli -- ./tests/test_gpu_args_cli.sh
 	python3 tools/record_test.py --name sampling -- ./tests/test_sampling
+	python3 tools/record_test.py --name logprob-dump-control -- python3 tests/test_compare_logprob_dumps.py
 
 dspark-acceptance: ds4
 	DS4_DSPARK_MODEL="$(DS4_DSPARK_MODEL)" \
