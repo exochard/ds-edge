@@ -552,7 +552,8 @@ static const char *cuda_model_range_ptr(
         const void *model_map,
         uint64_t offset,
         uint64_t bytes,
-        const char *what);
+        const char *what,
+        bool allow_host_registration = true);
 static int cuda_model_range_is_cached(
         const void *model_map,
         uint64_t offset,
@@ -4599,7 +4600,7 @@ static const char *cuda_model_range_copy_uncached(
     return (const char *)dev;
 }
 
-static const char *cuda_model_range_ptr(const void *model_map, uint64_t offset, uint64_t bytes, const char *what) {
+static const char *cuda_model_range_ptr(const void *model_map, uint64_t offset, uint64_t bytes, const char *what, bool allow_host_registration) {
     if (bytes == 0) return cuda_model_ptr(model_map, offset);
     const char *image_ptr =
         cuda_model_image_range_ptr(model_map, offset, bytes);
@@ -4640,7 +4641,7 @@ static const char *cuda_model_range_ptr(const void *model_map, uint64_t offset, 
     }
 
     cudaError_t err = cudaSuccess;
-    if (g_model_range_mapping_supported && model_map == g_model_host_base) {
+    if (allow_host_registration && g_model_range_mapping_supported && model_map == g_model_host_base) {
         const long page_sz_l = sysconf(_SC_PAGESIZE);
         const uint64_t page_sz = page_sz_l > 0 ? (uint64_t)page_sz_l : 4096u;
         const uintptr_t host_addr = (uintptr_t)((const char *)model_map + offset);
@@ -4901,15 +4902,9 @@ static uint64_t cuda_q8_f16_cache_reserve_bytes(uint64_t total_bytes) {
     if (g_ssd_streaming_mode) {
         return cuda_stream_resident_free_reserve_bytes();
     }
-    if (total_bytes >= 112ull * 1024ull * 1024ull * 1024ull) {
-        return 512ull * 1048576ull;
-    }
-
-    /* The expanded Q8->F16 cache is only an acceleration path.  Keep enough
-     * device memory free for cuBLAS workspaces, transient graph buffers, and
-     * driver bookkeeping instead of letting optional cached weights consume the
-     * last few GiB on 96 GiB cards. */
-    const uint64_t min_reserve = 4096ull * 1048576ull;
+    /* Optional expanded weights must leave room for BLAS workspaces, transient
+     * graph buffers and the OS on unified-memory devices. */
+    const uint64_t min_reserve = 8192ull * 1048576ull;
     const uint64_t pct_reserve = total_bytes / 20u; /* 5% */
     return pct_reserve > min_reserve ? pct_reserve : min_reserve;
 }
@@ -5544,26 +5539,6 @@ static int cuda_stream_model_cache_prepare_memory(
     return 1;
 }
 
-static uint64_t cuda_model_arena_chunk_bytes(uint64_t need) {
-    const uint64_t default_bytes = 1792ull * 1048576ull;
-    /*
-     * Two allocations larger than half the default arena can never share it.
-     * Allocate those spans tightly for DeepSeek instead of stranding the
-     * remainder of every arena.  This matters for Q4 expert spans (1152 MiB),
-     * where the default policy otherwise wastes 640 MiB per tensor span.
-     *
-     * Keep GLM on its existing allocation policy.
-     */
-    if (!g_glm_model && need > default_bytes / 2u) return need;
-
-    uint64_t bytes = default_bytes;
-    if (bytes < need) {
-        const uint64_t align = 256ull * 1048576ull;
-        bytes = (need + align - 1u) & ~(align - 1u);
-    }
-    return bytes;
-}
-
 static char *cuda_model_arena_alloc(uint64_t bytes, const char *what) {
     if (bytes == 0) return NULL;
     if (g_model_cache_full) return NULL;
@@ -5582,7 +5557,7 @@ static char *cuda_model_arena_alloc(uint64_t bytes, const char *what) {
     const uint64_t limit = cuda_model_cache_limit_bytes();
     if (g_model_range_bytes > limit || aligned > limit - g_model_range_bytes) return NULL;
 
-    const uint64_t chunk = cuda_model_arena_chunk_bytes(aligned);
+    const uint64_t chunk = ds4_rocm_model_arena_bytes(aligned);
     void *dev = NULL;
     cudaError_t err = cudaMalloc(&dev, (size_t)chunk);
     if (err != cudaSuccess) {
@@ -5716,7 +5691,7 @@ static const char *cuda_model_range_ptr_from_fd(
     return (const char *)dev;
 }
 
-static int cuda_model_copy_chunked(const void *model_map, uint64_t model_size, uint64_t map_offset, uint64_t map_size) {
+static int cuda_model_copy_chunked(const void *model_map, uint64_t model_size, uint64_t map_offset, uint64_t map_size, bool primary = true) {
     if (!model_map || model_size == 0 || map_offset > model_size || map_size > model_size - map_offset) return 0;
     if (map_size == 0) return 0;
     if (cuda_model_image_range_ptr(model_map, map_offset, map_size)) return 1;
@@ -5793,13 +5768,15 @@ static int cuda_model_copy_chunked(const void *model_map, uint64_t model_size, u
         return 0;
     }
     g_model_images.push_back({model_map, map_size, (char *)dev, map_offset});
-    g_model_host_base = model_map;
     /* Sparse layer slices may create several disjoint device images, so no
      * single base pointer can represent this model. Tensor lookups scan the
      * image table and subtract each image's file offset. */
-    g_model_device_base = NULL;
-    g_model_registered_size = model_size;
-    g_model_device_owned = 1;
+    if (primary) {
+        g_model_host_base = model_map;
+        g_model_device_base = NULL;
+        g_model_registered_size = model_size;
+        g_model_device_owned = 1;
+    }
     const double t1 = cuda_wall_sec();
     fprintf(stderr,
             DS4_GPU_LOG_PREFIX "model chunk copy complete in %.3fs (%.2f GiB tensors)\n",
@@ -5888,6 +5865,7 @@ extern "C" void ds4_gpu_cleanup(void) {
     cuda_stream_cache_stats_print("cleanup");
     cuda_shared_gate_up_async_cleanup();
 #ifdef __HIP_PLATFORM_AMD__
+    hipblaslt_dspark_a_clear();
     hipblaslt_gemm_plan_clear();
 #endif
     if (g_cublas_ready) {
@@ -6224,6 +6202,10 @@ extern "C" int ds4_gpu_set_aux_model_map_range(
         map_offset > model_size || map_size > model_size - map_offset) {
         return 0;
     }
+    /* A file-backed resident drafter must survive target streaming-cache
+     * eviction. Keep it in the owned image table, outside that bounded cache. */
+    if (g_model_fd >= 0 && g_model_fd_host_base == model_map)
+        return cuda_model_copy_chunked(model_map, model_size, map_offset, map_size, false);
     if (cuda_model_range_is_cached(model_map, map_offset, map_size)) return 1;
     if (!cuda_model_range_copy_uncached(model_map, map_offset, map_size,
                                         "GLM-5.3 vision encoder")) {
