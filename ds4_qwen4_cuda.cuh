@@ -567,11 +567,68 @@ __global__ void router(int *selected, float *weights, const float *logits,
     if (tid < NS) weights[(uint64_t)t * NS + tid] /= red[tid];
 }
 
+/* The route selection, copy and matvec share one stream. Keep every
+ * selected expert resident until all rows in the matvec have consumed it. */
+__global__ void select_cached_experts(cuda_qwen4_expert_state *state,
+        unsigned capacity, const int *selected, unsigned routes) {
+    uint32_t cursor = state->cursor;
+    for (unsigned route = 0; route < routes; ++route) {
+        const int expert = selected[route];
+        state->fills[route] = -1;
+        if ((unsigned)expert >= qwen4_cache_experts) continue;
+        int slot = state->lookup[expert];
+        if (slot < 0) {
+            bool protected_slot;
+            do {
+                if (++cursor == capacity) cursor = 0;
+                const int owner = state->owners[cursor];
+                protected_slot = false;
+                for (unsigned i = 0; i < routes; ++i)
+                    protected_slot |= owner >= 0 && owner == selected[i];
+            } while (protected_slot);
+            slot = (int)cursor;
+            const int evicted = state->owners[slot];
+            if (evicted >= 0) state->lookup[evicted] = -1;
+            state->owners[slot] = expert;
+            state->lookup[expert] = slot;
+            state->fills[route] = expert;
+        }
+        state->slots[route] = slot;
+    }
+    state->cursor = cursor;
+}
+
+__global__ void fill_cached_experts(uint4 *dst, const uint4 *src,
+        const cuda_qwen4_expert_state *state) {
+    const unsigned route = blockIdx.y;
+    const int expert = state->fills[route];
+    if (expert < 0) return;
+    constexpr uint64_t vectors = qwen4_cache_expert_bytes / sizeof(uint4);
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < vectors)
+        dst[(uint64_t)state->slots[route] * vectors + i] = src[(uint64_t)expert * vectors + i];
+}
+
+static void cached_expert_weights(const char *&weights, const int *selected,
+        unsigned routes, const int *&slots) {
+    const auto it = g_qwen4_expert_caches.find(weights);
+    if (it == g_qwen4_expert_caches.end()) return;
+    const auto &cache = it->second;
+    if (cache.capacity < routes) return;
+    const cudaStream_t stream = cuda_decode_stream();
+    select_cached_experts<<<1,1,0,stream>>>(cache.state, cache.capacity, selected, routes);
+    constexpr unsigned blocks = (qwen4_cache_expert_bytes / sizeof(uint4) + 255) / 256;
+    fill_cached_experts<<<dim3(blocks,routes),256,0,stream>>>(
+        (uint4 *)cache.weights, (const uint4 *)weights, cache.state);
+    weights = cache.weights;
+    slots = cache.state->slots;
+}
+
 template<unsigned TYPE, bool DOWN, bool BF16_SHARED = false>
 __global__ void moe_mv(float *out, const float *x, const int *selected,
         const char *w0, const char *w1, const char *sh0, const char *sh1,
         unsigned shared_type, unsigned NE, unsigned NS, unsigned K, unsigned M,
-        uint64_t rb, uint64_t srb) {
+        uint64_t rb, uint64_t srb, const int *slots0, const int *slots1) {
     if (BF16_SHARED) shared_type = 30;
     const unsigned row = blockIdx.x * 4 + threadIdx.x / 32, slot = blockIdx.y, t = blockIdx.z;
     __shared__ uint64_t grid_table[TYPE == 16 ? 256 : 1];
@@ -598,23 +655,25 @@ __global__ void moe_mv(float *out, const float *x, const int *selected,
         }
         a = sum(a); b = sum(b);
     } else {
-        const int e = selected[(uint64_t)t * NS + slot];
+        const uint64_t route = (uint64_t)t * NS + slot;
+        const int e = selected[route];
         if (e >= 0 && (unsigned)e < NE) {
-            const uint64_t off = ((uint64_t)e * M + row) * rb;
+            const uint64_t off0 = ((uint64_t)(slots0 ? slots0[route] : e) * M + row) * rb;
+            const uint64_t off1 = ((uint64_t)(slots1 ? slots1[route] : e) * M + row) * rb;
             if ((TYPE == 16 || TYPE == 10 || TYPE == 12 || TYPE == 39) && !((uintptr_t)xt&15)) {
                 for (unsigned i = (threadIdx.x&31)*4; i < K; i += 128) {
                     const float4 xv = *(const float4 *)(xt+i);
-                    const float4 av = value4<TYPE>(w0+off,i,grid_table,sign_table);
+                    const float4 av = value4<TYPE>(w0+off0,i,grid_table,sign_table);
                     a += av.x*xv.x; a += av.y*xv.y; a += av.z*xv.z; a += av.w*xv.w;
                     if (!DOWN) {
-                        const float4 bv = value4<TYPE>(w1+off,i,grid_table,sign_table);
+                        const float4 bv = value4<TYPE>(w1+off1,i,grid_table,sign_table);
                         b += bv.x*xv.x; b += bv.y*xv.y; b += bv.z*xv.z; b += bv.w*xv.w;
                     }
                 }
                 a = sum(a); b = sum(b);
             } else {
-                a = dot<TYPE>(w0+off,xt,K,grid_table,sign_table);
-                if (!DOWN) b = dot<TYPE>(w1+off,xt,K,grid_table,sign_table);
+                a = dot<TYPE>(w0+off0,xt,K,grid_table,sign_table);
+                if (!DOWN) b = dot<TYPE>(w1+off1,xt,K,grid_table,sign_table);
             }
         }
     }
@@ -626,9 +685,16 @@ static int moe_mv_dispatch(float *out, const float *x, const int *sel,
         unsigned type, unsigned st, unsigned NE, unsigned T, unsigned NS, unsigned K, unsigned M, bool down) {
     const uint64_t rb = expert_row_bytes(type, K), srb = row_bytes(st, K);
     const dim3 grid((M + 3) / 4, NS + (st != UINT_MAX), T);
+    const int *slots0 = NULL, *slots1 = NULL;
+    if (type == 12 && T <= qwen4_cache_max_rows && NE == qwen4_cache_experts &&
+        NS == qwen4_cache_routes && rb * M == qwen4_cache_expert_bytes) {
+        cached_expert_weights(w0, sel, T * NS, slots0);
+        if (!down) cached_expert_weights(w1, sel, T * NS, slots1);
+        if ((slots0 || slots1) && !launched()) return 0;
+    }
 #define QWEN_MOE_CALL(TYPE, BF16) \
-    if (down) moe_mv<TYPE, true, BF16><<<grid,128,0,cuda_decode_stream()>>>(out,x,sel,w0,w1,s0,s1,st,NE,NS,K,M,rb,srb); \
-    else moe_mv<TYPE, false, BF16><<<grid,128,0,cuda_decode_stream()>>>(out,x,sel,w0,w1,s0,s1,st,NE,NS,K,M,rb,srb)
+    if (down) moe_mv<TYPE, true, BF16><<<grid,128,0,cuda_decode_stream()>>>(out,x,sel,w0,w1,s0,s1,st,NE,NS,K,M,rb,srb,slots0,slots1); \
+    else moe_mv<TYPE, false, BF16><<<grid,128,0,cuda_decode_stream()>>>(out,x,sel,w0,w1,s0,s1,st,NE,NS,K,M,rb,srb,slots0,slots1)
 #define QWEN_MOE(TYPE) case TYPE: QWEN_MOE_CALL(TYPE, false); break
     switch (type) {
     QWEN_MOE(0); QWEN_MOE(1); QWEN_MOE(2); QWEN_MOE(8); QWEN_MOE(10);

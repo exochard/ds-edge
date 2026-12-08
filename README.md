@@ -2,65 +2,35 @@
   <img src="logo.svg" alt="DwarfStar logo" width="220">
 </p>
 
-# ds-edge — DeepSeek V4 Flash for modest hardware
+# ds-edge — local inference on consumer GPUs
 
-`ds-edge` is a downstream fork of [DwarfStar (`ds4`)](https://github.com/antirez/ds4),
-Salvatore “antirez” Sanfilippo’s specialized engine for making demanding
-models usable on ordinary hardware.
+`ds-edge` is a fork of Salvatore “antirez” Sanfilippo’s
+[DwarfStar (`ds4`)](https://github.com/antirez/ds4). The fork focuses on
+running large mixture-of-experts models on a single discrete GPU. It moves
+routed weights between NVMe, pinned system RAM and VRAM as the model runs.
 
-The upstream project and its authors remain credited. The DwarfStar
-documentation is retained below because its architecture and design goals
-are the foundation of this fork.
+On one RTX 4060 Ti with 16 GiB of VRAM and 32 GB of system RAM:
 
-## Fork goal
+| Model and workload | Decode |
+| --- | ---: |
+| DeepSeek V4 Flash 0731, NVMe expert streaming, 8,192-token prompt | 7.56 tok/s median |
+| Qwen4-35B-A3B Q4_K/BF16, CUDA expert cache, 512-token prompt | 33.02 tok/s median |
+| Qwen4-35B-A3B Q4_K/BF16, CUDA expert cache and multi-token prediction, B-tree explanation | 38.31 tok/s fastest run |
 
-This fork focuses on making the official DeepSeek-V4-Flash-0731 Q2 imatrix
-GGUF useful on one RTX 4060 Ti with 16 GiB of VRAM and approximately 30 GiB
-of system RAM, and on similar common hardware.
+Each benchmark generated 128 tokens. The Flash streaming run had a median
+prefill rate of 157 tok/s. The Qwen4 cache copies the original expert blocks
+into VRAM and matched all 128 cache-off decode logit hashes on the prose
+benchmark. The B-tree run matched ordinary greedy output byte for byte.
 
-The priority is reliable, quality-preserving daily use:
+The fork also supports packing Flash expert blocks into an exact-byte
+sidecar. In an earlier 8,192-token prompt test with 512 generated tokens,
+the sidecar yielded 5.34 tok/s versus 4.58 tok/s from the GGUF. The two
+runs used different host cache slot counts. The Flash reference vectors
+and 100-case scorer matched the baseline.
 
-* bounded SSD → pinned-host → GPU movement;
-* automatic low-memory budgeting and recovery;
-* preserved answer quality;
-* measured quality-adjusted throughput rather than headline numbers.
-
-## Current branch status
-
-The active branch is `deepseek-v4-flash-0731`.
-
-The 8 GiB pinned-host expert tier and the exact-byte routed-expert sidecar
-are implemented. The Flash-0731 vector and 100-case scorer gates matched the
-baseline, including `avg_nll=0.401186382`. The strongest observed same-text
-`ctx8192/gen512` comparison was approximately 4.58 tok/s without the packed
-sidecar and 5.34 tok/s with it.
-
-That comparison used different observed slot counts, so it is not a fixed
-capacity or universal percentage claim. Source-identity caching is also
-implemented.
-
-The repeated short-prefill allocation blocker is fixed: the persistent-cache
-guard and generic arena now preserve a 768 MiB working-set reservation, and
-the focused CUDA regression passes repeatedly. The exact tool-call quality
-path also passes end-to-end, while the official vectors and 100-case scorer
-remain bit-identical. The production baseline is now functionally complete
-for this branch's constrained-hardware scope: the 8-GiB host tier remains the
-default, ctx8192 generation is about 5.10 t/s, ctx65536 generation is about
-4.64 t/s, and all accepted quality gates are green.
-
-The Q2 baseline and activation imatrix are installed and the strict candidate
-dry-runs pass, but a new NLL/byte candidate is deferred until a native or
-sufficiently higher-precision source is available. Flash's existing
-MLA-specific state representation is retained after evaluation. DSpark is
-also deliberately deferred from baseline closure: its support audit,
-stage-wise residency, exact-output, and depth checks pass, but measured
-effective throughput is below ordinary target-only decoding. It remains
-experimental and opt-in, not a production requirement. The accepted
-integration changes are preserved in local commit `bfe815d`; nothing has been
-pushed or released upstream.
-
-The upstream DwarfStar documentation follows. Fork-specific status in this
-section and in `HANDOFF.md` takes precedence over inherited status text.
+See [SSD streaming](docs/SSD_STREAMING.md) and
+[Qwen4 on discrete CUDA](docs/QWEN4_35B.md#discrete-cuda-with-16-gib-of-vram)
+for setup. The upstream DwarfStar documentation follows.
 
 **DwarfStar** aims to be the best way to run a few excellent large
 language models on consumer hardware (that is, hardware that people

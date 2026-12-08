@@ -38,6 +38,27 @@ In a 512-token prompt run on the 16 GiB RTX 4060 Ti, the loader placed
 generated 64 tokens at 17.21 tok/s with decode logit hashing enabled. The
 64 hashes matched a build that kept the token embedding table in VRAM.
 
+Set `DS4_CUDA_QWEN4_EXPERT_CACHE_MIB=4096` to reserve part of the VRAM
+budget for routed experts copied from pinned host memory during decode.
+The cache copies the original Q4_K blocks. With a 512-token prompt and
+128 generated tokens, three runs on the RTX 4060 Ti had a median decode
+rate of 33.02 tok/s. All 128 decode logit hashes matched the cache-off
+run. Reserving VRAM for the cache leaves fewer full expert tensors on the
+GPU, which can slow prefill and raise pinned RAM use. This configuration
+used 13.78 GiB of pinned host memory and averaged about 210 tok/s in
+prefill across the three runs.
+
+The following configuration reached 38.31 tok/s in one run with a
+2,048-token context allocation. Its output matched ordinary greedy decode
+on this prompt.
+
+```sh
+DS4_CUDA_QWEN4_EXPERT_CACHE_MIB=5120 DS4_QWEN4_MTP_DRAFT_ROWS=65536 \
+    ./ds4 --cuda -m "$MODEL" --ctx 2048 --prefill-chunk 256 \
+    --nothink --temp 0 --presence-penalty 0 --mtp -n 128 \
+    -p 'In three paragraphs, explain why a B-tree reduces the number of disk reads. Include a numerical example.'
+```
+
 ## Sampling
 
 DwarfStar uses the settings from the [Qwen4 model card](https://huggingface.co/Qwen/Qwen4-35B-A3B#best-practices). You can switch modes without setting the sampler by hand.

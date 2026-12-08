@@ -948,6 +948,25 @@ struct cuda_model_arena {
 
 static void *g_qwen4_host_weights;
 
+// Qwen4-35B routed Q4_K matrices have 256 experts of 2048 × 512 weights.
+static constexpr uint32_t qwen4_cache_experts = 256;
+static constexpr uint32_t qwen4_cache_routes = 8;
+static constexpr uint32_t qwen4_cache_max_rows = 3;
+static constexpr uint64_t qwen4_cache_expert_bytes = 2048ull * 512 / 256 * 144;
+struct cuda_qwen4_expert_state {
+    int lookup[qwen4_cache_experts];
+    int owners[qwen4_cache_experts];
+    int slots[qwen4_cache_routes * qwen4_cache_max_rows];
+    int fills[qwen4_cache_routes * qwen4_cache_max_rows];
+    uint32_t cursor;
+};
+struct cuda_qwen4_expert_cache {
+    char *weights;
+    cuda_qwen4_expert_state *state;
+    unsigned capacity;
+};
+static std::unordered_map<const char *, cuda_qwen4_expert_cache> g_qwen4_expert_caches;
+
 struct cuda_q8_f16_range {
     const void *host_base;
     uint64_t offset;
@@ -6004,6 +6023,7 @@ static int cuda_model_copy_chunked(const void *model_map, uint64_t model_size, u
 }
 
 static void cuda_model_range_release_all(void) {
+    g_qwen4_expert_caches.clear();
     for (const cuda_model_range &r : g_model_ranges) {
         if (r.host_registered && r.registered_base) {
             (void)cudaHostUnregister(r.registered_base);
@@ -7831,8 +7851,24 @@ extern "C" int ds4_gpu_qwen4_place_weights(
     const uint64_t reserve = graph_bytes + 2 * gib;
     const uint64_t device_budget = free_bytes > reserve ? free_bytes - reserve : 0;
     if (size <= device_budget) return 0;
+    uint64_t cache_budget = cuda_parse_mib_env("DS4_CUDA_QWEN4_EXPERT_CACHE_MIB", NULL);
+    bool cacheable = false;
+    for (uint32_t i = 0; i < count; i++)
+        cacheable |= spans[i].routed &&
+                     spans[i].bytes == qwen4_cache_expert_bytes * qwen4_cache_experts;
+    if (cache_budget && !cacheable) {
+        fprintf(stderr, "ds4: Qwen expert cache needs Q4_K routed experts; ignoring it\n");
+        cache_budget = 0;
+    }
+    if (cache_budget && cache_budget >= device_budget) {
+        fprintf(stderr, "ds4: Qwen expert cache exceeds the %.2f GiB CUDA budget\n",
+                (double)device_budget / gib);
+        return -1;
+    }
+    const uint64_t resident_budget = device_budget - cache_budget;
 
     uint64_t device_used = 0, host_used = 0;
+    unsigned cached_tensors = 0;
     std::vector<uint64_t> offsets(count);
     std::vector<bool> on_host(count);
     for (bool routed : {false, true}) {
@@ -7842,16 +7878,19 @@ extern "C" int ds4_gpu_qwen4_place_weights(
             if (!span.bytes || span.offset > size || span.bytes > size - span.offset)
                 return -1;
             const uint64_t bytes = (span.bytes + 255u) & ~255ull;
-            if (bytes <= device_budget - device_used) {
+            if (bytes <= resident_budget - device_used) {
                 offsets[i] = device_used;
                 device_used += bytes;
             } else if (routed) {
                 offsets[i] = host_used;
                 host_used += bytes;
                 on_host[i] = true;
+                if (span.bytes == qwen4_cache_expert_bytes * qwen4_cache_experts)
+                    cached_tensors++;
             } else {
                 fprintf(stderr, "ds4: Qwen dense weights exceed the %.2f GiB CUDA budget; "
-                                "reduce context or prefill chunk\n", (double)device_budget / gib);
+                                "reduce context, prefill chunk or expert cache\n",
+                        (double)resident_budget / gib);
                 return -1;
             }
         }
@@ -7867,10 +7906,24 @@ extern "C" int ds4_gpu_qwen4_place_weights(
         return -1;
     }
 
+    const uint64_t cache_per_tensor = cached_tensors ? cache_budget / cached_tensors : 0;
+    const uint64_t state_bytes = (sizeof(cuda_qwen4_expert_state) + 255u) & ~255ull;
+    const unsigned slots = cache_per_tensor > state_bytes
+        ? std::min<uint64_t>(qwen4_cache_experts,
+                           (cache_per_tensor - state_bytes) / qwen4_cache_expert_bytes)
+        : 0;
+    /* Nothing spills when the rest already fits beside the reservation. */
+    if (cache_budget && cached_tensors && slots < qwen4_cache_routes) {
+        fprintf(stderr, "ds4: Qwen expert cache needs room for at least eight slots per spilled tensor\n");
+        return -1;
+    }
+    const uint64_t cache_stride = slots ? state_bytes + slots * qwen4_cache_expert_bytes : 0;
+    const uint64_t device_allocation = device_used + cache_stride * cached_tensors;
     if (!cuda_register_model_map(map, size, false)) return -1;
     void *device_slab = NULL, *host_device = NULL;
-    if (!cuda_ok(cudaMalloc(&device_slab, device_used), "Qwen device weights")) return -1;
-    g_model_arenas.push_back({(char *)device_slab, device_used, device_used, 0});
+    if (!cuda_ok(cudaMalloc(&device_slab, device_allocation), "Qwen device weights")) return -1;
+    g_model_arenas.push_back({(char *)device_slab, device_allocation, device_allocation, 0});
+    char *cache_next = (char *)device_slab + device_used;
     if (host_used &&
         (!cuda_ok(cudaHostAlloc(&g_qwen4_host_weights, host_used, cudaHostAllocMapped),
                   "Qwen pinned expert weights") ||
@@ -7883,6 +7936,13 @@ extern "C" int ds4_gpu_qwen4_place_weights(
         char *dst = (char *)(on_host[i] ? host_device : device_slab) + offsets[i];
         if (on_host[i]) {
             memcpy((char *)g_qwen4_host_weights + offsets[i], src, span.bytes);
+            if (slots && span.bytes == qwen4_cache_expert_bytes * qwen4_cache_experts) {
+                if (!cuda_ok(cudaMemset(cache_next, 0xff, state_bytes), "Qwen expert cache init"))
+                    goto fail;
+                g_qwen4_expert_caches.emplace(dst, cuda_qwen4_expert_cache{
+                    cache_next + state_bytes, (cuda_qwen4_expert_state *)cache_next, slots});
+                cache_next += cache_stride;
+            }
         } else if (!cuda_ok(cudaMemcpy(dst, src, span.bytes, cudaMemcpyHostToDevice),
                             "Qwen device weight upload")) {
             goto fail;
@@ -7890,9 +7950,11 @@ extern "C" int ds4_gpu_qwen4_place_weights(
         g_model_range_by_offset[span.offset] = g_model_ranges.size();
         g_model_ranges.push_back({map, span.offset, span.bytes, dst, NULL, NULL, 0, 0, 1, 0});
     }
-    g_model_range_bytes = device_used;
+    g_model_range_bytes = device_allocation;
     fprintf(stderr, "ds4: Qwen CUDA weights: %.2f GiB device, %.2f GiB pinned routed experts\n",
             (double)device_used / gib, (double)host_used / gib);
+    if (slots) fprintf(stderr, "ds4: Qwen expert cache: %u tensors, %u slots each, %.2f GiB device\n",
+                       cached_tensors, slots, (double)(device_allocation - device_used) / gib);
     return 1;
 
 fail:
