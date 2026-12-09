@@ -10,8 +10,13 @@ static int test_pthread_create(pthread_t *, const pthread_attr_t *, void *(*)(vo
 static int thread_budget = -1;
 static int test_pthread_create(pthread_t *thread, const pthread_attr_t *attr,
                                void *(*start)(void *), void *arg) {
-    if (!thread_budget) return EAGAIN;
-    if (thread_budget > 0) thread_budget--;
+    int b = __atomic_load_n(&thread_budget, __ATOMIC_RELAXED);
+    while (b >= 0) {
+        if (!b) return EAGAIN;
+        if (__atomic_compare_exchange_n(&thread_budget, &b, b - 1, 1,
+                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+            break;
+    }
     return pthread_create(thread,attr,start,arg);
 }
 #endif
@@ -25,6 +30,28 @@ static void str(FILE *f, const char *s) { u64(f, strlen(s)); assert(fwrite(s, st
 static uint16_t value(size_t row, size_t col) {
     const uint16_t edge[] = {0, 0x8000, 1, 0x8001, 0x007f, 0x0080, 0x3f80, 0xbf80, 0x7f7f};
     return col < sizeof(edge)/sizeof(*edge) ? edge[col] : (uint16_t)(0x3000 + (row*17+col) % 4096);
+}
+
+static void *concurrent_ngram_reader(void *arg) {
+    const ds4_model *m = arg;
+    const size_t lens[] = {16u, 48u, 300u};
+    uint32_t rows[300];
+    float *out = malloc(300u * 160u * sizeof(*out));
+    assert(out);
+    for (size_t iter = 0; iter < 24; iter++) {
+        const size_t n = lens[iter % 3u];
+        for (size_t i = 0; i < n; i++) rows[i] = (uint32_t)((iter * 31u + i * 17u) % 1000u);
+        assert(qwen4_ngram_read(m, rows, n, out));
+        for (size_t i = 0; i < n; i++) {
+            for (size_t c = 0; c < 160u; c++) {
+                uint32_t bits;
+                memcpy(&bits, out + i * 160u + c, 4);
+                assert(bits == (uint32_t)value(rows[i], c) << 16);
+            }
+        }
+    }
+    free(out);
+    return NULL;
 }
 
 static void fixture(const char *path, bool bad_alignment, uint32_t type) {
@@ -68,7 +95,22 @@ int main(void) {
     assert(rows && out);
     for (size_t i = 0; i < N; i++) rows[i] = (i * 173u) % 1000;
     rows[1] = rows[0]; rows[N-1] = 999;
-    const size_t sizes[] = {0,16,255,256,257,4095,4096,4097,N};
+    const size_t sizes[] = {0,1,2,16,32,48,255,256,257,4095,4096,4097,N};
+#ifndef __APPLE__
+    /* Exercise cold-pool thread exhaustion before the persistent pool grows. */
+    const int cold_budgets[] = {0,1,7};
+    for (size_t bi = 0; bi < sizeof(cold_budgets)/sizeof(*cold_budgets); bi++) {
+        thread_budget = cold_budgets[bi];
+        memset(out, 0xff, 48u * 160u * sizeof(*out));
+        assert(qwen4_ngram_read(&m, rows, 48u, out));
+        for (size_t i = 0; i < 48u; i++) for (size_t c = 0; c < 160u; c++) {
+            uint32_t bits;
+            memcpy(&bits, out + i*160u + c, 4);
+            assert(bits == (uint32_t)value(rows[i], c) << 16);
+        }
+    }
+    thread_budget = -1;
+#endif
     for (size_t ni = 0; ni < sizeof(sizes)/sizeof(*sizes); ni++) {
         size_t n = sizes[ni];
         assert(qwen4_ngram_read(&m, rows, n, out));
@@ -93,6 +135,34 @@ int main(void) {
         }
     }
     thread_budget = -1;
+    /* Concurrent callers exercise both the persistent pool and busy fallback
+     * (including n >= 256 fallback thread spawn and EAGAIN degradation). */
+    pthread_t callers[4];
+    for (int round = 0; round < 2; round++) {
+        thread_budget = round ? 1 : -1;
+        for (size_t ti = 0; ti < 4; ti++)
+            assert(pthread_create(&callers[ti], NULL, concurrent_ngram_reader, &m) == 0);
+        for (size_t ti = 0; ti < 4; ti++)
+            assert(pthread_join(callers[ti], NULL) == 0);
+    }
+    thread_budget = -1;
+    /* Exercise post-fork child direct fallback and safe atexit shutdown. */
+    {
+        pid_t pid = fork();
+        assert(pid >= 0);
+        if (!pid) {
+            memset(out, 0xff, 48u * 160u * sizeof(*out));
+            assert(qwen4_ngram_read(&m, rows, 48u, out));
+            for (size_t i = 0; i < 48u; i++) for (size_t c = 0; c < 160u; c++) {
+                uint32_t bits;
+                memcpy(&bits, out + i * 160u + c, 4);
+                assert(bits == (uint32_t)value(rows[i], c) << 16);
+            }
+            exit(0);
+        }
+        int status;
+        assert(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    }
 #endif
     uint32_t invalid = 1000;
     assert(!qwen4_ngram_read(&m, &invalid, 1, out) && errno == EINVAL);

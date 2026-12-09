@@ -61719,6 +61719,147 @@ static void qwen4_ngram_async(void *context) {
     qwen4_ngram_part(reader->batch, reader->part);
 }
 #else
+enum { QWEN4_NGRAM_POOL_WORKERS = 15 };
+
+/* Persistent worker pool for Linux disk n-gram reads. Decode fetches 16 rows
+ * per token (32-48 in MTP verify), so avoiding per-call thread creation lets
+ * NVMe service the random 4 KiB reads concurrently without stalling the GPU. */
+typedef struct {
+    pthread_mutex_t mu;
+    pthread_cond_t work_cv;
+    pthread_cond_t done_cv;
+    pthread_t threads[QWEN4_NGRAM_POOL_WORKERS];
+    uint64_t worker_gen[QWEN4_NGRAM_POOL_WORKERS];
+    qwen4_ngram_batch *batch;
+    size_t n_workers;
+    size_t active_workers;
+    size_t pending;
+    uint64_t gen;
+    pid_t owner_pid;
+    bool busy;
+    bool shutdown;
+    bool hooks_installed;
+} qwen4_ngram_pool;
+
+static qwen4_ngram_pool g_qwen4_ngram_pool = {
+    .mu = PTHREAD_MUTEX_INITIALIZER,
+    .work_cv = PTHREAD_COND_INITIALIZER,
+    .done_cv = PTHREAD_COND_INITIALIZER,
+};
+
+static void qwen4_ngram_pool_atfork_prepare(void) {
+    pthread_mutex_lock(&g_qwen4_ngram_pool.mu);
+}
+
+static void qwen4_ngram_pool_atfork_parent(void) {
+    pthread_mutex_unlock(&g_qwen4_ngram_pool.mu);
+}
+
+static void qwen4_ngram_pool_atfork_child(void) {
+    /* After a multithreaded fork, do not reinitialize condvars that had parent
+     * waiters or spawn replacement workers in the child; fall back to direct
+     * reads and skip joining parent threads at exit. */
+    g_qwen4_ngram_pool.batch = NULL;
+    g_qwen4_ngram_pool.n_workers = 0;
+    g_qwen4_ngram_pool.active_workers = 0;
+    g_qwen4_ngram_pool.pending = 0;
+    g_qwen4_ngram_pool.busy = false;
+    g_qwen4_ngram_pool.shutdown = true;
+    g_qwen4_ngram_pool.owner_pid = 0;
+    pthread_mutex_unlock(&g_qwen4_ngram_pool.mu);
+}
+
+static void qwen4_ngram_pool_shutdown(void) {
+    pthread_mutex_lock(&g_qwen4_ngram_pool.mu);
+    if (g_qwen4_ngram_pool.owner_pid != getpid()) {
+        pthread_mutex_unlock(&g_qwen4_ngram_pool.mu);
+        return;
+    }
+    while (g_qwen4_ngram_pool.busy)
+        pthread_cond_wait(&g_qwen4_ngram_pool.done_cv, &g_qwen4_ngram_pool.mu);
+    const size_t n = g_qwen4_ngram_pool.n_workers;
+    g_qwen4_ngram_pool.shutdown = true;
+    g_qwen4_ngram_pool.n_workers = 0;
+    if (n > 0) pthread_cond_broadcast(&g_qwen4_ngram_pool.work_cv);
+    pthread_mutex_unlock(&g_qwen4_ngram_pool.mu);
+    for (size_t i = 0; i < n; i++)
+        (void)pthread_join(g_qwen4_ngram_pool.threads[i], NULL);
+}
+
+static void *qwen4_ngram_pool_worker(void *context) {
+    const size_t idx = (size_t)(uintptr_t)context;
+    pthread_mutex_lock(&g_qwen4_ngram_pool.mu);
+    for (;;) {
+        while (!g_qwen4_ngram_pool.shutdown &&
+               g_qwen4_ngram_pool.worker_gen[idx] == g_qwen4_ngram_pool.gen) {
+            pthread_cond_wait(&g_qwen4_ngram_pool.work_cv, &g_qwen4_ngram_pool.mu);
+        }
+        if (g_qwen4_ngram_pool.shutdown) break;
+        g_qwen4_ngram_pool.worker_gen[idx] = g_qwen4_ngram_pool.gen;
+        qwen4_ngram_batch *b = g_qwen4_ngram_pool.batch;
+        const size_t active = g_qwen4_ngram_pool.active_workers;
+        pthread_mutex_unlock(&g_qwen4_ngram_pool.mu);
+        if (idx < active) qwen4_ngram_part(b, idx + 1u);
+        pthread_mutex_lock(&g_qwen4_ngram_pool.mu);
+        if (idx < active && --g_qwen4_ngram_pool.pending == 0)
+            pthread_cond_broadcast(&g_qwen4_ngram_pool.done_cv);
+    }
+    pthread_mutex_unlock(&g_qwen4_ngram_pool.mu);
+    return NULL;
+}
+
+static bool qwen4_ngram_pool_run(qwen4_ngram_batch *batch) {
+    const size_t need = batch->readers > 1u ? batch->readers - 1u : 0u;
+    if (need == 0u || need > QWEN4_NGRAM_POOL_WORKERS) return false;
+    pthread_mutex_lock(&g_qwen4_ngram_pool.mu);
+    if (g_qwen4_ngram_pool.busy || g_qwen4_ngram_pool.shutdown) {
+        pthread_mutex_unlock(&g_qwen4_ngram_pool.mu);
+        return false;
+    }
+    if (!g_qwen4_ngram_pool.hooks_installed) {
+        g_qwen4_ngram_pool.hooks_installed = true;
+        g_qwen4_ngram_pool.owner_pid = getpid();
+        (void)pthread_atfork(qwen4_ngram_pool_atfork_prepare,
+                             qwen4_ngram_pool_atfork_parent,
+                             qwen4_ngram_pool_atfork_child);
+        (void)atexit(qwen4_ngram_pool_shutdown);
+    }
+    g_qwen4_ngram_pool.busy = true;
+    while (g_qwen4_ngram_pool.n_workers < need) {
+        const size_t idx = g_qwen4_ngram_pool.n_workers;
+        g_qwen4_ngram_pool.worker_gen[idx] = g_qwen4_ngram_pool.gen;
+        if (pthread_create(&g_qwen4_ngram_pool.threads[idx], NULL,
+                           qwen4_ngram_pool_worker, (void *)(uintptr_t)idx) != 0) {
+            break;
+        }
+        g_qwen4_ngram_pool.n_workers++;
+    }
+    const size_t active = g_qwen4_ngram_pool.n_workers < need
+                        ? g_qwen4_ngram_pool.n_workers : need;
+    if (active > 0u) {
+        g_qwen4_ngram_pool.batch = batch;
+        g_qwen4_ngram_pool.active_workers = active;
+        g_qwen4_ngram_pool.pending = active;
+        g_qwen4_ngram_pool.gen++;
+        pthread_cond_broadcast(&g_qwen4_ngram_pool.work_cv);
+    }
+    pthread_mutex_unlock(&g_qwen4_ngram_pool.mu);
+
+    qwen4_ngram_part(batch, 0u);
+    /* Thread exhaustion reduces concurrency; every partition still runs. */
+    for (size_t part = active + 1u; part < batch->readers; part++)
+        qwen4_ngram_part(batch, part);
+
+    pthread_mutex_lock(&g_qwen4_ngram_pool.mu);
+    while (g_qwen4_ngram_pool.pending > 0u)
+        pthread_cond_wait(&g_qwen4_ngram_pool.done_cv, &g_qwen4_ngram_pool.mu);
+    g_qwen4_ngram_pool.batch = NULL;
+    g_qwen4_ngram_pool.busy = false;
+    pthread_cond_broadcast(&g_qwen4_ngram_pool.done_cv);
+    pthread_mutex_unlock(&g_qwen4_ngram_pool.mu);
+    return true;
+}
+
 static void *qwen4_ngram_thread(void *context) {
     qwen4_ngram_reader *reader = context;
     qwen4_ngram_part(reader->batch,reader->part);
@@ -61727,7 +61868,7 @@ static void *qwen4_ngram_thread(void *context) {
 #endif
 
 /* Bound sorting memory and I/O concurrency independently of context size.
- * Metal also overlaps the uncached rows of a single decode token. */
+ * Both Metal and Linux/CUDA overlap the uncached rows of a single decode token. */
 static bool qwen4_ngram_read(const ds4_model *m, const uint32_t *rows, size_t count, float *out) {
     if (!m || !m->ngram_tensor || m->ngram_fd < 0 || (count && (!rows || !out)) ||
         count > SIZE_MAX / (160u * sizeof(float))) {
@@ -61742,19 +61883,13 @@ static bool qwen4_ngram_read(const ds4_model *m, const uint32_t *rows, size_t co
             if (!qwen4_ngram_row(m, rows[i], out + i * m->ngram_tensor->dim[0])) return false;
         return true;
     }
-#ifdef __APPLE__
     if (count < 2) return count == 0 || qwen4_ngram_row(m, rows[0], out);
-#else
-    if (count < 256) {
-        for (size_t i = 0; i < count; i++)
-            if (!qwen4_ngram_row(m, rows[i], out + i * m->ngram_tensor->dim[0])) return false;
-        return true;
-    }
-#endif
     /* At most 1 MiB of requests, enough for all 16 heads of an 8K prompt. */
     const size_t limit = 8192u * 16u;
     const size_t max_rows = count < limit ? count : limit;
-    qwen4_ngram_request *request = malloc(max_rows * sizeof(*request));
+    qwen4_ngram_request stack_req[256];
+    qwen4_ngram_request *request = max_rows <= 256u
+        ? stack_req : malloc(max_rows * sizeof(*request));
     if (!request) return false;
     bool ok = true;
     for (size_t off = 0; ok && off < count; off += max_rows) {
@@ -61762,7 +61897,7 @@ static bool qwen4_ngram_read(const ds4_model *m, const uint32_t *rows, size_t co
         for (size_t i = 0; i < n; i++) request[i] = (qwen4_ngram_request){rows[off+i], (uint32_t)i};
         qsort(request, n, sizeof(*request), qwen4_ngram_order);
         qwen4_ngram_batch batch = {.model = m, .request = request, .count = n,
-            .out = out + off * m->ngram_tensor->dim[0], .readers = 16};
+            .out = out + off * m->ngram_tensor->dim[0], .readers = n < 16u ? n : 16u};
 #ifdef __APPLE__
         dispatch_queue_t queue = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
         if (n < 2048) {
@@ -61783,26 +61918,30 @@ static bool qwen4_ngram_read(const ds4_model *m, const uint32_t *rows, size_t co
             dispatch_release(group);
         }
 #else
-        pthread_t threads[15];
-        qwen4_ngram_reader readers[15];
-        size_t started = 0;
-        for (size_t part = 1; part < batch.readers; part++) {
-            readers[started] = (qwen4_ngram_reader){&batch,part};
-            if (pthread_create(&threads[started],NULL,qwen4_ngram_thread,&readers[started])) break;
-            started++;
+        if (!qwen4_ngram_pool_run(&batch)) {
+            pthread_t threads[15];
+            qwen4_ngram_reader readers[15];
+            size_t started = 0;
+            if (n >= 256u) {
+                for (size_t part = 1; part < batch.readers; part++) {
+                    readers[started] = (qwen4_ngram_reader){&batch,part};
+                    if (pthread_create(&threads[started],NULL,qwen4_ngram_thread,&readers[started])) break;
+                    started++;
+                }
+            }
+            qwen4_ngram_part(&batch, 0);
+            /* Thread exhaustion reduces concurrency; every partition still runs. */
+            for (size_t part = started+1; part < batch.readers; part++) qwen4_ngram_part(&batch,part);
+            for (size_t part = 0; part < started; part++)
+                if (pthread_join(threads[part],NULL)) abort();
         }
-        qwen4_ngram_part(&batch, 0);
-        /* Thread exhaustion reduces concurrency; every partition still runs. */
-        for (size_t part = started+1; part < batch.readers; part++) qwen4_ngram_part(&batch,part);
-        for (size_t part = 0; part < started; part++)
-            if (pthread_join(threads[part],NULL)) abort();
 #endif
         for (size_t i = 0; i < batch.readers; i++) {
             if (batch.error[i]) { errno = batch.error[i]; ok = false; break; }
         }
     }
     int error = errno;
-    free(request);
+    if (request != stack_req) free(request);
     errno = error;
     return ok;
 }
@@ -63337,9 +63476,14 @@ static bool qwen4_graph_forward_tokens_impl(ds4_qwen4_gpu_graph *g,
         const char *tv = getenv("DS4_QWEN4_TIMING");
         timing = tv ? (atoi(tv) >= 2 ? 2 : 1) : 0;
     }
-    /* Start the GPU while the host encodes the rest of the trunk. The
-     * command queue preserves layer order; zero restores one submission. */
+    /* Start the GPU while the host encodes the rest of the trunk on Metal.
+     * On CUDA/ROCm, kernels launch asynchronously and flush calls DeviceSync,
+     * so default flush_layer to zero unless overridden for diagnostics. */
+#ifdef __APPLE__
     uint32_t flush_layer = timing != 2 && n_trunk > 2u ? 2u : 0u;
+#else
+    uint32_t flush_layer = 0u;
+#endif
     const char *flush_env = getenv("DS4_QWEN4_FLUSH_LAYER");
     if (timing != 2 && flush_env && flush_env[0]) {
         char *end = NULL;
@@ -63349,7 +63493,7 @@ static bool qwen4_graph_forward_tokens_impl(ds4_qwen4_gpu_graph *g,
         }
     }
     const double t0 = timing ? (inputs_staged ? stage_start : now_sec()) : 0.0;
-#ifdef __APPLE__
+#if defined(__APPLE__) || (!defined(DS4_ROCM_BUILD) && !defined(DS4_NO_GPU))
     /* Layer zero does not use n-grams. Overlap its work with disk
      * reads for single-token decode, MTP verification and long prompts.
      * Multi-chunk prefill may already have the next rows staged. */
@@ -63387,7 +63531,9 @@ static bool qwen4_graph_forward_tokens_impl(ds4_qwen4_gpu_graph *g,
         const ds4_layer_weights *l = &w->layer[il];
         if (ds4_qwen4_layer_is_ple(il)) {
             if (ple_overlap) {
+#ifdef __APPLE__
                 if (il > 0u) ok = ds4_gpu_flush_commands() != 0;
+#endif
                 ok = ok && qwen4_graph_stage_ple(g, m, tokens, T, NULL);
             }
             ok = ok &&
