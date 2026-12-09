@@ -570,50 +570,86 @@ __global__ void router(int *selected, float *weights, const float *logits,
 /* The route selection, copy and matvec share one stream. Keep every
  * selected expert resident until all rows in the matvec have consumed it. */
 __global__ void select_cached_experts(cuda_qwen4_expert_state *state,
-        unsigned capacity, const int *selected, unsigned routes) {
+        unsigned capacity, const int *selected, unsigned routes,
+        cuda_qwen4_expert_state *paired_state, unsigned paired_capacity) {
+    constexpr unsigned warp_mask = 0xffffffffu;
+    const unsigned warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    __shared__ uint64_t masks[2][qwen4_cache_experts / 64];
+    uint64_t *protected_experts = masks[warp];
+    if (warp) {
+        state = paired_state;
+        capacity = paired_capacity;
+    }
+    bool mask_ready = false;
     uint32_t cursor = state->cursor;
     uint32_t n_fills = 0;
     for (unsigned route = 0; route < routes; ++route) {
         const int expert = selected[route];
-        state->fills[route] = -1;
+        if (!lane) state->fills[route] = -1;
         if ((unsigned)expert >= qwen4_cache_experts) continue;
-        const uint32_t h = state->hits[expert] + 4u;
-        state->hits[expert] = h > 0x00ffffffu ? 0x00ffffffu : h;
-        int slot = state->lookup[expert];
-        if (slot < 0) {
-            int victim = -1;
-            uint32_t worst_hits = UINT_MAX;
-            for (unsigned step = 0; step < capacity; ++step) {
-                if (++cursor == capacity) cursor = 0;
-                const int owner = state->owners[cursor];
-                bool protected_slot = false;
-                for (unsigned i = 0; i < routes; ++i)
-                    protected_slot |= owner >= 0 && owner == selected[i];
-                if (protected_slot) continue;
-                if (owner < 0) { victim = (int)cursor; break; }
-                const uint32_t oh = state->hits[owner];
-                if (oh < worst_hits) {
-                    worst_hits = oh;
-                    victim = (int)cursor;
-                }
-            }
-            slot = victim >= 0 ? victim : (int)cursor;
-            cursor = (uint32_t)slot;
-            const int evicted = state->owners[slot];
-            if (evicted >= 0) state->lookup[evicted] = -1;
-            state->owners[slot] = expert;
-            state->lookup[expert] = slot;
-            state->fills[route] = expert;
-            ++n_fills;
+        int slot = -1;
+        if (!lane) {
+            state->hits[expert] = min(state->hits[expert] + 4u, 0x00ffffffu);
+            slot = state->lookup[expert];
         }
-        state->slots[route] = slot;
+        slot = __shfl_sync(warp_mask, slot, 0);
+        if (slot < 0) {
+            if (!mask_ready) {
+                if (lane < qwen4_cache_experts / 64) {
+                    uint64_t word = 0;
+                    for (unsigned i = 0; i < routes; ++i) {
+                        const unsigned e = (unsigned)selected[i];
+                        if ((e >> 6) == lane) word |= 1ull << (e & 63);
+                    }
+                    protected_experts[lane] = word;
+                }
+                __syncwarp(warp_mask);
+                mask_ready = true;
+            }
+            unsigned first = __shfl_sync(warp_mask, cursor, 0) + 1u;
+            if (first == capacity) first = 0;
+            uint64_t best = UINT64_MAX;
+            for (unsigned s = lane; s < capacity; s += 32) {
+                const int owner = state->owners[s];
+                if (owner >= 0 && (protected_experts[owner >> 6] & (1ull << (owner & 63)))) continue;
+                /* Empty slots win, then lower hits, then earlier in cursor order. */
+                const uint64_t score = owner < 0 ? 0 : (uint64_t)state->hits[owner] + 1;
+                const unsigned step = s >= first ? s - first : s + capacity - first;
+                best = min(best, (score << 8) | step);
+            }
+            for (unsigned d = 16; d; d >>= 1)
+                best = min(best, __shfl_down_sync(warp_mask, best, d));
+            __syncwarp(warp_mask);
+            if (!lane) {
+                /* The missing expert leaves at most routes - 1 protected slots. */
+                cursor = first + (unsigned)(best & 255u);
+                if (cursor >= capacity) cursor -= capacity;
+                slot = (int)cursor;
+                const int evicted = state->owners[slot];
+                if (evicted >= 0) state->lookup[evicted] = -1;
+                state->owners[slot] = expert;
+                state->lookup[expert] = slot;
+                state->fills[route] = expert;
+                ++n_fills;
+            }
+            __syncwarp(warp_mask);
+        }
+        if (!lane) state->slots[route] = slot;
     }
-    state->cursor = cursor;
-    state->n_fills = n_fills;
+    if (!lane) {
+        state->cursor = cursor;
+        state->n_fills = n_fills;
+    }
 }
 
 __global__ void fill_cached_experts(uint4 *dst, const uint4 *src,
-        const cuda_qwen4_expert_state *state, unsigned routes) {
+        const cuda_qwen4_expert_state *state, unsigned routes,
+        uint4 *paired_dst, const uint4 *paired_src, const cuda_qwen4_expert_state *paired_state) {
+    if (blockIdx.y) {
+        dst = paired_dst;
+        src = paired_src;
+        state = paired_state;
+    }
     if (!state->n_fills) return;
     constexpr unsigned vectors = (unsigned)(qwen4_cache_expert_bytes / sizeof(uint4));
     const unsigned stride = gridDim.x * blockDim.x;
@@ -628,16 +664,20 @@ __global__ void fill_cached_experts(uint4 *dst, const uint4 *src,
     }
 }
 
-static void cached_expert_weights(const char *&weights, const int *selected,
-        unsigned routes, const int *&slots) {
+static const cuda_qwen4_expert_cache *decode_expert_cache(const char *weights, unsigned routes) {
     const auto it = g_qwen4_expert_caches.find(weights);
-    if (it == g_qwen4_expert_caches.end()) return;
-    const auto &cache = it->second;
-    if (cache.capacity < routes) return;
+    return it != g_qwen4_expert_caches.end() && it->second.capacity >= routes ? &it->second : NULL;
+}
+
+static void cached_expert_weights(const cuda_qwen4_expert_cache &cache, const char *&weights,
+        const int *selected, unsigned routes, const int *&slots,
+        const cuda_qwen4_expert_cache *pair = NULL, const char *paired_weights = NULL) {
     const cudaStream_t stream = cuda_decode_stream();
-    select_cached_experts<<<1, 1, 0, stream>>>(cache.state, cache.capacity, selected, routes);
-    fill_cached_experts<<<8, 256, 0, stream>>>(
-        (uint4 *)cache.weights, (const uint4 *)weights, cache.state, routes);
+    select_cached_experts<<<1, pair ? 64 : 32, 0, stream>>>(cache.state, cache.capacity,
+        selected, routes, pair ? pair->state : NULL, pair ? pair->capacity : 0);
+    fill_cached_experts<<<dim3(8, pair ? 2 : 1), 256, 0, stream>>>(
+        (uint4 *)cache.weights, (const uint4 *)weights, cache.state, routes,
+        pair ? (uint4 *)pair->weights : NULL, (const uint4 *)paired_weights, pair ? pair->state : NULL);
     weights = cache.weights;
     slots = cache.state->slots;
 }
@@ -706,8 +746,19 @@ static int moe_mv_dispatch(float *out, const float *x, const int *sel,
     const int *slots0 = NULL, *slots1 = NULL;
     if (type == 12 && T <= qwen4_cache_max_rows && NE == qwen4_cache_experts &&
         NS == qwen4_cache_routes && rb * M == qwen4_cache_expert_bytes) {
-        cached_expert_weights(w0, sel, T * NS, slots0);
-        if (!down) cached_expert_weights(w1, sel, T * NS, slots1);
+        const unsigned routes = T * NS;
+        const auto *c0 = decode_expert_cache(w0, routes);
+        const auto *c1 = down ? NULL : decode_expert_cache(w1, routes);
+        if (c0 && c1 && c0 != c1) {
+            /* The pair shares launches. Each tensor retains its own slots
+             * because its prefill or decode history can differ. */
+            cached_expert_weights(*c0, w0, sel, routes, slots0, c1, w1);
+            w1 = c1->weights;
+            slots1 = c1->state->slots;
+        } else {
+            if (c0) cached_expert_weights(*c0, w0, sel, routes, slots0);
+            if (c1) cached_expert_weights(*c1, w1, sel, routes, slots1);
+        }
         if ((slots0 || slots1) && !launched()) return 0;
     }
 #define QWEN_MOE_CALL(TYPE, BF16) \
