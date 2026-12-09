@@ -4,10 +4,12 @@
 
 # ds-edge — local inference on consumer GPUs
 
-`ds-edge` is a fork of Salvatore “antirez” Sanfilippo’s
-[DwarfStar (`ds4`)](https://github.com/antirez/ds4). The fork focuses on
-running large mixture-of-experts models on a single discrete GPU. It moves
-routed weights between NVMe, pinned system RAM and VRAM as the model runs.
+`ds-edge` is an independently maintained fork of Salvatore “antirez”
+Sanfilippo’s [DwarfStar (`ds4`)](https://github.com/antirez/ds4).
+DwarfStar remains the upstream project and the home of the standard
+engine. This fork focuses on memory-constrained CUDA systems. It runs
+large mixture-of-experts models on a single discrete GPU by moving
+routed weights between NVMe, pinned system RAM and VRAM.
 
 On one RTX 4060 Ti with 16 GiB of VRAM and 32 GB of system RAM:
 
@@ -30,7 +32,13 @@ and 100-case scorer matched the baseline.
 
 See [SSD streaming](docs/SSD_STREAMING.md) and
 [Qwen4 on discrete CUDA](docs/QWEN4_35B.md#discrete-cuda-with-16-gib-of-vram)
-for setup. The upstream DwarfStar documentation follows.
+for setup. For changes to the fork, follow [Contributing](CONTRIBUTING.md).
+
+## Upstream DwarfStar documentation
+
+The documentation below describes DwarfStar's engine and interfaces.
+The checkout command points to this fork. The build targets and executable
+names follow upstream.
 
 **DwarfStar** aims to be the best way to run a few excellent large
 language models on consumer hardware (that is, hardware that people
@@ -122,8 +130,8 @@ So, while this project attempts to be usable for the featured models and the mos
 ## Start Here
 
 ```sh
-git clone https://github.com/antirez/ds4.git
-cd ds4
+git clone --branch perf/flash-stream-decode https://github.com/exochard/ds-edge.git
+cd ds-edge
 ```
 
 Choose your build. The platform guides cover prerequisites, memory sizing,

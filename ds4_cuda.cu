@@ -7834,6 +7834,11 @@ extern "C" int ds4_gpu_register_model_map_no_copy(const void *model_map, uint64_
     return cuda_register_model_map(model_map, model_size, true);
 }
 
+static bool qwen4_span_cacheable(const ds4_gpu_qwen4_weight_span &span) {
+    return span.routed && span.q4_k &&
+           span.bytes == qwen4_cache_expert_bytes * qwen4_cache_experts;
+}
+
 extern "C" int ds4_gpu_qwen4_place_weights(
         const void *map, uint64_t size, const ds4_gpu_qwen4_weight_span *spans,
         uint32_t count, uint64_t graph_bytes) {
@@ -7852,11 +7857,7 @@ extern "C" int ds4_gpu_qwen4_place_weights(
     const uint64_t device_budget = free_bytes > reserve ? free_bytes - reserve : 0;
     if (size <= device_budget) return 0;
     uint64_t cache_budget = cuda_parse_mib_env("DS4_CUDA_QWEN4_EXPERT_CACHE_MIB", NULL);
-    bool cacheable = false;
-    for (uint32_t i = 0; i < count; i++)
-        cacheable |= spans[i].routed &&
-                     spans[i].bytes == qwen4_cache_expert_bytes * qwen4_cache_experts;
-    if (cache_budget && !cacheable) {
+    if (cache_budget && std::none_of(spans, spans + count, qwen4_span_cacheable)) {
         fprintf(stderr, "ds4: Qwen expert cache needs Q4_K routed experts; ignoring it\n");
         cache_budget = 0;
     }
@@ -7885,8 +7886,7 @@ extern "C" int ds4_gpu_qwen4_place_weights(
                 offsets[i] = host_used;
                 host_used += bytes;
                 on_host[i] = true;
-                if (span.bytes == qwen4_cache_expert_bytes * qwen4_cache_experts)
-                    cached_tensors++;
+                if (cache_budget && qwen4_span_cacheable(span)) cached_tensors++;
             } else {
                 fprintf(stderr, "ds4: Qwen dense weights exceed the %.2f GiB CUDA budget; "
                                 "reduce context, prefill chunk or expert cache\n",
@@ -7936,7 +7936,7 @@ extern "C" int ds4_gpu_qwen4_place_weights(
         char *dst = (char *)(on_host[i] ? host_device : device_slab) + offsets[i];
         if (on_host[i]) {
             memcpy((char *)g_qwen4_host_weights + offsets[i], src, span.bytes);
-            if (slots && span.bytes == qwen4_cache_expert_bytes * qwen4_cache_experts) {
+            if (slots && qwen4_span_cacheable(span)) {
                 if (!cuda_ok(cudaMemset(cache_next, 0xff, state_bytes), "Qwen expert cache init"))
                     goto fail;
                 g_qwen4_expert_caches.emplace(dst, cuda_qwen4_expert_cache{

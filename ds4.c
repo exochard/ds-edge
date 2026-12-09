@@ -77311,7 +77311,12 @@ static int qwen4_cuda_place_weights(ds4_engine *e, int ctx_size) {
         /* Lookup needs only one embedding row per token. Use the existing
          * CPU gather to leave the device space for routed weights. */
         if (t == m->ngram_tensor || t == e->weights.token_embd || !t->bytes) continue;
-        spans[count++] = (ds4_gpu_qwen4_weight_span){t->abs_offset, t->bytes, routed[i]};
+        spans[count++] = (ds4_gpu_qwen4_weight_span){
+            .offset = t->abs_offset,
+            .bytes = t->bytes,
+            .routed = routed[i],
+            .q4_k = t->type == DS4_TENSOR_Q4_K,
+        };
     }
     const ds4_context_memory graph = qwen4_graph_memory_estimate(
         ctx_size > 0 ? (uint32_t)ctx_size : 4096u, e->prefill_chunk);

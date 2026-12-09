@@ -70,7 +70,7 @@ DS4_LINK_LIBS ?= $(CUDA_LDLIBS)
 METAL_LDLIBS := $(LDLIBS)
 endif
 
-.PHONY: all help clean test test-rocm test-glm53-kda-rocm native-check test-native-runtime test-metal-session-batch test-mxfp4-cuda test-mxfp4-rocm test-qwen35-cuda test-cuda-session-batch test-cuda-mixed-batch test-cuda-resumed-prefill llama-layout-test llama-source-check dspark-acceptance dspark-verify-depth mtp-verify-depth cpu cuda cuda-spark cuda-generic cuda-regression strix-halo rocm
+.PHONY: all help clean test test-rocm test-glm53-kda-rocm test-metal-session-batch test-mxfp4-cuda test-mxfp4-rocm test-qwen35-cuda test-cuda-session-batch test-cuda-mixed-batch test-cuda-resumed-prefill llama-layout-test llama-source-check dspark-acceptance dspark-verify-depth mtp-verify-depth cpu cuda cuda-spark cuda-generic cuda-regression strix-halo rocm
 
 ifeq ($(UNAME_S),Darwin)
 .PHONY: metal-decode-schedule-bench metal-prefill-variant-bench session-concurrency-bench check-mxfp4-half-lut
@@ -82,7 +82,6 @@ help:
 	@echo "DS4 build targets:"
 	@echo "  make              Build Metal ./ds4, ./ds4-server, ./ds4-bench, ./ds4-eval, and ./ds4-agent"
 	@echo "  make cpu          Build CPU-only ./ds4, ./ds4-server, ./ds4-bench, ./ds4-eval, and ./ds4-agent"
-	@echo "  make native-check Verify the RTX 4060 Ti profile and exclusive workload admission"
 	@echo "  make test         Build and run tests"
 	@echo "  make metal-decode-schedule-bench  Build the balanced Metal decode schedule benchmark"
 	@echo "  make session-concurrency-bench    Build the concurrency x context serving benchmark"
@@ -423,7 +422,6 @@ help:
 	@echo "  make test-mxfp4-rocm     Build and run the synthetic ROCm MXFP4 MoE test"
 	@echo "  make test-rocm           Core regression suite on ROCm-only hosts"
 	@echo "  make cpu                 Build CPU-only ./ds4, ./ds4-server, ./ds4-bench, ./ds4-eval, and ./ds4-agent"
-	@echo "  make native-check        Verify the RTX 4060 Ti profile and exclusive workload admission"
 	@echo "  make test                Build and run tests"
 	@echo "  make dspark-verify-depth Run DSpark speculative verification smoke if support GGUF is present"
 	@echo "  make mtp-verify-depth    Run legacy MTP speculative verification smoke if MTP GGUF is present"
@@ -822,6 +820,18 @@ cpu: ds4_cli_cpu.o ds4_server_cpu.o ds4_bench_cpu.o ds4_eval_cpu.o ds4_eval_case
 cuda-regression: tests/cuda_long_context_smoke
 	./tests/cuda_long_context_smoke
 
+.PHONY: check-public-tree
+check-public-tree:
+	@paths=$$(git ls-files -- 'agents/' 'docs/research/' 'docs/superpowers/' \
+	    'tmp/' '.handoff/' '.ignore' 'HANDOFF.md' 'PLAN.md' 'BENCHMARKS.csv' 'BENCHMARKS.md' \
+	    '*.gguf' '*.safetensors' ':(glob)**/.env' ':(glob)**/.env.local' \
+	    'tools/native_runtime.py' 'tests/test_native_runtime.py' \
+	    'tools/streaming_baseline.sh' 'tools/streaming_storage_check.sh') || exit $$?; \
+	if test -n "$$paths"; then \
+	    printf 'Local files in the Git index:\n%s\n' "$$paths" >&2; \
+	    exit 1; \
+	fi
+
 tests/test_mxfp4_cuda: tests/test_mxfp4_cuda.cu $(MMQ_OBJS)
 	$(NVCC) $(NVCCFLAGS) -std=c++17 $(MMQ_INCLUDES) -o $@ $^ $(CUDA_LDLIBS)
 
@@ -834,11 +844,6 @@ tests/test_qwen35_cuda: tests/test_qwen35_cuda.cu ds4_cuda.o ds4_image.o $(CUDA_
 test-qwen35-cuda: tests/test_qwen35_cuda
 	./tests/test_qwen35_cuda
 
-native-check:
-	python3 tools/native_runtime.py check
-
-test-native-runtime:
-	python3 tests/test_native_runtime.py
 tests/test_mxfp4_staged_cuda: tests/test_mxfp4_staged_cuda.cu $(MMQ_OBJS)
 	$(NVCC) $(NVCCFLAGS) -std=c++17 $(MMQ_INCLUDES) -o $@ $^ $(CUDA_LDLIBS)
 
@@ -1353,7 +1358,7 @@ llama-layout-test: tests/test_llama_layout
 	DS4_LLAMA_TEST_MODEL="$(DS4_LLAMA_TEST_MODEL)" ./tests/test_llama_layout
 
 llama-source-check:
-	python3 tools/llama33_pipeline.py "$${LLAMA_SOURCE:-/home/peppe/AI/models/llama/source}" --check-only
+	python3 tools/llama33_pipeline.py "$${LLAMA_SOURCE:?set LLAMA_SOURCE to the checkpoint directory}" --check-only
 
 tests/test_gpu_args.o: tests/test_gpu_args.c ds4_gpu_args.h ds4_gpu_mgpu.h
 	$(CC) $(CFLAGS) -I. -DDS4_NO_GPU -c -o $@ $<

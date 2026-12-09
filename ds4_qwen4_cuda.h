@@ -12,6 +12,7 @@ typedef struct {
     uint64_t offset;
     uint64_t bytes;
     bool routed;
+    bool q4_k;
 } ds4_gpu_qwen4_weight_span;
 
 /* Returns 1 for a split placement, 0 to use normal residency, or -1

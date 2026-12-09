@@ -117,6 +117,7 @@ GGUF and then produces a Q4_K_M artifact with llama.cpp's quantizer:
 
 ```sh
 python3 tools/llama33_pipeline.py /path/to/Llama-3.3-70B-Instruct \
+  --convert-script /path/to/llama.cpp/convert_hf_to_gguf.py \
   --out-dir /path/to/gguf/llama33 --quant-type Q4_K_M
 ```
 

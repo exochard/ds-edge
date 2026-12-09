@@ -76,9 +76,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path)
     parser.add_argument("--out-dir", type=Path, default=Path("gguf/llama33"))
-    parser.add_argument("--convert-script", type=Path,
-                        default=Path("/home/peppe/.local/share/llama-convert/convert_hf_to_gguf.py"))
-    parser.add_argument("--quantize", type=Path, default=Path("/usr/bin/llama-quantize"))
+    parser.add_argument("--convert-script", type=Path)
+    parser.add_argument("--quantize", type=Path, default=Path("llama-quantize"))
     parser.add_argument("--quant-type", default="Q4_K_M")
     parser.add_argument("--python", default=sys.executable)
     parser.add_argument("--check-only", action="store_true")
@@ -88,6 +87,8 @@ def main() -> int:
     rc = check_source(args.source)
     if rc != 0 or args.check_only:
         return rc
+    if args.convert_script is None:
+        parser.error("--convert-script is required for conversion")
     if not args.convert_script.is_file():
         print(f"conversion script not found: {args.convert_script}", file=sys.stderr)
         return 1
