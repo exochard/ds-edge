@@ -572,41 +572,60 @@ __global__ void router(int *selected, float *weights, const float *logits,
 __global__ void select_cached_experts(cuda_qwen4_expert_state *state,
         unsigned capacity, const int *selected, unsigned routes) {
     uint32_t cursor = state->cursor;
+    uint32_t n_fills = 0;
     for (unsigned route = 0; route < routes; ++route) {
         const int expert = selected[route];
         state->fills[route] = -1;
         if ((unsigned)expert >= qwen4_cache_experts) continue;
+        const uint32_t h = state->hits[expert] + 4u;
+        state->hits[expert] = h > 0x00ffffffu ? 0x00ffffffu : h;
         int slot = state->lookup[expert];
         if (slot < 0) {
-            bool protected_slot;
-            do {
+            int victim = -1;
+            uint32_t worst_hits = UINT_MAX;
+            for (unsigned step = 0; step < capacity; ++step) {
                 if (++cursor == capacity) cursor = 0;
                 const int owner = state->owners[cursor];
-                protected_slot = false;
+                bool protected_slot = false;
                 for (unsigned i = 0; i < routes; ++i)
                     protected_slot |= owner >= 0 && owner == selected[i];
-            } while (protected_slot);
-            slot = (int)cursor;
+                if (protected_slot) continue;
+                if (owner < 0) { victim = (int)cursor; break; }
+                const uint32_t oh = state->hits[owner];
+                if (oh < worst_hits) {
+                    worst_hits = oh;
+                    victim = (int)cursor;
+                }
+            }
+            slot = victim >= 0 ? victim : (int)cursor;
+            cursor = (uint32_t)slot;
             const int evicted = state->owners[slot];
             if (evicted >= 0) state->lookup[evicted] = -1;
             state->owners[slot] = expert;
             state->lookup[expert] = slot;
             state->fills[route] = expert;
+            ++n_fills;
         }
         state->slots[route] = slot;
     }
     state->cursor = cursor;
+    state->n_fills = n_fills;
 }
 
 __global__ void fill_cached_experts(uint4 *dst, const uint4 *src,
-        const cuda_qwen4_expert_state *state) {
-    const unsigned route = blockIdx.y;
-    const int expert = state->fills[route];
-    if (expert < 0) return;
-    constexpr uint64_t vectors = qwen4_cache_expert_bytes / sizeof(uint4);
-    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < vectors)
-        dst[(uint64_t)state->slots[route] * vectors + i] = src[(uint64_t)expert * vectors + i];
+        const cuda_qwen4_expert_state *state, unsigned routes) {
+    if (!state->n_fills) return;
+    constexpr unsigned vectors = (unsigned)(qwen4_cache_expert_bytes / sizeof(uint4));
+    const unsigned stride = gridDim.x * blockDim.x;
+    const unsigned tid0 = blockIdx.x * blockDim.x + threadIdx.x;
+    for (unsigned route = 0; route < routes; ++route) {
+        const int expert = state->fills[route];
+        if (expert < 0) continue;
+        const uint64_t sbase = (uint64_t)expert * vectors;
+        const uint64_t dbase = (uint64_t)state->slots[route] * vectors;
+        for (unsigned v = tid0; v < vectors; v += stride)
+            dst[dbase + v] = src[sbase + v];
+    }
 }
 
 static void cached_expert_weights(const char *&weights, const int *selected,
@@ -616,10 +635,9 @@ static void cached_expert_weights(const char *&weights, const int *selected,
     const auto &cache = it->second;
     if (cache.capacity < routes) return;
     const cudaStream_t stream = cuda_decode_stream();
-    select_cached_experts<<<1,1,0,stream>>>(cache.state, cache.capacity, selected, routes);
-    constexpr unsigned blocks = (qwen4_cache_expert_bytes / sizeof(uint4) + 255) / 256;
-    fill_cached_experts<<<dim3(blocks,routes),256,0,stream>>>(
-        (uint4 *)cache.weights, (const uint4 *)weights, cache.state);
+    select_cached_experts<<<1, 1, 0, stream>>>(cache.state, cache.capacity, selected, routes);
+    fill_cached_experts<<<8, 256, 0, stream>>>(
+        (uint4 *)cache.weights, (const uint4 *)weights, cache.state, routes);
     weights = cache.weights;
     slots = cache.state->slots;
 }
@@ -1077,27 +1095,34 @@ __global__ void matrix_half_tile(float *out, const float *x, const char *w0, con
 /* Keep the packed Q4_K codes in the warp that consumes them. A 16x8
  * instruction computes eight gate rows and the matching up rows, or 16
  * down rows. Only the gathered activations use shared memory. */
-template<bool DOWN, unsigned NT>
+template<bool DOWN, unsigned NT, bool SUBSET = false>
 __global__ __launch_bounds__(256) void matrix_q4_register(float *out, const float *x,
         const char *w0, const char *w1, const int *lists, const int *counts,
-        const unsigned *tiles, unsigned NE, unsigned cap) {
+        const unsigned *tiles, unsigned NE, unsigned cap,
+        const int *sub_experts = NULL, const int *sub_slots = NULL,
+        const uint32_t *n_sub_ptr = NULL, bool w0_slotted = false, bool w1_slotted = false) {
 #if __CUDA_ARCH__ >= 800
     constexpr unsigned K = DOWN ? 512 : 2048, M = DOWN ? 2048 : 512;
     constexpr unsigned NR = DOWN ? 128 : 64, cols = M/NR;
     const unsigned tid = threadIdx.x, warp = tid/32, lane = tid%32;
     const unsigned job = blockIdx.x/cols;
-    if (job >= tiles[NE]) return;
-    unsigned e = 0, end = NE;
-    while (e < end) {
-        const unsigned mid = (e+end)/2;
-        if (tiles[mid+1] <= job) e=mid+1; else end=mid;
+    const unsigned limit = SUBSET ? *n_sub_ptr : NE;
+    if (!limit || job >= tiles[limit]) return;
+    unsigned idx = 0, end = limit;
+    while (idx < end) {
+        const unsigned mid = (idx+end)/2;
+        if (tiles[mid+1] <= job) idx=mid+1; else end=mid;
     }
-    const unsigned count = counts[e], t0 = (job-tiles[e])*NT;
+    const unsigned e = SUBSET ? (unsigned)sub_experts[idx] : idx;
+    const unsigned slot = SUBSET ? (unsigned)sub_slots[idx] : idx;
+    const unsigned count = counts[e], t0 = (job-tiles[idx])*NT;
     const int *list = lists + (uint64_t)e*cap;
     const unsigned r = blockIdx.x%cols*NR + warp*(NR/8) + lane/4;
     constexpr unsigned rb = (K/256)*sizeof(cuda_block_q4_K);
-    const char *rows[2] = {w0 + ((uint64_t)e*M+r)*rb,
-        (DOWN ? w0 : w1) + ((uint64_t)e*M+r+(DOWN?8:0))*rb};
+    const unsigned e0 = (SUBSET && w0_slotted) ? slot : e;
+    const unsigned e1 = (SUBSET && w1_slotted) ? slot : e;
+    const char *rows[2] = {w0 + ((uint64_t)e0*M+r)*rb,
+        (DOWN ? w0 : w1) + ((uint64_t)(DOWN ? e0 : e1)*M+r+(DOWN?8:0))*rb};
     __shared__ __align__(32) __half act[NT][72];
     float acc[NT/8][4] = {};
     uint4 header[2];
@@ -1186,6 +1211,333 @@ __global__ __launch_bounds__(256) void matrix_q4_register(float *out, const floa
 }
 
 
+static constexpr unsigned qwen4_prefill_wave = 32u;
+static constexpr unsigned qwen4_prefill_max_waves = 8u;
+
+struct qwen4_prefill_plan {
+    int cached_e[qwen4_cache_experts];
+    int cached_slot[qwen4_cache_experts];
+    int fill_e[qwen4_cache_experts];
+    int fill_slot[qwen4_cache_experts];
+    int miss_e[qwen4_cache_experts];
+    uint32_t n_cached;
+    uint32_t n_fill;
+    uint32_t n_miss;
+    unsigned cached_tiles[qwen4_cache_experts + 1];
+    unsigned wave_tiles[qwen4_prefill_max_waves][qwen4_prefill_wave + 1];
+    uint32_t wave_n[qwen4_prefill_max_waves];
+    int wave_slots[qwen4_prefill_wave];
+};
+
+static bool qwen4_copy_stream_ready(void) {
+    if (g_qwen4_copy_stream) return true;
+    if (!cuda_ok(cudaStreamCreateWithFlags(&g_qwen4_copy_stream, cudaStreamNonBlocking),
+                 "Qwen prefill copy stream") ||
+        !cuda_ok(cudaEventCreateWithFlags(&g_qwen4_ev_plan, cudaEventDisableTiming),
+                 "Qwen prefill plan event") ||
+        !cuda_ok(cudaEventCreateWithFlags(&g_qwen4_ev_fill, cudaEventDisableTiming),
+                 "Qwen prefill fill event") ||
+        !cuda_ok(cudaEventCreateWithFlags(&g_qwen4_ev_ready[0], cudaEventDisableTiming),
+                 "Qwen prefill ready0 event") ||
+        !cuda_ok(cudaEventCreateWithFlags(&g_qwen4_ev_ready[1], cudaEventDisableTiming),
+                 "Qwen prefill ready1 event") ||
+        !cuda_ok(cudaEventCreateWithFlags(&g_qwen4_ev_free[0], cudaEventDisableTiming),
+                 "Qwen prefill free0 event") ||
+        !cuda_ok(cudaEventCreateWithFlags(&g_qwen4_ev_free[1], cudaEventDisableTiming),
+                 "Qwen prefill free1 event")) {
+        if (g_qwen4_copy_stream) { (void)cudaStreamDestroy(g_qwen4_copy_stream); g_qwen4_copy_stream = NULL; }
+        if (g_qwen4_ev_plan) { (void)cudaEventDestroy(g_qwen4_ev_plan); g_qwen4_ev_plan = NULL; }
+        if (g_qwen4_ev_fill) { (void)cudaEventDestroy(g_qwen4_ev_fill); g_qwen4_ev_fill = NULL; }
+        for (int i = 0; i < 2; ++i) {
+            if (g_qwen4_ev_ready[i]) { (void)cudaEventDestroy(g_qwen4_ev_ready[i]); g_qwen4_ev_ready[i] = NULL; }
+            if (g_qwen4_ev_free[i]) { (void)cudaEventDestroy(g_qwen4_ev_free[i]); g_qwen4_ev_free[i] = NULL; }
+        }
+        return false;
+    }
+    return true;
+}
+
+/* Partition active experts for a spilled prefill layer into VRAM-cached hits
+ * (including zero-extra-read promotions of hot active experts into empty or
+ * colder inactive slots) and waves of uncached misses staged through VRAM. */
+__global__ void plan_prefill_cache(cuda_qwen4_expert_state *s0,
+        cuda_qwen4_expert_state *s1, unsigned capacity, const int *counts,
+        unsigned nt, qwen4_prefill_plan *plan) {
+    const unsigned tid = threadIdx.x;
+    cuda_qwen4_expert_state *st = s0 ? s0 : s1;
+    __shared__ uint32_t s_c[qwen4_cache_experts], s_h[qwen4_cache_experts];
+    __shared__ int s_slot[qwen4_cache_experts], s_owner[qwen4_cache_experts];
+    __shared__ uint64_t red_cand[256], red_vic[256];
+    __shared__ uint32_t n_fill_sh, stop_sh;
+    const uint32_t c0 = (uint32_t)counts[tid];
+    uint32_t h0 = st->hits[tid];
+    h0 = h0 - (h0 >> 4) + c0;
+    st->hits[tid] = h0;
+    s_c[tid] = c0;
+    s_h[tid] = h0;
+    s_slot[tid] = st->lookup[tid];
+    if (tid < capacity) s_owner[tid] = st->owners[tid];
+    if (!tid) { n_fill_sh = 0; stop_sh = 0; }
+    __syncthreads();
+    if (s0 && s1) {
+        if (tid < capacity && s_owner[tid] != s1->owners[tid]) s_owner[tid] = -1;
+        __syncthreads();
+        const int sl = s_slot[tid];
+        if (sl >= 0 && ((unsigned)sl >= capacity || s_owner[sl] != (int)tid)) s_slot[tid] = -1;
+        __syncthreads();
+    }
+
+    for (unsigned iter = 0; iter < capacity; ++iter) {
+        uint64_t ck = 0;
+        if (s_c[tid] > 0 && s_slot[tid] < 0) {
+            const uint64_t hc = min(s_h[tid], 0x00ffffffu);
+            const uint64_t cc = min(s_c[tid], 0x00ffffffu);
+            ck = ((hc << 40) | (cc << 16) | (255u - tid)) + 1ull;
+        }
+        uint64_t vk = UINT64_MAX;
+        if (tid < capacity) {
+            const int own = s_owner[tid];
+            if (own < 0) vk = tid;
+            else if (s_c[own] == 0) vk = (((uint64_t)s_h[own] + 1ull) << 16) | tid;
+        }
+        red_cand[tid] = ck;
+        red_vic[tid] = vk;
+        __syncthreads();
+        for (unsigned stride = 128; stride; stride >>= 1) {
+            if (tid < stride) {
+                if (red_cand[tid + stride] > red_cand[tid]) red_cand[tid] = red_cand[tid + stride];
+                if (red_vic[tid + stride] < red_vic[tid]) red_vic[tid] = red_vic[tid + stride];
+            }
+            __syncthreads();
+        }
+        if (!tid) {
+            const uint64_t bc = red_cand[0], bv = red_vic[0];
+            if (!bc || bv == UINT64_MAX) {
+                stop_sh = 1;
+            } else {
+                const unsigned best_e = 255u - (unsigned)((bc - 1ull) & 255u);
+                const unsigned victim = (unsigned)(bv & 255u);
+                const int evicted = s_owner[victim];
+                if (evicted >= 0 && s_h[evicted] >= s_h[best_e]) {
+                    stop_sh = 1;
+                } else {
+                    if (evicted >= 0) s_slot[evicted] = -1;
+                    s_owner[victim] = (int)best_e;
+                    s_slot[best_e] = (int)victim;
+                    plan->fill_e[n_fill_sh] = (int)best_e;
+                    plan->fill_slot[n_fill_sh] = (int)victim;
+                    ++n_fill_sh;
+                }
+            }
+        }
+        __syncthreads();
+        if (stop_sh) break;
+    }
+
+    st->lookup[tid] = s_slot[tid];
+    if (tid < capacity) st->owners[tid] = s_owner[tid];
+    if (s0 && s1) {
+        s1->lookup[tid] = s_slot[tid];
+        s1->hits[tid] = s_h[tid];
+        if (tid < capacity) s1->owners[tid] = s_owner[tid];
+        if (!tid) s1->cursor = s0->cursor;
+    }
+    if (tid < qwen4_prefill_wave) plan->wave_slots[tid] = (int)tid;
+    if (!tid) {
+        uint32_t n_cached = 0, n_miss = 0;
+        unsigned ct = 0;
+        plan->cached_tiles[0] = 0;
+        for (unsigned e = 0; e < qwen4_cache_experts; ++e) {
+            const unsigned c = s_c[e];
+            if (!c) continue;
+            const int slot = s_slot[e];
+            if (slot >= 0) {
+                plan->cached_e[n_cached] = (int)e;
+                plan->cached_slot[n_cached] = slot;
+                ct += (c + nt - 1) / nt;
+                plan->cached_tiles[++n_cached] = ct;
+            } else {
+                plan->miss_e[n_miss++] = (int)e;
+            }
+        }
+        plan->n_cached = n_cached;
+        plan->n_fill = n_fill_sh;
+        plan->n_miss = n_miss;
+        for (unsigned w = 0; w < qwen4_prefill_max_waves; ++w) {
+            const unsigned base = w * qwen4_prefill_wave;
+            const unsigned cnt = base < n_miss ? min(qwen4_prefill_wave, n_miss - base) : 0;
+            plan->wave_n[w] = cnt;
+            unsigned wt = 0;
+            plan->wave_tiles[w][0] = 0;
+            for (unsigned i = 0; i < cnt; ++i) {
+                const unsigned e = (unsigned)plan->miss_e[base + i];
+                wt += (s_c[e] + nt - 1) / nt;
+                plan->wave_tiles[w][i + 1] = wt;
+            }
+        }
+    }
+}
+
+/* Eight persistent blocks saturate PCIe 4.0 x8 with coalesced 16-byte loads
+ * while leaving most SMs available for concurrent tensor-core execution. */
+__global__ void copy_prefill_experts(uint4 *dst0, const uint4 *src0,
+        uint4 *dst1, const uint4 *src1,
+        const int *src_experts, const int *dst_slots, const uint32_t *n_items) {
+    const unsigned count = *n_items;
+    if (!count) return;
+    constexpr unsigned vectors = (unsigned)(qwen4_cache_expert_bytes / sizeof(uint4));
+    const unsigned stride = gridDim.x * blockDim.x;
+    const unsigned tid0 = blockIdx.x * blockDim.x + threadIdx.x;
+    for (unsigned item = 0; item < count; ++item) {
+        const uint64_t sbase = (uint64_t)src_experts[item] * vectors;
+        const uint64_t dbase = (uint64_t)(dst_slots ? dst_slots[item] : (int)item) * vectors;
+        for (unsigned v = tid0; v < vectors; v += stride)
+            dst0[dbase + v] = src0[sbase + v];
+        if (dst1 && src1) {
+            for (unsigned v = tid0; v < vectors; v += stride)
+                dst1[dbase + v] = src1[sbase + v];
+        }
+    }
+}
+
+static int matrix_q4_register_cached(float *out, const float *x, const char *w0, const char *w1,
+        const int *lists, const int *counts, unsigned T, unsigned NS, unsigned M, unsigned cap,
+        unsigned nt, bool down, const cuda_qwen4_expert_cache *c0, const cuda_qwen4_expert_cache *c1) {
+    const unsigned capacity = c0 ? c0->capacity : c1->capacity;
+    if ((c0 && c1 && c0->capacity != c1->capacity) || capacity == 0) return -1;
+    const unsigned n_copy = (c0 != NULL) + (c1 != NULL);
+    const uint64_t plan_bytes = (sizeof(qwen4_prefill_plan) + 255u) & ~255ull;
+    const uint64_t wave_bytes = (uint64_t)qwen4_prefill_wave * qwen4_cache_expert_bytes;
+    const cudaStream_t stream = cuda_decode_stream();
+    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+    const bool capturing = cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess &&
+                           cap_status != cudaStreamCaptureStatusNone;
+    const bool overlap = !capturing && qwen4_copy_stream_ready();
+    const unsigned n_bufs = overlap ? 2u : 1u;
+    char *scratch = (char *)cuda_tmp_alloc(plan_bytes + wave_bytes * n_copy * n_bufs,
+                                           "Qwen prefill expert stage");
+    if (!scratch) return -1;
+    qwen4_prefill_plan *plan = (qwen4_prefill_plan *)scratch;
+    char *buf0[2], *buf1[2];
+    for (unsigned b = 0; b < n_bufs; ++b) {
+        buf0[b] = scratch + plan_bytes + (uint64_t)b * wave_bytes * n_copy;
+        buf1[b] = n_copy == 2 ? buf0[b] + wave_bytes : NULL;
+    }
+    const cudaStream_t cstream = overlap ? g_qwen4_copy_stream : stream;
+    plan_prefill_cache<<<1, 256, 0, stream>>>(
+        c0 ? c0->state : NULL, c1 ? c1->state : NULL, capacity, counts, nt, plan);
+    if (!launched()) goto fail;
+
+    {
+        const char *copy_src0 = c0 ? w0 : w1;
+        const char *copy_src1 = (c0 && c1) ? w1 : NULL;
+        char *fill_dst0 = c0 ? c0->weights : c1->weights;
+        char *fill_dst1 = (c0 && c1) ? c1->weights : NULL;
+
+        const unsigned nr = down ? 128u : 64u, cols = (M + nr - 1) / nr;
+        const uint64_t base_jobs = ((uint64_t)T * NS + nt - 1) / nt;
+        auto launch_subset = [&](const char *mw0, const char *mw1, const unsigned *sub_tiles,
+                                 const int *sub_e, const int *sub_s, const uint32_t *n_sub,
+                                 unsigned max_experts) -> int {
+            const uint64_t sub_blocks = (base_jobs + max_experts) * cols;
+            if (sub_blocks > INT_MAX) return 0;
+#define QWEN_Q4_SUB(DOWN, NT) matrix_q4_register<DOWN, NT, true><<<(unsigned)sub_blocks, 256, 0, stream>>>( \
+                out, x, mw0, mw1, lists, counts, sub_tiles, qwen4_cache_experts, cap, \
+                sub_e, sub_s, n_sub, c0 != NULL, c1 != NULL)
+            if (down) {
+                if (nt == 64) QWEN_Q4_SUB(true, 64);
+                else QWEN_Q4_SUB(true, 32);
+            } else {
+                if (nt == 64) QWEN_Q4_SUB(false, 64);
+                else QWEN_Q4_SUB(false, 32);
+            }
+#undef QWEN_Q4_SUB
+            return launched();
+        };
+
+        const unsigned max_miss = capacity < qwen4_cache_experts ? qwen4_cache_experts - capacity : 0;
+        const unsigned n_waves = (max_miss + qwen4_prefill_wave - 1) / qwen4_prefill_wave;
+        if (overlap) {
+            if (!cuda_ok(cudaEventRecord(g_qwen4_ev_plan, stream), "Qwen prefill plan record") ||
+                !cuda_ok(cudaStreamWaitEvent(cstream, g_qwen4_ev_plan, 0), "Qwen prefill plan wait"))
+                goto fail;
+        }
+        copy_prefill_experts<<<8, 256, 0, cstream>>>(
+            (uint4 *)fill_dst0, (const uint4 *)copy_src0,
+            (uint4 *)fill_dst1, (const uint4 *)copy_src1,
+            plan->fill_e, plan->fill_slot, &plan->n_fill);
+        if (!launched()) goto fail;
+        if (overlap) {
+            if (!cuda_ok(cudaEventRecord(g_qwen4_ev_fill, cstream), "Qwen prefill fill record") ||
+                !cuda_ok(cudaStreamWaitEvent(stream, g_qwen4_ev_fill, 0), "Qwen prefill fill wait"))
+                goto fail;
+            if (n_waves > 0) {
+                copy_prefill_experts<<<8, 256, 0, cstream>>>(
+                    (uint4 *)buf0[0], (const uint4 *)copy_src0,
+                    (uint4 *)buf1[0], (const uint4 *)copy_src1,
+                    plan->miss_e, NULL, &plan->wave_n[0]);
+                if (!launched() ||
+                    !cuda_ok(cudaEventRecord(g_qwen4_ev_ready[0], cstream), "Qwen prefill wave0 record"))
+                    goto fail;
+            }
+        }
+
+        if (!launch_subset(c0 ? c0->weights : w0, c1 ? c1->weights : w1,
+                           plan->cached_tiles, plan->cached_e, plan->cached_slot,
+                           &plan->n_cached, capacity))
+            goto fail;
+
+        for (unsigned w = 0; w < n_waves; ++w) {
+            if (overlap) {
+                if (w + 1 < n_waves) {
+                    const unsigned nb = (w + 1) & 1u;
+                    if (w + 1 >= 2 &&
+                        !cuda_ok(cudaStreamWaitEvent(cstream, g_qwen4_ev_free[nb], 0), "Qwen prefill free wait"))
+                        goto fail;
+                    copy_prefill_experts<<<8, 256, 0, cstream>>>(
+                        (uint4 *)buf0[nb], (const uint4 *)copy_src0,
+                        (uint4 *)buf1[nb], (const uint4 *)copy_src1,
+                        plan->miss_e + (w + 1) * qwen4_prefill_wave, NULL, &plan->wave_n[w + 1]);
+                    if (!launched() ||
+                        !cuda_ok(cudaEventRecord(g_qwen4_ev_ready[nb], cstream), "Qwen prefill wave record"))
+                        goto fail;
+                }
+                const unsigned cb = w & 1u;
+                if (!cuda_ok(cudaStreamWaitEvent(stream, g_qwen4_ev_ready[cb], 0), "Qwen prefill ready wait"))
+                    goto fail;
+                if (!launch_subset(c0 ? buf0[cb] : w0, c1 ? (c0 ? buf1[cb] : buf0[cb]) : w1,
+                                   plan->wave_tiles[w], plan->miss_e + w * qwen4_prefill_wave,
+                                   plan->wave_slots, &plan->wave_n[w], qwen4_prefill_wave))
+                    goto fail;
+                if (w + 2 < n_waves &&
+                    !cuda_ok(cudaEventRecord(g_qwen4_ev_free[cb], stream), "Qwen prefill free record"))
+                    goto fail;
+            } else {
+                copy_prefill_experts<<<8, 256, 0, stream>>>(
+                    (uint4 *)buf0[0], (const uint4 *)copy_src0,
+                    (uint4 *)buf1[0], (const uint4 *)copy_src1,
+                    plan->miss_e + w * qwen4_prefill_wave, NULL, &plan->wave_n[w]);
+                if (!launched()) goto fail;
+                if (!launch_subset(c0 ? buf0[0] : w0, c1 ? (c0 ? buf1[0] : buf0[0]) : w1,
+                                   plan->wave_tiles[w], plan->miss_e + w * qwen4_prefill_wave,
+                                   plan->wave_slots, &plan->wave_n[w], qwen4_prefill_wave))
+                    goto fail;
+            }
+        }
+    }
+    return 1;
+
+fail:
+    /* Drain both streams before returning so the auxiliary copy stream never
+     * outlives scratch or cache buffers, and clear any partially planned state. */
+    if (overlap) (void)cudaStreamSynchronize(cstream);
+    (void)cudaStreamSynchronize(stream);
+    if (c0) (void)cuda_qwen4_reset_expert_state(c0->state);
+    if (c1) (void)cuda_qwen4_reset_expert_state(c1->state);
+    return 0;
+}
+
+
 static int matrix_dispatch(float *out, const float *x, const char *w0, const char *w1,
         const int *lists, const int *counts, unsigned type, unsigned NE, unsigned T,
         unsigned NS, unsigned NO, unsigned K, unsigned M, unsigned cap, bool down) {
@@ -1198,14 +1550,25 @@ static int matrix_dispatch(float *out, const float *x, const char *w0, const cha
             const bool q4_35b = type == 12 && NE == 256 && NS == 8;
             const unsigned nt = q4_35b ? (T < 1536 ? 32 : 64) :
                                 T < 2048 ? 32 : type == 12 ? 96 : 64;
-            unsigned *tiles = (unsigned *)cuda_tmp_alloc(((uint64_t)NE+1)*4,"Qwen expert tiles");
-            if (!tiles) return 0;
-            expert_tiles<<<1,1,0,cuda_decode_stream()>>>(tiles,counts,NE,nt);
-            if (!launched()) return 0;
             /* Wider rows reuse activations; Q2_K down is faster at 64 rows. */
             const bool reg = q4_35b && NO == 8 &&
                 !(((uintptr_t)x | (uintptr_t)w0 | (uintptr_t)w1) & 15) &&
                 (down ? K == 512 && M == 2048 : K == 2048 && M == 512);
+            if (reg) {
+                const auto it0 = g_qwen4_expert_caches.find(w0);
+                const auto it1 = !down ? g_qwen4_expert_caches.find(w1) : g_qwen4_expert_caches.end();
+                const cuda_qwen4_expert_cache *c0 = it0 != g_qwen4_expert_caches.end() ? &it0->second : NULL;
+                const cuda_qwen4_expert_cache *c1 = it1 != g_qwen4_expert_caches.end() ? &it1->second : NULL;
+                if (c0 || c1) {
+                    const int cached_rc = matrix_q4_register_cached(
+                        out, x, w0, w1, lists, counts, T, NS, M, cap, nt, down, c0, c1);
+                    if (cached_rc >= 0) return cached_rc;
+                }
+            }
+            unsigned *tiles = (unsigned *)cuda_tmp_alloc(((uint64_t)NE+1)*4,"Qwen expert tiles");
+            if (!tiles) return 0;
+            expert_tiles<<<1,1,0,cuda_decode_stream()>>>(tiles,counts,NE,nt);
+            if (!launched()) return 0;
             const unsigned nr = reg ? (down ? 128 : 64) :
                 nt == 64 && type != 10 && type != 12 ? 128 : 64;
             const uint64_t blocks = (((uint64_t)T*NS+nt-1)/nt+NE)*((M+nr-1)/nr);

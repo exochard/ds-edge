@@ -958,7 +958,9 @@ struct cuda_qwen4_expert_state {
     int owners[qwen4_cache_experts];
     int slots[qwen4_cache_routes * qwen4_cache_max_rows];
     int fills[qwen4_cache_routes * qwen4_cache_max_rows];
+    uint32_t hits[qwen4_cache_experts];
     uint32_t cursor;
+    uint32_t n_fills;
 };
 struct cuda_qwen4_expert_cache {
     char *weights;
@@ -966,6 +968,11 @@ struct cuda_qwen4_expert_cache {
     unsigned capacity;
 };
 static std::unordered_map<const char *, cuda_qwen4_expert_cache> g_qwen4_expert_caches;
+static cudaStream_t g_qwen4_copy_stream = NULL;
+static cudaEvent_t g_qwen4_ev_plan = NULL;
+static cudaEvent_t g_qwen4_ev_fill = NULL;
+static cudaEvent_t g_qwen4_ev_ready[2] = {NULL, NULL};
+static cudaEvent_t g_qwen4_ev_free[2] = {NULL, NULL};
 
 struct cuda_q8_f16_range {
     const void *host_base;
@@ -6022,7 +6029,19 @@ static int cuda_model_copy_chunked(const void *model_map, uint64_t model_size, u
     return 1;
 }
 
+static int cuda_qwen4_reset_expert_state(cuda_qwen4_expert_state *state) {
+    if (!state) return 1;
+    cuda_qwen4_expert_state init_state;
+    memset(&init_state, 0xff, sizeof(init_state));
+    memset(init_state.hits, 0, sizeof(init_state.hits));
+    init_state.n_fills = 0;
+    return cuda_ok(cudaMemcpy(state, &init_state, sizeof(init_state),
+                              cudaMemcpyHostToDevice),
+                   "Qwen expert cache reset");
+}
+
 static void cuda_model_range_release_all(void) {
+    if (g_qwen4_copy_stream) (void)cudaStreamSynchronize(g_qwen4_copy_stream);
     g_qwen4_expert_caches.clear();
     for (const cuda_model_range &r : g_model_ranges) {
         if (r.host_registered && r.registered_base) {
@@ -6617,6 +6636,17 @@ extern "C" void ds4_gpu_cleanup(void) {
     if (g_model_prefetch_stream) {
         (void)cudaStreamDestroy(g_model_prefetch_stream);
         g_model_prefetch_stream = NULL;
+    }
+    if (g_qwen4_copy_stream) {
+        (void)cudaStreamSynchronize(g_qwen4_copy_stream);
+        (void)cudaStreamDestroy(g_qwen4_copy_stream);
+        g_qwen4_copy_stream = NULL;
+    }
+    if (g_qwen4_ev_plan) { (void)cudaEventDestroy(g_qwen4_ev_plan); g_qwen4_ev_plan = NULL; }
+    if (g_qwen4_ev_fill) { (void)cudaEventDestroy(g_qwen4_ev_fill); g_qwen4_ev_fill = NULL; }
+    for (int i = 0; i < 2; ++i) {
+        if (g_qwen4_ev_ready[i]) { (void)cudaEventDestroy(g_qwen4_ev_ready[i]); g_qwen4_ev_ready[i] = NULL; }
+        if (g_qwen4_ev_free[i]) { (void)cudaEventDestroy(g_qwen4_ev_free[i]); g_qwen4_ev_free[i] = NULL; }
     }
 }
 
@@ -7937,7 +7967,7 @@ extern "C" int ds4_gpu_qwen4_place_weights(
         if (on_host[i]) {
             memcpy((char *)g_qwen4_host_weights + offsets[i], src, span.bytes);
             if (slots && qwen4_span_cacheable(span)) {
-                if (!cuda_ok(cudaMemset(cache_next, 0xff, state_bytes), "Qwen expert cache init"))
+                if (!cuda_qwen4_reset_expert_state((cuda_qwen4_expert_state *)cache_next))
                     goto fail;
                 g_qwen4_expert_caches.emplace(dst, cuda_qwen4_expert_cache{
                     cache_next + state_bytes, (cuda_qwen4_expert_state *)cache_next, slots});
