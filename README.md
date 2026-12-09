@@ -11,18 +11,21 @@ engine. This fork focuses on memory-constrained CUDA systems. It runs
 large mixture-of-experts models on a single discrete GPU by moving
 routed weights between NVMe, pinned system RAM and VRAM.
 
-On one RTX 4060 Ti with 16 GiB of VRAM and 32 GB of system RAM:
+On one stock RTX 4060 Ti with 16 GiB of VRAM and 32 GiB of system RAM:
 
-| Model and workload | Decode |
-| --- | ---: |
-| DeepSeek V4 Flash 0731, NVMe expert streaming, 8,192-token prompt | 7.56 tok/s median |
-| Qwen4-35B-A3B Q4_K/BF16, CUDA expert cache, 512-token prompt | 33.02 tok/s median |
-| Qwen4-35B-A3B Q4_K/BF16, CUDA expert cache and multi-token prediction, B-tree explanation | 38.31 tok/s fastest run |
+| Model and workload | Prefill | Decode |
+| --- | ---: | ---: |
+| DeepSeek V4 Flash 0731, NVMe expert streaming, 8,192-token prompt | 157 tok/s | 7.56 tok/s |
+| Qwen4-35B-A3B Q4_K/BF16, 4 GiB expert cache, 512-token prompt (2K ctx) | 484.07 tok/s | 41.11 tok/s |
+| Qwen4-35B-A3B Q4_K/BF16, 4 GiB expert cache, 8,192-token prompt (32K ctx) | 829.72 tok/s | 38.73 tok/s |
+| Qwen4-35B-A3B Q4_K/BF16, 4 GiB expert cache and exact `--mtp`, B-tree prompt | — | 46.10 tok/s |
 
-Each benchmark generated 128 tokens. The Flash streaming run had a median
-prefill rate of 157 tok/s. The Qwen4 cache copies the original expert blocks
-into VRAM and matched all 128 cache-off decode logit hashes on the prose
-benchmark. The B-tree run matched ordinary greedy output byte for byte.
+Each benchmark generated 128 tokens and reports three-run medians from
+interleaved stock-GPU runs (with `46.56 tok/s` on the B-tree prompt when
+`DS4_QWEN4_MTP_DRAFT_ROWS=65536`). The Qwen4 CUDA path copies the original
+Q4_K expert blocks into VRAM, preserves strict float32 logit identity
+across prefill frontiers and all 128 decode logit hashes, and matches
+ordinary greedy output byte for byte under `--mtp`.
 
 The fork also supports packing Flash expert blocks into an exact-byte
 sidecar. In an earlier 8,192-token prompt test with 512 generated tokens,
@@ -32,8 +35,7 @@ and 100-case scorer matched the baseline.
 
 See [SSD streaming](docs/SSD_STREAMING.md) and
 [Qwen4 on discrete CUDA](docs/QWEN4_35B.md#discrete-cuda-with-16-gib-of-vram)
-for setup. The [CUDA prefill comparison](docs/QWEN4_35B.md#reproduce-the-cuda-prefill-comparison)
-records the model revision and GPU Unlock configuration.
+for setup and stock-GPU reproduction steps.
 
 ## The DwarfStar engine
 

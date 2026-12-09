@@ -40,31 +40,44 @@ generated 64 tokens at 17.21 tok/s with decode logit hashing enabled. The
 
 Set `DS4_CUDA_QWEN4_EXPERT_CACHE_MIB=4096` to reserve part of the VRAM
 budget for routed experts copied from pinned host memory.
-The cache copies the original Q4_K blocks. With a 512-token prompt and
-128 generated tokens, three runs on the RTX 4060 Ti had a median decode
-rate of 33.02 tok/s. All 128 decode logit hashes matched the cache-off
-run. Reserving VRAM for the cache leaves fewer full expert tensors on the
-GPU, which can slow prefill and raise pinned RAM use. This configuration
-used 13.78 GiB of pinned host memory and averaged about 210 tok/s in
-prefill across the three runs.
+The cache copies the original Q4_K blocks without re-quantizing them.
+On `qwen4-35b-a3b`, three changes stack on top of the staged prefill cache:
+a persistent Linux thread pool for parallel disk n-gram reads overlapped with
+layer-0 execution (`a97148b`), warp-parallel cache eviction with paired
+gate/up fills (`abe3a32`), and a resident-prefill split with high-priority
+CUDA 13 batched DMA (`b8dff6d`).
 
-The following configuration reached 38.31 tok/s in one run with a
-2,048-token context allocation. Its output matched ordinary greedy decode
-on this prompt.
+On a stock RTX 4060 Ti 16 GiB (no GPU firmware mods) with 32 GiB of system
+RAM, NVMe n-grams, `DS4_CUDA_QWEN4_EXPERT_CACHE_MIB=4096`, chunk 256, and
+128 generated tokens, three interleaved pairs comparing `main` (`ab57df5`)
+against `qwen4-35b-a3b` (`b8dff6d`) measured:
+
+| Workload (stock RTX 4060 Ti 16 GiB) | `main` (`ab57df5`) | `qwen4-35b-a3b` (`b8dff6d`) | Paired median delta |
+| --- | ---: | ---: | ---: |
+| 512 prompt / 2K ctx decode | 38.34 tok/s | 41.11 tok/s | +7.22% |
+| 8,192 prompt / 32K ctx prefill | 782.92 tok/s | 829.72 tok/s | +5.77% |
+| 8,192 prompt / 32K ctx decode | 36.74 tok/s | 38.73 tok/s | +5.19% |
+| B-tree `--mtp` (default 98,304 draft rows) | 39.31 tok/s | 46.10 tok/s | +17.27% |
+| B-tree `--mtp` (`DS4_QWEN4_MTP_DRAFT_ROWS=65536`) | 40.00 tok/s | 46.56 tok/s | +16.62% |
+
+All 128 decode logit hashes matched on the prose benchmark, strict float32
+prefill frontiers matched across 512, 1,024, and 8,192 tokens (`0/248,320`
+logits changed), and all 12 B-tree `--mtp` runs matched ordinary greedy
+decode byte for byte (`9c4c6802...`). Placement stayed unchanged at
+8.40 GiB device + 3.97 GiB cache + 13.36 GiB pinned RAM (2K ctx) and
+7.55 GiB device + 3.99 GiB cache + 14.20 GiB pinned RAM (32K ctx).
+
+To reproduce the B-tree `--mtp` run (omit `DS4_QWEN4_MTP_DRAFT_ROWS` for the
+default 98,304 rows):
 
 ```sh
-DS4_CUDA_QWEN4_EXPERT_CACHE_MIB=5120 DS4_QWEN4_MTP_DRAFT_ROWS=65536 \
+DS4_CUDA_QWEN4_EXPERT_CACHE_MIB=4096 DS4_QWEN4_MTP_DRAFT_ROWS=65536 \
     ./ds4 --cuda -m "$MODEL" --ctx 2048 --prefill-chunk 256 \
     --nothink --temp 0 --presence-penalty 0 --mtp -n 128 \
     -p 'In three paragraphs, explain why a B-tree reduces the number of disk reads. Include a numerical example.'
 ```
 
 ### Reproduce the CUDA prefill comparison
-
-The comparison used an RTX 4060 Ti 16 GiB with 32 GiB of system RAM and
-[gpu-unlock enabled at revision `7eb51bc`](https://github.com/Zagitta/gpu-unlock/tree/7eb51bccae0a0b7e599e084d971170e9a1e82d0c).
-The same GPU configuration was used for both builds. A stock GPU comparison
-is pending.
 
 Download the original routed Q4_K/BF16 GGUF. The current model repository
 also offers a newer file with the same name and a BF16 vision encoder.
@@ -77,8 +90,9 @@ printf '%s  %s\n' 53075caab1fd45822600dddcfe3ffcf9ba4de7b10ebcafacf9b69a1e47bb64
     "gguf/$model_file" | sha256sum -c -
 ```
 
-Build the staged-prefill change and its parent in separate checkouts. Run
-these commands from the repository root:
+Build the staged-prefill change (`074ca96`, included in `ab57df5`) and its
+parent (`3e15e82`), or compare `ab57df5` against `b8dff6d`, in separate
+checkouts. Run these commands from the repository root:
 
 ```bash
 git worktree add --detach ../ds-edge-before 3e15e825bb9f4b6d0f3ca632933dba641d2984ae
@@ -102,7 +116,11 @@ run_prefill "$BEFORE" 8192 32768
 ```
 
 Run each workload three times per build and alternate the order. The table
-shows medians in tokens per second with MTP off and n-grams on disk.
+below shows the earlier `3e15e82` vs `074ca96` staged-prefill medians in
+tokens per second (measured with MTP off, n-grams on disk, and
+[gpu-unlock revision `7eb51bc`](https://github.com/Zagitta/gpu-unlock/tree/7eb51bccae0a0b7e599e084d971170e9a1e82d0c)
+active in both arms); the stock-GPU `ab57df5` vs `b8dff6d` table above
+replaces the pending stock check.
 
 | Prompt tokens | Prefill before | Prefill after | Decode before | Decode after |
 | ---: | ---: | ---: | ---: | ---: |
@@ -112,8 +130,8 @@ shows medians in tokens per second with MTP off and n-grams on disk.
 For a correctness check, rerun each workload once per build with
 `DS4_BENCH_DECODE_LOGITS_HASH=1` and save stderr. Compare the 128 lines
 starting with `ds4-bench: decode-hash ` for each pair. All hashes matched
-in the reference runs. Record the driver, CUDA toolkit and GPU Unlock
-state with any timings you share.
+in the reference runs. Record the driver, CUDA toolkit and GPU clock or
+firmware state with any timings you share.
 
 ## Sampling
 
