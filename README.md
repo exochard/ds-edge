@@ -32,13 +32,10 @@ and 100-case scorer matched the baseline.
 
 See [SSD streaming](docs/SSD_STREAMING.md) and
 [Qwen4 on discrete CUDA](docs/QWEN4_35B.md#discrete-cuda-with-16-gib-of-vram)
-for setup. For changes to the fork, follow [Contributing](CONTRIBUTING.md).
+for setup. The [CUDA prefill comparison](docs/QWEN4_35B.md#reproduce-the-cuda-prefill-comparison)
+records the model revision and GPU Unlock configuration.
 
-## Upstream DwarfStar documentation
-
-The documentation below describes DwarfStar's engine and interfaces.
-The checkout command points to this fork. The build targets and executable
-names follow upstream.
+## The DwarfStar engine
 
 **DwarfStar** aims to be the best way to run a few excellent large
 language models on consumer hardware (that is, hardware that people
@@ -110,14 +107,6 @@ The software is currently very fast changing. Consider it beta quality.
 Before each release, a big QA run is executed, however instabilities
 and regressions are definitely possible.
 
-The active `llama-70b` branch has now loaded the Bartowski Llama 3.3 70B
-Q4_K_M GGUF successfully through bare `llama-cli`, and contains an initial
-isolated dense Llama CUDA execution graph with Q4_K/Q5_K/Q6_K GEMV support.
-The llama.cpp measurements remain the control baseline; live ds4 CUDA
-throughput and quality validation are still pending on the target GPU. See the
-[Llama 3.3 70B documentation](docs/LLAMA33.md) for the measurements and
-current implementation boundary.
-
 # How to use this project?
 
 I (Salvatore) believe that the way projects should be shipped and used changed because of AI. The main differences today are:
@@ -130,7 +119,7 @@ So, while this project attempts to be usable for the featured models and the mos
 ## Start Here
 
 ```sh
-git clone --branch perf/flash-stream-decode https://github.com/exochard/ds-edge.git
+git clone https://github.com/exochard/ds-edge.git
 cd ds-edge
 ```
 

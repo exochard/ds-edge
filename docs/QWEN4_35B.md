@@ -39,7 +39,7 @@ generated 64 tokens at 17.21 tok/s with decode logit hashing enabled. The
 64 hashes matched a build that kept the token embedding table in VRAM.
 
 Set `DS4_CUDA_QWEN4_EXPERT_CACHE_MIB=4096` to reserve part of the VRAM
-budget for routed experts copied from pinned host memory during decode.
+budget for routed experts copied from pinned host memory.
 The cache copies the original Q4_K blocks. With a 512-token prompt and
 128 generated tokens, three runs on the RTX 4060 Ti had a median decode
 rate of 33.02 tok/s. All 128 decode logit hashes matched the cache-off
@@ -58,6 +58,62 @@ DS4_CUDA_QWEN4_EXPERT_CACHE_MIB=5120 DS4_QWEN4_MTP_DRAFT_ROWS=65536 \
     --nothink --temp 0 --presence-penalty 0 --mtp -n 128 \
     -p 'In three paragraphs, explain why a B-tree reduces the number of disk reads. Include a numerical example.'
 ```
+
+### Reproduce the CUDA prefill comparison
+
+The comparison used an RTX 4060 Ti 16 GiB with 32 GiB of system RAM and
+[gpu-unlock enabled at revision `7eb51bc`](https://github.com/Zagitta/gpu-unlock/tree/7eb51bccae0a0b7e599e084d971170e9a1e82d0c).
+The same GPU configuration was used for both builds. A stock GPU comparison
+is pending.
+
+Download the original routed Q4_K/BF16 GGUF. The current model repository
+also offers a newer file with the same name and a BF16 vision encoder.
+
+```sh
+model_file=Qwen4-35B-A3B-Q4_K-Routed-BF16.gguf
+hf download antirez/qwen4-35b-a3b-gguf "$model_file" \
+    --revision d649f5753495c960d7407b17e041e50f51779aef --local-dir gguf
+printf '%s  %s\n' 53075caab1fd45822600dddcfe3ffcf9ba4de7b10ebcafacf9b69a1e47bb64b3 \
+    "gguf/$model_file" | sha256sum -c -
+```
+
+Build the staged-prefill change and its parent in separate checkouts. Run
+these commands from the repository root:
+
+```bash
+git worktree add --detach ../ds-edge-before 3e15e825bb9f4b6d0f3ca632933dba641d2984ae
+git worktree add --detach ../ds-edge-after 074ca9642d43a0823dae3bad77f7e6125c60a965
+make -C ../ds-edge-before cuda CUDA_ARCH=sm_89
+make -C ../ds-edge-after cuda CUDA_ARCH=sm_89
+BEFORE=$(realpath ../ds-edge-before/ds4-bench)
+AFTER=$(realpath ../ds-edge-after/ds4-bench)
+
+run_prefill() {
+    DS4_CUDA_QWEN4_EXPERT_CACHE_MIB=4096 "$1" --cuda -m "gguf/$model_file" \
+        --prompt-file speed-bench/promessi_sposi.txt \
+        --ctx-start "$2" --ctx-max "$2" --ctx-alloc "$3" \
+        --prefill-chunk 256 --gen-tokens 128
+}
+
+run_prefill "$BEFORE" 512 2048
+run_prefill "$AFTER" 512 2048
+run_prefill "$AFTER" 8192 32768
+run_prefill "$BEFORE" 8192 32768
+```
+
+Run each workload three times per build and alternate the order. The table
+shows medians in tokens per second with MTP off and n-grams on disk.
+
+| Prompt tokens | Prefill before | Prefill after | Decode before | Decode after |
+| ---: | ---: | ---: | ---: | ---: |
+| 512 | 212.61 | 441.54 | 29.66 | 35.51 |
+| 8,192 | 244.16 | 696.14 | 34.28 | 33.35 |
+
+For a correctness check, rerun each workload once per build with
+`DS4_BENCH_DECODE_LOGITS_HASH=1` and save stderr. Compare the 128 lines
+starting with `ds4-bench: decode-hash ` for each pair. All hashes matched
+in the reference runs. Record the driver, CUDA toolkit and GPU Unlock
+state with any timings you share.
 
 ## Sampling
 

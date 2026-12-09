@@ -35,11 +35,9 @@ At contexts 2048, 4096, 8192, and 16384, the observed reply was:
 
 > How's it going? Is there something I can help you with or would you like to chat?
 
-This is the bare llama.cpp control result for the active `llama-70b` branch. It
-confirms that the Bartowski GGUF can load and generate at every tested context.
-The same table remains the acceptance baseline for ds4: an implementation is
-not a performance result until it is compared with this exact GGUF on the same
-machine and its output quality is checked against the control.
+The Bartowski GGUF loaded and generated at every tested context. Use the same
+GGUF and hardware when comparing ds4 throughput and output quality against
+this baseline.
 
 ## CPU reference
 

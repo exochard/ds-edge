@@ -1,17 +1,11 @@
 # Contributing
 
-## Changes to ds-edge
+## CUDA and SSD regression checks
 
-Follow the [upstream engine conventions](AGENT.md). Keep fork changes
-focused on a specific behavior. Match the surrounding C or backend code,
-use existing build targets, and keep CLI and server code independent of
-tensor layouts.
-
-Use the tests below as the baseline. For discrete CUDA changes, build
-with `make cuda CUDA_ARCH=<your-sm>` and run the test for the affected
-path. For Qwen4 kernels, use `make test-qwen4-cuda CUDA_ARCH=<your-sm>`.
-For SSD cache sizing, use `make test-ssd-cache`. Check
-`git diff --check` and investigate compiler warnings before submitting.
+For discrete CUDA changes, build with `make cuda CUDA_ARCH=<your-sm>` and run
+the test for the affected path. For Qwen4 kernels, use
+`make test-qwen4-cuda CUDA_ARCH=<your-sm>`.
+For SSD cache sizing, use `make test-ssd-cache`.
 
 For changes to inference or weight placement, include an output or logit
 comparison against the baseline. Record the model and its checksum,
@@ -19,12 +13,7 @@ backend, hardware, context, and flags. Compare prefill and generation
 under the same conditions, and report any backends you could not test.
 The [release QA guide](QA_BEFORE_RELEASES.md) lists the broader checks.
 
-Keep local model links, host configuration, raw run logs, and development
-notes in ignored paths. Run `make check-public-tree` after staging to
-catch tracked local files. Commit portable setup instructions and
-measurements with enough detail for another contributor to reproduce them.
-
-## Upstream regression workflow
+## Engine regression tests
 
 DwarfStar4 changes should be tested against the failure mode they can realistically
 affect. The project has two regression tracks: correctness and speed. Please
