@@ -1265,16 +1265,21 @@ __global__ __launch_bounds__(256) void matrix_q4_register(float *out, const floa
 static constexpr unsigned qwen4_prefill_wave = 32u;
 static constexpr unsigned qwen4_prefill_max_waves = 8u;
 
+struct qwen4_prefill_subset {
+    int experts[qwen4_cache_experts];
+    int slots[qwen4_cache_experts];
+    unsigned tiles[qwen4_cache_experts + 1];
+    uint32_t count;
+};
+
 struct qwen4_prefill_plan {
-    int cached_e[qwen4_cache_experts];
-    int cached_slot[qwen4_cache_experts];
+    qwen4_prefill_subset resident;
+    qwen4_prefill_subset promoted;
     int fill_e[qwen4_cache_experts];
     int fill_slot[qwen4_cache_experts];
     int miss_e[qwen4_cache_experts];
-    uint32_t n_cached;
     uint32_t n_fill;
     uint32_t n_miss;
-    unsigned cached_tiles[qwen4_cache_experts + 1];
     unsigned wave_tiles[qwen4_prefill_max_waves][qwen4_prefill_wave + 1];
     uint32_t wave_n[qwen4_prefill_max_waves];
     int wave_slots[qwen4_prefill_wave];
@@ -1282,7 +1287,9 @@ struct qwen4_prefill_plan {
 
 static bool qwen4_copy_stream_ready(void) {
     if (g_qwen4_copy_stream) return true;
-    if (!cuda_ok(cudaStreamCreateWithFlags(&g_qwen4_copy_stream, cudaStreamNonBlocking),
+    int low, high;
+    if (!cuda_ok(cudaDeviceGetStreamPriorityRange(&low, &high), "Qwen copy stream priority") ||
+        !cuda_ok(cudaStreamCreateWithPriority(&g_qwen4_copy_stream, cudaStreamNonBlocking, high),
                  "Qwen prefill copy stream") ||
         !cuda_ok(cudaEventCreateWithFlags(&g_qwen4_ev_plan, cudaEventDisableTiming),
                  "Qwen prefill plan event") ||
@@ -1318,6 +1325,7 @@ __global__ void plan_prefill_cache(cuda_qwen4_expert_state *s0,
     cuda_qwen4_expert_state *st = s0 ? s0 : s1;
     __shared__ uint32_t s_c[qwen4_cache_experts], s_h[qwen4_cache_experts];
     __shared__ int s_slot[qwen4_cache_experts], s_owner[qwen4_cache_experts];
+    __shared__ bool s_promoted[qwen4_cache_experts];
     __shared__ uint64_t red_cand[256], red_vic[256];
     __shared__ uint32_t n_fill_sh, stop_sh;
     const uint32_t c0 = (uint32_t)counts[tid];
@@ -1327,6 +1335,7 @@ __global__ void plan_prefill_cache(cuda_qwen4_expert_state *s0,
     s_c[tid] = c0;
     s_h[tid] = h0;
     s_slot[tid] = st->lookup[tid];
+    s_promoted[tid] = false;
     if (tid < capacity) s_owner[tid] = st->owners[tid];
     if (!tid) { n_fill_sh = 0; stop_sh = 0; }
     __syncthreads();
@@ -1375,6 +1384,7 @@ __global__ void plan_prefill_cache(cuda_qwen4_expert_state *s0,
                     if (evicted >= 0) s_slot[evicted] = -1;
                     s_owner[victim] = (int)best_e;
                     s_slot[best_e] = (int)victim;
+                    s_promoted[best_e] = true;
                     plan->fill_e[n_fill_sh] = (int)best_e;
                     plan->fill_slot[n_fill_sh] = (int)victim;
                     ++n_fill_sh;
@@ -1395,23 +1405,23 @@ __global__ void plan_prefill_cache(cuda_qwen4_expert_state *s0,
     }
     if (tid < qwen4_prefill_wave) plan->wave_slots[tid] = (int)tid;
     if (!tid) {
-        uint32_t n_cached = 0, n_miss = 0;
-        unsigned ct = 0;
-        plan->cached_tiles[0] = 0;
+        uint32_t n_miss = 0;
+        plan->resident.count = plan->promoted.count = 0;
+        plan->resident.tiles[0] = plan->promoted.tiles[0] = 0;
         for (unsigned e = 0; e < qwen4_cache_experts; ++e) {
             const unsigned c = s_c[e];
             if (!c) continue;
             const int slot = s_slot[e];
             if (slot >= 0) {
-                plan->cached_e[n_cached] = (int)e;
-                plan->cached_slot[n_cached] = slot;
-                ct += (c + nt - 1) / nt;
-                plan->cached_tiles[++n_cached] = ct;
+                auto &subset = s_promoted[e] ? plan->promoted : plan->resident;
+                const unsigned n = subset.count++;
+                subset.experts[n] = (int)e;
+                subset.slots[n] = slot;
+                subset.tiles[n + 1] = subset.tiles[n] + (c + nt - 1) / nt;
             } else {
                 plan->miss_e[n_miss++] = (int)e;
             }
         }
-        plan->n_cached = n_cached;
         plan->n_fill = n_fill_sh;
         plan->n_miss = n_miss;
         for (unsigned w = 0; w < qwen4_prefill_max_waves; ++w) {
@@ -1455,7 +1465,7 @@ static int matrix_q4_register_cached(float *out, const float *x, const char *w0,
         const int *lists, const int *counts, unsigned T, unsigned NS, unsigned M, unsigned cap,
         unsigned nt, bool down, const cuda_qwen4_expert_cache *c0, const cuda_qwen4_expert_cache *c1) {
     const unsigned capacity = c0 ? c0->capacity : c1->capacity;
-    if ((c0 && c1 && c0->capacity != c1->capacity) || capacity == 0) return -1;
+    if ((c0 && c1 && (c0 == c1 || c0->capacity != c1->capacity)) || capacity == 0) return -1;
     const unsigned n_copy = (c0 != NULL) + (c1 != NULL);
     const uint64_t plan_bytes = (sizeof(qwen4_prefill_plan) + 255u) & ~255ull;
     const uint64_t wave_bytes = (uint64_t)qwen4_prefill_wave * qwen4_cache_expert_bytes;
@@ -1513,30 +1523,88 @@ static int matrix_q4_register_cached(float *out, const float *x, const char *w0,
                 !cuda_ok(cudaStreamWaitEvent(cstream, g_qwen4_ev_plan, 0), "Qwen prefill plan wait"))
                 goto fail;
         }
-        copy_prefill_experts<<<8, 256, 0, cstream>>>(
-            (uint4 *)fill_dst0, (const uint4 *)copy_src0,
-            (uint4 *)fill_dst1, (const uint4 *)copy_src1,
-            plan->fill_e, plan->fill_slot, &plan->n_fill);
-        if (!launched()) goto fail;
+#if CUDART_VERSION >= 13000
+        /* On CUDA 13+, read back the compact device plan once per stage and
+         * drive PCIe transfers through the hardware copy engine so all SMs stay
+         * free for tensor-core execution. Graph capture keeps the copy kernel. */
+        const qwen4_prefill_plan *host = NULL;
         if (overlap) {
-            if (!cuda_ok(cudaEventRecord(g_qwen4_ev_fill, cstream), "Qwen prefill fill record") ||
-                !cuda_ok(cudaStreamWaitEvent(stream, g_qwen4_ev_fill, 0), "Qwen prefill fill wait"))
+            if ((!g_qwen4_host_plan &&
+                 !cuda_ok(cudaMallocHost(&g_qwen4_host_plan, sizeof(*plan)), "Qwen DMA host plan")) ||
+                !cuda_ok(cudaMemcpyAsync(g_qwen4_host_plan, plan, sizeof(*plan),
+                                        cudaMemcpyDeviceToHost, cstream), "Qwen DMA plan readback") ||
+                !cuda_ok(cudaStreamSynchronize(cstream), "Qwen DMA plan ready")) goto fail;
+            host = (const qwen4_prefill_plan *)g_qwen4_host_plan;
+        }
+#endif
+        auto copy_items = [&](char *dst0, char *dst1, const int *items, const int *slots,
+                              const uint32_t *count) -> bool {
+#if CUDART_VERSION >= 13000
+            if (host) {
+                const auto mapped = [&](const void *ptr) {
+                    return (const char *)host + ((uintptr_t)ptr - (uintptr_t)plan);
+                };
+                items = (const int *)mapped(items);
+                if (slots) slots = (const int *)mapped(slots);
+                const unsigned n = *(const uint32_t *)mapped(count);
+                if (!n) return true;
+                if (n > (slots ? qwen4_cache_experts : qwen4_prefill_wave)) return false;
+                void *dst[2 * qwen4_cache_experts];
+                const void *src[2 * qwen4_cache_experts];
+                size_t sizes[2 * qwen4_cache_experts];
+                const char *host0 = (c0 ? c0 : c1)->host_weights;
+                const char *host1 = c0 && c1 ? c1->host_weights : NULL;
+                unsigned copies = 0;
+                for (unsigned i = 0; i < n; ++i) {
+                    const uint64_t from = (uint64_t)items[i] * qwen4_cache_expert_bytes;
+                    const uint64_t to = (uint64_t)(slots ? slots[i] : (int)i) * qwen4_cache_expert_bytes;
+                    dst[copies] = dst0 + to;
+                    src[copies] = host0 + from;
+                    sizes[copies++] = qwen4_cache_expert_bytes;
+                    if (dst1) {
+                        dst[copies] = dst1 + to;
+                        src[copies] = host1 + from;
+                        sizes[copies++] = qwen4_cache_expert_bytes;
+                    }
+                }
+                cudaMemcpyAttributes attr{};
+                attr.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
+                attr.flags = cudaMemcpyFlagPreferOverlapWithCompute;
+                size_t first_attr = 0;
+                return cuda_ok(cudaMemcpyBatchAsync(dst, src, sizes, copies, &attr, &first_attr, 1, cstream),
+                               "Qwen expert DMA batch");
+            }
+#endif
+            copy_prefill_experts<<<8, 256, 0, cstream>>>(
+                (uint4 *)dst0, (const uint4 *)copy_src0, (uint4 *)dst1, (const uint4 *)copy_src1,
+                items, slots, count);
+            return launched();
+        };
+        if (!copy_items(fill_dst0, fill_dst1, plan->fill_e, plan->fill_slot, &plan->n_fill)) goto fail;
+        if (overlap) {
+            if (!cuda_ok(cudaEventRecord(g_qwen4_ev_fill, cstream), "Qwen prefill fill record"))
                 goto fail;
             if (n_waves > 0) {
-                copy_prefill_experts<<<8, 256, 0, cstream>>>(
-                    (uint4 *)buf0[0], (const uint4 *)copy_src0,
-                    (uint4 *)buf1[0], (const uint4 *)copy_src1,
-                    plan->miss_e, NULL, &plan->wave_n[0]);
-                if (!launched() ||
+                if (!copy_items(buf0[0], buf1[0], plan->miss_e, NULL, &plan->wave_n[0]) ||
                     !cuda_ok(cudaEventRecord(g_qwen4_ev_ready[0], cstream), "Qwen prefill wave0 record"))
                     goto fail;
             }
         }
 
-        if (!launch_subset(c0 ? c0->weights : w0, c1 ? c1->weights : w1,
-                           plan->cached_tiles, plan->cached_e, plan->cached_slot,
-                           &plan->n_cached, capacity))
-            goto fail;
+        {
+            const char *cached0 = c0 ? c0->weights : w0;
+            const char *cached1 = c1 ? c1->weights : w1;
+            /* The planner fills only empty slots or slots owned by inactive
+             * experts, so resident tiles can read their slots during fills. */
+            const auto &resident = plan->resident;
+            if (!launch_subset(cached0, cached1, resident.tiles, resident.experts, resident.slots,
+                               &resident.count, capacity)) goto fail;
+            if (overlap && !cuda_ok(cudaStreamWaitEvent(stream, g_qwen4_ev_fill, 0), "Qwen prefill fill wait"))
+                goto fail;
+            const auto &promoted = plan->promoted;
+            if (!launch_subset(cached0, cached1, promoted.tiles, promoted.experts, promoted.slots,
+                               &promoted.count, capacity)) goto fail;
+        }
 
         for (unsigned w = 0; w < n_waves; ++w) {
             if (overlap) {
@@ -1545,11 +1613,8 @@ static int matrix_q4_register_cached(float *out, const float *x, const char *w0,
                     if (w + 1 >= 2 &&
                         !cuda_ok(cudaStreamWaitEvent(cstream, g_qwen4_ev_free[nb], 0), "Qwen prefill free wait"))
                         goto fail;
-                    copy_prefill_experts<<<8, 256, 0, cstream>>>(
-                        (uint4 *)buf0[nb], (const uint4 *)copy_src0,
-                        (uint4 *)buf1[nb], (const uint4 *)copy_src1,
-                        plan->miss_e + (w + 1) * qwen4_prefill_wave, NULL, &plan->wave_n[w + 1]);
-                    if (!launched() ||
+                    if (!copy_items(buf0[nb], buf1[nb], plan->miss_e + (w + 1) * qwen4_prefill_wave,
+                                    NULL, &plan->wave_n[w + 1]) ||
                         !cuda_ok(cudaEventRecord(g_qwen4_ev_ready[nb], cstream), "Qwen prefill wave record"))
                         goto fail;
                 }
@@ -1564,11 +1629,8 @@ static int matrix_q4_register_cached(float *out, const float *x, const char *w0,
                     !cuda_ok(cudaEventRecord(g_qwen4_ev_free[cb], stream), "Qwen prefill free record"))
                     goto fail;
             } else {
-                copy_prefill_experts<<<8, 256, 0, stream>>>(
-                    (uint4 *)buf0[0], (const uint4 *)copy_src0,
-                    (uint4 *)buf1[0], (const uint4 *)copy_src1,
-                    plan->miss_e + w * qwen4_prefill_wave, NULL, &plan->wave_n[w]);
-                if (!launched()) goto fail;
+                if (!copy_items(buf0[0], buf1[0], plan->miss_e + w * qwen4_prefill_wave,
+                                NULL, &plan->wave_n[w])) goto fail;
                 if (!launch_subset(c0 ? buf0[0] : w0, c1 ? (c0 ? buf1[0] : buf0[0]) : w1,
                                    plan->wave_tiles[w], plan->miss_e + w * qwen4_prefill_wave,
                                    plan->wave_slots, &plan->wave_n[w], qwen4_prefill_wave))
