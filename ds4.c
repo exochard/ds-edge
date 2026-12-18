@@ -66954,6 +66954,10 @@ typedef struct {
     uint64_t        ssd_clock;
     uint64_t        ssd_hits;
     uint64_t        ssd_misses;
+    struct m5_ssd_reader *ssd_readers[2][DS4_MAX_EXPERT_USED];
+    uint64_t        ssd_single_layers;
+    uint64_t        ssd_single_misses;
+    double          ssd_single_ms;
     uint64_t        ssd_predicted;
     uint64_t        ssd_useful;
     double          ssd_wait_ms;
@@ -77900,8 +77904,32 @@ static bool m5_mixer_input(ds4_m5_gpu_graph *g, const ds4_model *m,
     return true;
 }
 
+typedef struct m5_ssd_reader {
+    pthread_t thread;
+    pthread_mutex_t lock;
+    pthread_cond_t changed;
+    struct m5_ssd_read *job;
+    bool stop;
+} m5_ssd_reader;
+
 static void m5_graph_free(ds4_m5_gpu_graph *g) {
     if (!g) return;
+    unsigned readers = 0;
+    for (unsigned d = 0; d < 2; d++) {
+        for (unsigned j = 0; j < DS4_MAX_EXPERT_USED; j++) {
+            m5_ssd_reader *r = g->ssd_readers[d][j];
+            if (!r) continue;
+            pthread_mutex_lock(&r->lock);
+            r->stop = true;
+            pthread_cond_signal(&r->changed);
+            pthread_mutex_unlock(&r->lock);
+            pthread_join(r->thread, NULL);
+            pthread_cond_destroy(&r->changed);
+            pthread_mutex_destroy(&r->lock);
+            free(r);
+            readers++;
+        }
+    }
     ds4_gpu_decode_graphs_invalidate();
     if (g->ssd_streaming && getenv("DS4_M5_PROFILE")) {
         fprintf(stderr, "ds4: m5 ssd profile: hits=%llu misses=%llu (hit_rate=%.1f%%) wait_ms=%.1f io_ms=%.1f "
@@ -77910,6 +77938,15 @@ static void m5_graph_free(ds4_m5_gpu_graph *g) {
                 (g->ssd_hits + g->ssd_misses) ? (100.0 * (double)g->ssd_hits / (double)(g->ssd_hits + g->ssd_misses)) : 0.0,
                 g->ssd_wait_ms, g->ssd_io_ms,
                 (unsigned long long)g->ssd_predicted, (unsigned long long)g->ssd_useful);
+        if (g->ssd_single_layers) {
+            const uint64_t pair = g->ssd_up_exp_bytes + g->ssd_dn_exp_bytes;
+            fprintf(stderr, "ds4: m5 ssd single-row trunk: layers=%llu misses=%llu "
+                            "expert_payload_bytes=%llu prepare_ms=%.1f readers=%u\n",
+                    (unsigned long long)g->ssd_single_layers,
+                    (unsigned long long)g->ssd_single_misses,
+                    (unsigned long long)(g->ssd_single_misses * pair),
+                    g->ssd_single_ms, readers);
+        }
     }
     for (uint32_t il = 0; il < DS4_MAX_LAYER; il++) {
         ds4_gpu_tensor_free(g->kv_k[il]);
@@ -78383,7 +78420,7 @@ static bool m5_ssd_up_ready(ds4_m5_gpu_graph *g, const ds4_layer_weights *l, uin
 #endif
 }
 
-typedef struct {
+typedef struct m5_ssd_read {
     const ds4_m5_gpu_graph *g;
     pthread_t thread;
     bool running, ok;
@@ -78400,6 +78437,42 @@ static void *m5_ssd_decode_read(void *arg) {
 #endif
     return NULL;
 }
+
+#if defined(__linux__) && !defined(DS4_ROCM_BUILD)
+/* One reader per active matrix and miss index. The graph submits one
+ * layer at a time and drains every stack job before reusing its staging
+ * row. A null job under the lock publishes both the bytes and status. */
+static void *m5_ssd_reader_main(void *arg) {
+    m5_ssd_reader *r = arg;
+    pthread_mutex_lock(&r->lock);
+    for (;;) {
+        while (!r->job && !r->stop) pthread_cond_wait(&r->changed, &r->lock);
+        if (!r->job) break;
+        m5_ssd_read *job = r->job;
+        pthread_mutex_unlock(&r->lock);
+        m5_ssd_decode_read(job);
+        pthread_mutex_lock(&r->lock);
+        r->job = NULL;
+        pthread_cond_signal(&r->changed);
+    }
+    pthread_mutex_unlock(&r->lock);
+    return NULL;
+}
+
+static m5_ssd_reader *m5_ssd_reader_new(void) {
+    m5_ssd_reader *r = calloc(1, sizeof(*r));
+    if (!r) return NULL;
+    if (pthread_mutex_init(&r->lock, NULL) == 0) {
+        if (pthread_cond_init(&r->changed, NULL) == 0) {
+            if (pthread_create(&r->thread, NULL, m5_ssd_reader_main, r) == 0) return r;
+            pthread_cond_destroy(&r->changed);
+        }
+        pthread_mutex_destroy(&r->lock);
+    }
+    free(r);
+    return NULL;
+}
+#endif
 
 /* At most 2*K reads. Start both matrices together, do any cached
  * routes immediately, and use the incoming up matrices without waiting
@@ -78431,8 +78504,23 @@ static bool m5_ssd_decode(ds4_m5_gpu_graph *g, const ds4_layer_weights *l,
 #else
             r->dst = (down ? d : u) + j * (r->bytes + M5_SSD_ALIGN);
 #endif
-            r->running = pthread_create(&r->thread, NULL, m5_ssd_decode_read, r) == 0;
-            if (!r->running) m5_ssd_decode_read(r);
+            m5_ssd_reader *reader = g->ssd_readers[down][j];
+#if defined(__linux__) && !defined(DS4_ROCM_BUILD)
+            if (!reader && (DS4_MODEL_VARIANT == DS4_VARIANT_MISTRAL5_NANO ||
+                            DS4_MODEL_VARIANT == DS4_VARIANT_MISTRAL5_MINI)) {
+                reader = m5_ssd_reader_new();
+                g->ssd_readers[down][j] = reader;
+            }
+#endif
+            if (reader) {
+                pthread_mutex_lock(&reader->lock);
+                reader->job = r;
+                pthread_cond_signal(&reader->changed);
+                pthread_mutex_unlock(&reader->lock);
+            } else {
+                r->running = pthread_create(&r->thread, NULL, m5_ssd_decode_read, r) == 0;
+                if (!r->running) m5_ssd_decode_read(r);
+            }
         }
     }
 
@@ -78442,7 +78530,14 @@ static bool m5_ssd_decode(ds4_m5_gpu_graph *g, const ds4_layer_weights *l,
     for (uint32_t down = 0; down < 2; down++) {
         for (uint32_t j = 0; j < n; j++) {
             m5_ssd_read *r = &reads[down][j];
-            if (r->running) pthread_join(r->thread, NULL);
+            m5_ssd_reader *reader = g->ssd_readers[down][j];
+            if (reader) {
+                pthread_mutex_lock(&reader->lock);
+                while (reader->job) pthread_cond_wait(&reader->changed, &reader->lock);
+                pthread_mutex_unlock(&reader->lock);
+            } else if (r->running) {
+                pthread_join(r->thread, NULL);
+            }
             ok = ok && r->ok;
 #ifndef __APPLE__
             ok = ok && ds4_gpu_tensor_write(down ? g->ssd_dn_pool : g->ssd_up_pool,
@@ -78605,7 +78700,15 @@ static bool m5_ssd_prepare_layer_from_host(ds4_m5_gpu_graph *g, const ds4_layer_
             ok = ds4_gpu_tensor_write(g->ssd_slots_gpu, 0, slots, (uint64_t)total * sizeof(int32_t)) != 0;
         }
     }
-    g->ssd_io_ms += (m5_now_ms() - t0);
+    const double elapsed = m5_now_ms() - t0;
+    g->ssd_io_ms += elapsed;
+    /* A one-row prompt also takes this path. Exclude the MTP predictor.
+     * Payload excludes direct-I/O padding and buffered retries. */
+    if (ok && T == 1 && up_done && g->tp_world <= 1) {
+        g->ssd_single_layers++;
+        g->ssd_single_misses += n_miss;
+        g->ssd_single_ms += elapsed;
+    }
     return ok;
 }
 

@@ -822,6 +822,27 @@ def test_metal_ssd_streaming_parity(tmp: str) -> None:
         assert mad <= 1e-6, f"{label} SSD vs resident {gpu_name} mad={mad:.3e}"
         assert arg_ok == T, f"{label} SSD argmax {arg_ok}/{T}"
 
+        if label == "m5_metal_q8_mxfp4_exps" and gpu_flag == "--cuda" and sys.platform == "linux":
+            # With only one route set of slots, each successive MoE layer
+            # replaces the previous layer's experts. Reuse both readers per
+            # route across repeated single-row forwards and check every logit.
+            k = m5c.mini_config()["top_k"]
+            args = [DS4_BIN, gpu_flag, "-m", gguf, "--first-token-test", "-p", "Hi"]
+            env = {**lock_env, "DS4_M5_FT_TOKENS": tok_csv, "DS4_M5_FT_CHUNK": "1",
+                   "DS4_M5_PROFILE": "1"}
+            run(args, env={**env, "DS4_M5_FT_OUT": res_bin})
+            trial = run([*args, "--ssd-streaming", "--ssd-streaming-cache-experts", str(k)],
+                        env={**env, "DS4_M5_FT_OUT": ssd_bin})
+            profile = re.search(r"single-row trunk: layers=(\d+) misses=(\d+) "
+                                r"expert_payload_bytes=(\d+) .*readers=(\d+)", trial.stderr)
+            assert profile, trial.stderr
+            layers, misses, payload, readers = map(int, profile.groups())
+            assert layers > T and misses == layers * k and payload > 0, trial.stderr
+            assert readers == 2 * k, trial.stderr
+            resident, streamed = load_f32(res_bin), load_f32(ssd_bin)
+            assert len(resident) == len(streamed) == T * V
+            assert all(abs(a - b) <= 1e-6 for a, b in zip(resident, streamed))
+
         # Sixteen slots hold a whole layer. The same expert can serve many
         # tokens, so eight tokens selecting four experts each still fit.
         if label == "m5_f32_iq2_exps":
