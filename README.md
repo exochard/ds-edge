@@ -43,10 +43,11 @@ can actually own). To reach this goal, we are building
 a small native inference engine optimized first for
 **DeepSeek V4 Flash** (including the experimental vision model),
 **DeepSeek V4.1 Flash** (Metal, and text inference on CUDA),
+**[Mistral 5 Nano and Flash](docs/MODELS.md#mistral-5)** (text and vision on Metal, CUDA and ROCm),
 and additionally **GLM 5.2 and 5.3**, **GLM 5.3 Flash** and
 **DeepSeek V4 PRO**, and **Qwen3.8 Flash Next** (Metal, CUDA and ROCm on Strix Halo).
 If you want a smaller model that answers quickly, we also support
-**Qwen4-35B-A3B** for text on Metal, CUDA and ROCm.
+**Qwen4-35B-A3B** for text and images on Metal, CUDA and ROCm.
 The code is self-contained and
 deliberately narrow, not a general GGUF runner: you need to use the
 GGUF files the project produces, that are part of the project
@@ -223,6 +224,11 @@ and setup.
 With the matching encoder passed as `--vision FILE`, use `/read image.png`
 in the CLI or `view_image` in the native agent.
 
+For [Mistral 5](docs/MODELS.md#mistral-5), run `./download_model.sh mistral5`
+to compare the files before downloading anything. On a 128 GB machine
+I'd start with `./download_model.sh mistral5-nano-best`. On a 64 GB Mac
+I'd use `mistral5-nano-balanced`. Both have the image encoder built in.
+
 Qwen3.8's smaller Q2 release has **41.73 GiB** of main/MTP weights,
 with imatrix IQ2_XXS gate/up experts and padded Q2_K down projections.
 It is the starting option for 64 GB Macs.
@@ -240,11 +246,12 @@ Add `--mtp` for speculative decoding. The larger
 with `./download_model.sh qwen38-vision` and pass it with `--vision`.
 See [Qwen setup](docs/QWEN38_FLASH_NEXT.md) for details.
 
-With **Qwen4-35B-A3B** we keep just the routed experts at 4 bits. The n-gram
-table takes up 38 GiB of the 61 GiB GGUF, but you can leave it on the SSD.
-That's how we ran it on the three machines we used for development. We fed
-it the first 8,192 tokens of *I promessi sposi* and let it write another 96.
-We used greedy decoding and a warm disk cache. Speeds are in tokens/s.
+In the Q4 version of **Qwen4-35B-A3B** only the routed experts are quantized.
+The n-gram table takes up 38 GiB of the 62 GiB GGUF, but you can leave it
+on the SSD. That's how we ran Q4 on the three machines we used for
+development. We fed it the first 8,192 tokens of *I promessi sposi* and let
+it write another 96. We used greedy decoding and a warm disk cache.
+Speeds are in tokens/s.
 
 | Machine | Read the prompt | Generate | Generate with `--mtp` |
 | --- | ---: | ---: | ---: |
@@ -260,8 +267,22 @@ We used greedy decoding and a warm disk cache. Speeds are in tokens/s.
 How much `--mtp` helps depends on the text. When we tried 1,024 tokens
 of C from Redis, the Mac went from 71 to 105 tokens/s, the Spark from
 36 to 50 and Gorgon from 26 to 38.
-See the [Qwen4 guide](docs/QWEN4_35B.md) for other prompt lengths, the
-draft settings and the original BF16 model.
+
+If you want to keep the routed experts in BF16 too, download the
+unquantized model (105.91 GiB). You can still leave the n-grams on the SSD.
+
+```sh
+./download_model.sh qwen4-35b-bf16
+./ds4 -m gguf/Qwen4-35B-A3B-BF16.gguf
+```
+
+Both files include Qwen's BF16 vision encoder. Once you get the prompt,
+try `/read image.png`. If you already downloaded the text-only version,
+run the same download command again. It checks the file and downloads
+just the extra 861 MiB.
+
+See the [Qwen4 guide](docs/QWEN4_35B.md) for memory requirements, more
+benchmarks and a comparison of the two models.
 
 Speculative decoding is opt-in. GLM and Qwen use `--mtp`. V4 Flash DSpark
 needs a matching support GGUF. Qwen4-35B uses exact sampling automatically.
@@ -282,14 +303,20 @@ The normal sampling defaults are temperature 1, top-p 1, and min-p 0.05;
 For DeepSeek V4, `--power N` trades throughput for lower sustained GPU load.
 The default is 100. V4.1 and GLM currently require `--power 100`.
 
-DeepSeek V4 Flash and GLM 5.3 Flash also support directional steering. Load a
-vector with `--dir-steering-file FILE`; `/steer F` adjusts its scale for
-subsequent tokens in a local CLI or agent session, without rebuilding the
-existing KV cache. See [steering documentation](dir-steering/README.md).
+You can steer DeepSeek V4 Flash, V4.1 Flash, GLM 5.3 Flash and Qwen3.8
+Flash Next with `--dir-steering-file FILE`. In the CLI and the local agent,
+`/steer F` changes the strength for subsequent tokens without rebuilding
+the KV cache. The CLI can also ease off automatically. For instance,
+`--dir-steering-fade 32` brings FFN steering down to zero over the first
+32 tokens of each reply. The [steering guide](dir-steering/README.md)
+includes a [V4.1 Flash 1214 vector and examples](dir-steering/README.md#deepseek-v41-flash)
+for direct replies and thinking mode.
 
 `--prefix-file FILE` preloads complete `USER:` / `ASSISTANT:` pairs before
 the live conversation. A turn marker must start a line, roles must alternate,
-and the last turn must be `ASSISTANT:`.
+and the last turn must be `ASSISTANT:`. To supply just the first few words
+of each reply, try `./ds4 --nothink --inject "Once upon a time" -p "Tell me a story."`
+With thinking enabled, `--inject` starts the reasoning.
 
 ### Perplexity
 
