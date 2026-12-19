@@ -89152,17 +89152,21 @@ static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, c
             }
             const uint32_t rem = (uint32_t)(prompt->len - i);
             const uint32_t step = rem < s->m5_graph.cap_tokens ? rem : s->m5_graph.cap_tokens;
-            const bool last = (i + (int)step == prompt->len);
+            /* Every chunk ends with the logits of its last row, so the session
+             * is a complete checkpoint at each progress event: a continued
+             * disk store or an interrupted prefill saves tokens, caches and
+             * logits that belong together. */
+            s->checkpoint_valid = false;
             if (!m5_graph_forward_tokens(&s->m5_graph, &e->model, &e->weights,
-                                         prompt->v + i, step, false, last ? s->logits : NULL)) {
+                                         prompt->v + i, step, false, s->logits)) {
                 s->m5_graph.vis_spans = NULL;
                 s->m5_graph.vis_span_count = 0;
-                s->checkpoint_valid = false;
                 snprintf(err, errlen, "Mistral 5 GPU prefill failed at token %d", i);
                 return 1;
             }
             for (uint32_t j = 0; j < step; j++) token_vec_push(&s->checkpoint, prompt->v[i + (int)j]);
             i += (int)step;
+            s->checkpoint_valid = true;
             if (s->progress) s->progress(s->progress_ud, "prefill_chunk", i, prompt->len);
         }
         s->m5_graph.vis_spans = NULL;

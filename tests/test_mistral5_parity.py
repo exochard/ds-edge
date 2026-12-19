@@ -18,6 +18,7 @@ import json
 import math
 import os
 import re
+import shutil
 import socket
 import struct
 import subprocess
@@ -1072,21 +1073,26 @@ def _http_json(url: str, body: dict | None = None) -> dict:
         return json.loads(resp.read().decode("utf-8", errors="replace"))
 
 
-def _server_two_turns(tmp: str, gguf: str, kv_dir: str, backend_flag: str, extra_flags: list[str],
-                      env_extra: dict[str, str] | None = None) -> tuple[dict, str, str, str]:
-    """Start ds4-server on a disk KV cache, send a two-turn chat, stop it.
-    Returns the model list, both replies and the server's stderr."""
+def _server_session(tmp: str, gguf: str, kv_dir: str | None, backend_flag: str, extra_flags: list[str],
+                    env_extra: dict[str, str] | None, requests, ctx: int = 128) -> tuple[dict, object, str]:
+    """Start ds4-server, on a disk KV cache when kv_dir is set, call
+    requests(chat) with chat(messages, max_tokens) -> reply, stop it.
+    Returns the model list, what requests returned and the server's stderr."""
     port = _free_port()
     cmd = [
         DS4_SERVER_BIN, backend_flag, "-m", gguf,
         "--host", "127.0.0.1", "--port", str(port),
-        "--ctx", "128", "--kv-disk-dir", kv_dir,
-        "--kv-cache-min-tokens", "1",
-        "--kv-cache-continued-interval-tokens", "1",
-        "--kv-cache-boundary-trim-tokens", "0",
-        "--kv-cache-boundary-align-tokens", "1",
+        "--ctx", str(ctx),
         *extra_flags,
     ]
+    if kv_dir:
+        cmd += [
+            "--kv-disk-dir", kv_dir,
+            "--kv-cache-min-tokens", "1",
+            "--kv-cache-continued-interval-tokens", "1",
+            "--kv-cache-boundary-trim-tokens", "0",
+            "--kv-cache-boundary-align-tokens", "1",
+        ]
     env = os.environ.copy()
     env["DS4_LOCK_FILE"] = os.path.join(tmp, f"ds4_srv_{port}.lock")
     env.update(env_extra or {})
@@ -1103,24 +1109,17 @@ def _server_two_turns(tmp: str, gguf: str, kv_dir: str, backend_flag: str, extra
             except Exception:
                 time.sleep(0.1)
         assert models is not None, "ds4-server did not become ready"
-        r1 = _http_json(f"{base}/v1/chat/completions", {
-            "model": "mistral-5-mini-chat",
-            "messages": [{"role": "user", "content": "Hello Mistral"}],
-            "max_tokens": 8,
-            "temperature": 0.0,
-        })
-        c1 = r1["choices"][0]["message"]["content"]
-        r2 = _http_json(f"{base}/v1/chat/completions", {
-            "model": "mistral-5-mini-chat",
-            "messages": [
-                {"role": "user", "content": "Hello Mistral"},
-                {"role": "assistant", "content": c1},
-                {"role": "user", "content": "Continue"},
-            ],
-            "max_tokens": 8,
-            "temperature": 0.0,
-        })
-        c2 = r2["choices"][0]["message"]["content"]
+
+        def chat(messages, max_tokens=8):
+            r = _http_json(f"{base}/v1/chat/completions", {
+                "model": "mistral-5-mini-chat",
+                "messages": messages,
+                "max_tokens": max_tokens,
+                "temperature": 0.0,
+            })
+            return r["choices"][0]["message"]["content"]
+
+        result = requests(chat)
     finally:
         proc.terminate()
         try:
@@ -1128,7 +1127,50 @@ def _server_two_turns(tmp: str, gguf: str, kv_dir: str, backend_flag: str, extra
         except subprocess.TimeoutExpired:
             proc.kill()
             _, err = proc.communicate()
+    return models, result, err
+
+
+def _server_two_turns(tmp: str, gguf: str, kv_dir: str, backend_flag: str, extra_flags: list[str],
+                      env_extra: dict[str, str] | None = None) -> tuple[dict, str, str, str]:
+    """Start ds4-server on a disk KV cache, send a two-turn chat, stop it.
+    Returns the model list, both replies and the server's stderr."""
+    def two_turns(chat):
+        c1 = chat([{"role": "user", "content": "Hello Mistral"}])
+        c2 = chat([
+            {"role": "user", "content": "Hello Mistral"},
+            {"role": "assistant", "content": c1},
+            {"role": "user", "content": "Continue"},
+        ])
+        return c1, c2
+
+    models, (c1, c2), err = _server_session(tmp, gguf, kv_dir, backend_flag, extra_flags, env_extra, two_turns)
     return models, c1, c2, err
+
+
+def test_prefill_checkpoint_restore(tmp: str) -> None:
+    """Every prefill chunk leaves a complete disk checkpoint, so a later
+    conversation over the same system prompt restores the longest stored
+    prefix and replies exactly as a cold server does."""
+    gguf = os.path.join(tmp, "m5_metal_f32_logit_dsa.gguf")
+    system = {"role": "system", "content": " ".join(f"Rule {i}: keep the cache exact." for i in range(6))}
+    first = [system, {"role": "user", "content": "Hello Mistral"}]
+    second = [system, {"role": "user", "content": "Continue"}]
+    # 16-token chunks, and no cold store at the system prompt, so the only
+    # checkpoints on disk are the ones written between prefill chunks.
+    flags = ["--prefill-chunk", "16", "--kv-cache-cold-max-tokens", "0"]
+    kv_dir = os.path.join(tmp, "kv_prefill_chunks")
+    shutil.rmtree(kv_dir, ignore_errors=True)
+    os.makedirs(kv_dir)
+    _, _, err = _server_session(tmp, gguf, kv_dir, "--cuda", flags, None, lambda chat: chat(first), ctx=512)
+    stored = [int(t) for t in re.findall(r"kv cache stored tokens=(\d+) \S+ reason=continued", err)]
+    assert len(stored) >= 2, err
+    _, warm, err = _server_session(tmp, gguf, kv_dir, "--cuda", flags, None, lambda chat: chat(second), ctx=512)
+    hit = re.search(r"kv cache hit text tokens=(\d+)", err)
+    assert hit and int(hit.group(1)) in stored and "load failed" not in err, err
+    _, cold, _ = _server_session(tmp, gguf, None, "--cuda", flags, None, lambda chat: chat(second), ctx=512)
+    assert warm == cold, (warm, cold)
+    print(f"[PASS] prefill_checkpoint_restore: {len(stored)} chunk checkpoints stored, "
+          f"restored {hit.group(1)} tokens, reply equals a cold server")
 
 
 def test_server_and_snapshot_roundtrip(tmp: str) -> None:
@@ -1521,6 +1563,7 @@ def main() -> None:
         test_bench_snapshot_roundtrip(tmp)
         test_mtp_speculative_parity(tmp)
         test_f16_cache_parity(tmp)
+        test_prefill_checkpoint_restore(tmp)
         test_vision_multimodal_parity(tmp)
         test_tensor_parallel_parity(tmp)
     print("ALL MISTRAL 5 PARITY TESTS PASSED!")
