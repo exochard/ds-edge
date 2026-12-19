@@ -2948,6 +2948,17 @@ static bool chat_history_uses_tool_context(const chat_msgs *msgs,
     return false;
 }
 
+/* The Mistral 5 template renders reasoning only where the client sends it
+ * back, so its next prompt preserves reasoning exactly when the history
+ * already carries some. */
+static bool chat_history_has_reasoning(const chat_msgs *msgs) {
+    for (int i = 0; msgs && i < msgs->len; i++) {
+        const chat_msg *m = &msgs->v[i];
+        if (!strcmp(m->role, "assistant") && m->reasoning && m->reasoning[0]) return true;
+    }
+    return false;
+}
+
 static char *render_deepseek_chat_prompt_text(const chat_msgs *msgs, const char *tool_schemas,
                                               const tool_schema_orders *tool_orders,
                                               ds4_think_mode think_mode) {
@@ -4356,7 +4367,8 @@ static bool parse_chat_request(ds4_engine *e, server *s, const char *body, int d
     kv_cache_restore_tool_memory_for_messages(s, &msgs);
     tool_memory_attach_to_messages(s, &msgs, &r->tool_replay);
     const char *active_tool_schemas = r->has_tools ? tool_schemas : NULL;
-    r->prompt_preserves_reasoning =
+    r->prompt_preserves_reasoning = r->model_syntax == SERVER_MODEL_SYNTAX_MISTRAL5 ?
+        chat_history_has_reasoning(&msgs) :
         chat_history_uses_tool_context(&msgs, active_tool_schemas);
     render_request_chat(e, r, &msgs, active_tool_schemas);
     if (!request_tokenize_multimodal_prompt(e, s, r, &msgs, err, errlen)) {
@@ -12740,12 +12752,14 @@ static bool should_remember_thinking_checkpoint(const request *r,
                                                 const thinking_state *thinking,
                                                 const char *finish) {
     if (!r || r->kind != REQ_CHAT) return false;
-    /* Qwen Chat Completions clients may omit reasoning even with tools.
-     * Remember an alternative visible key without changing exact replay.
-     * Actual tool calls have their own checkpoint path at the call site. */
-    const bool qwen_chat = r->model_syntax == SERVER_MODEL_SYNTAX_QWEN &&
-                           r->api != API_RESPONSES && r->api != API_ANTHROPIC;
-    if ((r->has_tools || r->prompt_preserves_reasoning) && !qwen_chat) return false;
+    /* Qwen and Mistral 5 Chat Completions clients may omit reasoning even
+     * with tools.  Remember an alternative visible key without changing exact
+     * replay.  Actual tool calls have their own checkpoint path at the call
+     * site. */
+    const bool visible_chat = (r->model_syntax == SERVER_MODEL_SYNTAX_QWEN ||
+                               r->model_syntax == SERVER_MODEL_SYNTAX_MISTRAL5) &&
+                              r->api != API_RESPONSES && r->api != API_ANTHROPIC;
+    if ((r->has_tools || r->prompt_preserves_reasoning) && !visible_chat) return false;
     if (!ds4_think_mode_enabled(r->think_mode)) return false;
     if (finish && (!strcmp(finish, "error") || !strcmp(finish, "length"))) return false;
     if (thinking && thinking->inside) return false;
@@ -12980,13 +12994,17 @@ static char *build_thinking_visible_text(const request *r,
 
     size_t pt_len = strlen(r->prompt_text);
     if (r->model_syntax == SERVER_MODEL_SYNTAX_MISTRAL5) {
+        /* Decoding stopped at </s> without evaluating it.  Leave it out of
+         * the key so the next suffix starts with </s> and evaluates it.  With
+         * no content the key would end at the user turn and also prefix a
+         * replay that brings the reasoning back. */
         const char *m5_tag = "[THINK]";
         const size_t m5_len = strlen(m5_tag);
+        if (!content || !content[0]) return NULL;
         if (pt_len < m5_len || memcmp(r->prompt_text + pt_len - m5_len, m5_tag, m5_len) != 0) return NULL;
         buf visible = {0};
         buf_append(&visible, r->prompt_text, pt_len - m5_len);
         buf_puts(&visible, content ? content : "");
-        buf_puts(&visible, "</s>");
         return buf_take(&visible);
     }
     if (r->model_syntax == SERVER_MODEL_SYNTAX_QWEN) {
@@ -13068,19 +13086,57 @@ static char *build_qwen_tool_turn_visible_text(const request *r,
     return buf_take(&visible);
 }
 
-static bool remember_qwen_tool_turn_visible_checkpoint(server *s, server_slot *slot,
-                                                       job *j, const char *ctx,
-                                                       const char *finish,
-                                                       bool inside_thinking,
-                                                       const char *content,
-                                                       const tool_calls *calls) {
+/* Mistral 5 renders an assistant tool turn as its content and the sampled
+ * [TOOL_CALLS] text, replayed exactly from tool memory, then </s>.  A client
+ * that drops the reasoning puts that right after the user turn, so the key is
+ * the prompt without its trailing [THINK].  Decoding stopped at </s> without
+ * evaluating it; leaving </s> out of the key makes the next suffix evaluate it. */
+static char *build_mistral5_tool_turn_visible_text(const request *r,
+                                                   bool stopped_at_token,
+                                                   bool inside_thinking,
+                                                   const char *content,
+                                                   const tool_calls *calls) {
+    if (!r || !calls || calls->len == 0) return NULL;
+    if (r->kind != REQ_CHAT || r->image_count != 0) return NULL;
+    if (r->api == API_RESPONSES || r->api == API_ANTHROPIC) return NULL;
+    if (r->model_syntax != SERVER_MODEL_SYNTAX_MISTRAL5) return NULL;
+    if (!ds4_think_mode_enabled(r->think_mode)) return NULL;
+    /* A client that replays reasoning matches the live tokens exactly, and
+     * its disk entries stay keyed by token text. */
+    if (r->prompt_preserves_reasoning) return NULL;
+    if (!r->prompt_text || !calls->raw_tool_text || !calls->raw_tool_text[0]) return NULL;
+    /* Only a stop token leaves the live KV ending at the sampled calls. */
+    if (!stopped_at_token || inside_thinking) return NULL;
+    const char *tag = "[THINK]";
+    const size_t pt_len = strlen(r->prompt_text), tag_len = strlen(tag);
+    if (pt_len < tag_len || memcmp(r->prompt_text + pt_len - tag_len, tag, tag_len) != 0) return NULL;
+    buf visible = {0};
+    buf_append(&visible, r->prompt_text, pt_len - tag_len);
+    buf_puts(&visible, content ? content : "");
+    append_mistral_calls(&visible, calls);
+    return buf_take(&visible);
+}
+
+static bool remember_tool_turn_visible_checkpoint(server *s, server_slot *slot,
+                                                  job *j, const char *ctx,
+                                                  const char *finish,
+                                                  bool stopped_at_token,
+                                                  bool inside_thinking,
+                                                  const char *content,
+                                                  const tool_calls *calls) {
+    const char *family = "qwen";
     char *visible = build_qwen_tool_turn_visible_text(&j->req, finish,
                                                      inside_thinking, content, calls);
+    if (!visible) {
+        family = "mistral5";
+        visible = build_mistral5_tool_turn_visible_text(&j->req, stopped_at_token,
+                                                        inside_thinking, content, calls);
+    }
     if (!visible) return false;
     thinking_live_remember(s, slot, visible, &j->req);
     server_log(DS4_LOG_KVCACHE,
-               "ds4-server: qwen tool-turn visible checkpoint remembered ctx=%s live=%d visible=%zu",
-               ctx, ds4_session_pos(slot->session),
+               "ds4-server: %s tool-turn visible checkpoint remembered ctx=%s live=%d visible=%zu",
+               family, ctx, ds4_session_pos(slot->session),
                strlen(visible));
     free(visible);
     return true;
@@ -14711,9 +14767,14 @@ decode_again:
                                      parsed_content ? parsed_content : "",
                                      parsed_reasoning, &parsed_calls);
         thinking_live_clear(s, slot);
+    } else if (dsml_recovery_attempted) {
+        /* The live KV also holds the failed call and the injected tool error,
+         * which the client never sees, so no visible key describes it. */
+        thinking_live_clear(s, slot);
     } else if (parsed_calls.len) {
-        if (!remember_qwen_tool_turn_visible_checkpoint(
-                s, slot, j, ctx_span, finish, thinking.inside,
+        if (!remember_tool_turn_visible_checkpoint(
+                s, slot, j, ctx_span, finish,
+                !strcmp(finish, "stop") && stop_token >= 0, thinking.inside,
                 parsed_content ? parsed_content : "",
                 &parsed_calls))
         {
@@ -18588,6 +18649,35 @@ static void test_mistral5_tool_round_trip(void) {
     TEST_ASSERT(strstr(full, "[INST]Hi[/INST][THINK]plan[/THINK]ok[TOOL_CALLS]read[ARGS]"));
     char *tail = render_live_tool_tail_for_syntax(r.model_syntax, &msgs, 2, NULL, r.think_mode);
     TEST_ASSERT(!strcmp(tail, "</s>[TOOL_RESULTS]42[/TOOL_RESULTS][THINK]") && strstr(full, tail));
+
+    /* A client that drops the reasoning renders the next request with each
+     * key as a strict prefix; the rest starts with the unevaluated </s>. */
+    chat_msgs first = {.v=items, .len=1};
+    r.kind = REQ_CHAT;
+    r.prompt_text = render_mistral5_chat_prompt_text(&first, "{\"name\":\"read\"}", r.think_mode);
+    TEST_ASSERT(should_remember_thinking_checkpoint(&r, NULL, "stop"));
+    char *call_key = build_mistral5_tool_turn_visible_text(&r, true, false, content, &parsed);
+    TEST_ASSERT(call_key && !build_mistral5_tool_turn_visible_text(&r, false, false, content, &parsed));
+    items[1].reasoning = NULL;
+    char *next = render_mistral5_chat_prompt_text(&msgs, "{\"name\":\"read\"}", r.think_mode);
+    TEST_ASSERT(!strncmp(next, call_key, strlen(call_key)) &&
+                !strncmp(next + strlen(call_key), "</s>[TOOL_RESULTS]42", 20));
+    TEST_ASSERT(!build_thinking_visible_text(&r, ""));
+    TEST_ASSERT(!chat_history_has_reasoning(&msgs));
+    items[1].reasoning = reason;
+    TEST_ASSERT(chat_history_has_reasoning(&msgs));
+    items[1].reasoning = NULL;
+    r.prompt_preserves_reasoning = true;
+    TEST_ASSERT(!build_mistral5_tool_turn_visible_text(&r, true, false, content, &parsed));
+    r.prompt_preserves_reasoning = false;
+    char *text_key = build_thinking_visible_text(&r, "ok");
+    chat_msg text_items[] = {{.role="user", .content="Hi"}, {.role="assistant", .content="ok"},
+                             {.role="user", .content="More"}};
+    chat_msgs text_msgs = {.v=text_items, .len=3};
+    char *text_next = render_mistral5_chat_prompt_text(&text_msgs, "{\"name\":\"read\"}", r.think_mode);
+    TEST_ASSERT(text_key && !strncmp(text_next, text_key, strlen(text_key)) &&
+                !strncmp(text_next + strlen(text_key), "</s>[INST]More", 14));
+    free(call_key); free(next); free(text_key); free(text_next); free(r.prompt_text);
     free(full); free(tail); free(suffix); free(content); free(reason);
     buf_free(&raw);
     tool_calls_free(&parsed);
