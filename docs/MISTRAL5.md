@@ -458,8 +458,9 @@ The automatic pool uses at most 40% of the reported working set and,
 by default, 80% of the remaining free VRAM. An explicit expert count
 bypasses this adjustment.
 
-Nano reuses its SSD reader threads across layers. To try an additional
-RAM cache, set `DS4_CUDA_HOST_EXPERT_TIER_GB` to a whole number of GiB
+Each decode miss is read on a fresh thread: persistent readers put the
+inference thread to sleep on every handoff and decoded more slowly. To
+try an additional RAM cache, set `DS4_CUDA_HOST_EXPERT_TIER_GB` to a whole number of GiB
 per graph. Leaving it unset or setting it to zero disables this tier.
 The cache keeps exact copies of individual projections. Both prefill and
 decode can populate it. A collision can evict a useful projection, and
@@ -525,6 +526,44 @@ A session snapshot keeps the caches in the format they are stored in,
 so an FP16 checkpoint takes half the disk. A session that stores them
 the other way, or the CPU reference, converts them while restoring.
 FP16 to FP32 is exact, and FP32 to FP16 rounds each value once.
+
+### Agent sessions
+
+Coding agents resend the whole conversation with every request, and
+they leave the model's reasoning out of the replies they send back.
+Nano's recurrent layers cannot step back to the token where the two
+texts part, so the server remembers each reply's visible text as a key.
+When the next request starts with that key, it continues the live
+session and evaluates only what is new: a tool result or the next user
+message. This works for text replies and tool calls through Chat
+Completions.
+
+Keep thinking on. This preview checkpoint reasons even with
+`think: false` or `reasoning_effort: none`, and a reply whose reasoning
+the client drops is matched only through the thinking key.
+
+With `--kv-disk-dir`, the server writes a checkpoint when another
+conversation takes the slot, at shutdown, and every 10,240 tokens of a
+long prompt. A later request restores the longest stored prefix of its
+text. With FP16 caches a checkpoint takes 10 KiB per token, about
+3.4 GiB at 350K. The default 4,096 MiB budget holds one of those; raise
+`--kv-disk-space-mb` to keep several long sessions.
+
+We ran a 68K-token session with `read_file` tool calls on the RTX 4060
+Ti. Times cover the whole turn, reasoning and reply included.
+
+| Turn | Tokens evaluated | Time |
+| --- | ---: | ---: |
+| First request | 68,394 | 183 s |
+| Tool result, live | 1,435 | 11.4 s |
+| After another request took the slot | 22 | 3.7 s |
+| After a server restart | 1,380 | 11.6 s |
+
+Storing the 714 MiB checkpoint took 0.11 s and restoring it 0.07 s.
+Replies after the restore and the restart matched a session that was
+never interrupted. When we killed the server 150 s into the first
+prompt, the resent request restored 51,200 tokens from the chunk
+checkpoints and finished in 75 s instead of 215 s.
 
 ### Why can Flash MXFP4 catch up with IQ2 on the Spark?
 
