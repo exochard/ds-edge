@@ -678,7 +678,10 @@ int ds4_session_eval_output_head_from_hc(ds4_session *s,
 #define DS4_SESSION_LAYER_PAYLOAD_U32_FIELDS 14u
 
 uint64_t ds4_session_payload_bytes(ds4_session *s);
-int ds4_session_stage_payload(ds4_session *s, ds4_session_payload_file *out,
+int ds4_session_write_payload(ds4_session *s, FILE *fp, uint64_t bytes,
+                              char *err, size_t errlen);
+int ds4_session_stage_payload(ds4_session *s, const char *dir,
+                              ds4_session_payload_file *out,
                               char *err, size_t errlen);
 int ds4_session_write_staged_payload(const ds4_session_payload_file *payload,
                                      FILE *fp, char *err, size_t errlen);

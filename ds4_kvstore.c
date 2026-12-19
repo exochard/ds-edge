@@ -1011,8 +1011,14 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
         return true;
     }
 
+    /* The payload streams straight into the cache file when the session
+     * reports its size, so the budget check runs before anything is written.
+     * Sessions that cannot (distributed ones) stage in TMPDIR first. */
+    const double save_t0 = kv_now_sec();
     ds4_session_payload_file staged = {0};
-    if (ds4_session_stage_payload(session, &staged,
+    uint64_t payload_bytes = ds4_session_payload_bytes(session);
+    if (payload_bytes == 0 &&
+        ds4_session_stage_payload(session, NULL, &staged,
                                   save_err, sizeof(save_err)) != 0) {
         kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
                 "%s: kv cache skipped tokens=%d reason=%s because KV payload staging failed: %s",
@@ -1027,7 +1033,7 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
         ds4_tokens_free(&store_tokens);
         return false;
     }
-    uint64_t payload_bytes = staged.bytes;
+    if (staged.path) payload_bytes = staged.bytes;
 
     uint64_t est_file_bytes = 0, est_required_bytes = 0;
     if (!ds4_kvstore_file_size_fits(kc, (uint64_t)text_len, payload_bytes,
@@ -1061,7 +1067,6 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
     kv_buf tmpb = {0};
     kv_buf_printf(&tmpb, "%s.tmp.%ld", path, (long)getpid());
     char *tmp = kv_buf_take(&tmpb);
-    const double save_t0 = kv_now_sec();
     FILE *fp = fopen(tmp, "wb");
     if (!fp) {
         kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
@@ -1092,8 +1097,11 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
     bool ok = fwrite(h, 1, sizeof(h), fp) == sizeof(h) &&
               fwrite(tb, 1, sizeof(tb), fp) == sizeof(tb) &&
               fwrite(text, 1, text_len, fp) == text_len &&
-              ds4_session_write_staged_payload(&staged, fp,
-                                               save_err, sizeof(save_err)) == 0 &&
+              (staged.path ?
+               ds4_session_write_staged_payload(&staged, fp,
+                                                save_err, sizeof(save_err)) :
+               ds4_session_write_payload(session, fp, payload_bytes,
+                                         save_err, sizeof(save_err))) == 0 &&
               kv_trailer_write(hooks, fp, text, &trailer_bytes) &&
               fflush(fp) == 0;
     int saved_errno = errno;

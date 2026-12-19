@@ -70687,6 +70687,8 @@ uint64_t ds4_session_payload_bytes(ds4_session *s) {
         const ds4_qwen4_gpu_graph *g = &s->qwen4_graph;
         const bool tail = g->mtp_R && rows && g->mtp_tail_valid &&
             g->mtp_tail_pos == rows - 1u && g->mtp_pos >= rows - 1u;
+        /* qwen4_session_save_payload refuses this state; report no size. */
+        if (g->mtp_R && rows && !tail) return 0;
         const uint32_t mtp_rows = tail ? rows - 1u : 0u;
         bytes += qwen4_payload_tensor_bytes(rows, mtp_rows, tail);
         return bytes;
@@ -70703,15 +70705,6 @@ uint64_t ds4_session_payload_bytes(ds4_session *s) {
                ds41_payload_body_bytes(&s->ds41_graph, (uint32_t)s->checkpoint.len);
     }
 #endif
-    if (ds4_session_is_cpu(s)) {
-        uint64_t bytes = (uint64_t)DS4_SESSION_PAYLOAD_U32_FIELDS * sizeof(uint32_t);
-        bytes += (uint64_t)s->checkpoint.len * sizeof(uint32_t);
-        bytes += (uint64_t)DS4_N_VOCAB * sizeof(float);
-        bytes += (uint64_t)DS4_N_LAYER * sizeof(uint32_t);
-        bytes += (uint64_t)DS4_N_LAYER * sizeof(uint32_t);
-        bytes += session_cpu_payload_live_tensor_bytes(s);
-        return bytes;
-    }
     if (ds4_session_is_glm(s)) {
 #ifdef DS4_NO_GPU
         return 0;
@@ -70730,6 +70723,15 @@ uint64_t ds4_session_payload_bytes(ds4_session *s) {
         bytes += session_glm_payload_live_tensor_bytes(g, full_live, compact_live);
         return bytes;
 #endif
+    }
+    if (ds4_session_is_cpu(s)) {
+        uint64_t bytes = (uint64_t)DS4_SESSION_PAYLOAD_U32_FIELDS * sizeof(uint32_t);
+        bytes += (uint64_t)s->checkpoint.len * sizeof(uint32_t);
+        bytes += (uint64_t)DS4_N_VOCAB * sizeof(float);
+        bytes += (uint64_t)DS4_N_LAYER * sizeof(uint32_t);
+        bytes += (uint64_t)DS4_N_LAYER * sizeof(uint32_t);
+        bytes += session_cpu_payload_live_tensor_bytes(s);
+        return bytes;
     }
 #ifdef DS4_NO_GPU
     return 0;
@@ -70773,7 +70775,47 @@ void ds4_session_payload_file_free(ds4_session_payload_file *payload) {
     memset(payload, 0, sizeof(*payload));
 }
 
-int ds4_session_stage_payload(ds4_session *s, ds4_session_payload_file *out,
+/* Write the payload whose size ds4_session_payload_bytes() reported straight
+ * into fp.  A different written length means the size function and the
+ * serializer disagree; the caller discards the file. */
+int ds4_session_write_payload(ds4_session *s, FILE *fp, uint64_t bytes,
+                              char *err, size_t errlen) {
+    if (!s || !fp || bytes == 0) {
+        payload_set_err(err, errlen, "invalid session payload write");
+        return 1;
+    }
+    /* Callers report errno before err, so a failure here leaves the whole
+     * reason in err, the libc error included, and clears errno. */
+    errno = 0;
+    const off_t start = ftello(fp);
+    int rc = 0;
+    if (start < 0) {
+        payload_set_err(err, errlen, "failed to measure session payload start");
+        rc = 1;
+    } else if (ds4_session_save_payload(s, fp, err, errlen) != 0) {
+        rc = 1;
+    } else {
+        const off_t end = ftello(fp);
+        if (end < start || (uint64_t)(end - start) != bytes) {
+            if (errlen) snprintf(err, errlen, "session payload wrote %lld bytes, expected %llu",
+                                 (long long)(end - start), (unsigned long long)bytes);
+            errno = 0;
+            rc = 1;
+        }
+    }
+    if (rc && errno && errlen) {
+        const size_t n = strnlen(err, errlen);
+        if (n + 1 < errlen) snprintf(err + n, errlen - n, ": %s", strerror(errno));
+    }
+    if (rc) errno = 0;
+    return rc;
+}
+
+/* Copy the current checkpoint to a file in dir (TMPDIR or /tmp when dir is
+ * NULL).  Disk caches stage only when the session cannot report its payload
+ * size up front, which is the distributed case. */
+int ds4_session_stage_payload(ds4_session *s, const char *dir,
+                              ds4_session_payload_file *out,
                               char *err, size_t errlen) {
     if (!out) {
         payload_set_err(err, errlen, "invalid session payload staging request");
@@ -70785,10 +70827,23 @@ int ds4_session_stage_payload(ds4_session *s, ds4_session_payload_file *out,
         return 1;
     }
 
-    char tmpl[] = "/tmp/ds4-session-payload.XXXXXX";
+    if (!dir || !dir[0]) dir = getenv("TMPDIR");
+    if (!dir || !dir[0]) dir = "/tmp";
+    static const char name[] = "/ds4-session-payload.XXXXXX";
+    const size_t dir_len = strlen(dir);
+    char *tmpl = malloc(dir_len + sizeof(name));
+    if (!tmpl) {
+        payload_set_err(err, errlen, "out of memory while staging session payload");
+        return 1;
+    }
+    memcpy(tmpl, dir, dir_len);
+    memcpy(tmpl + dir_len, name, sizeof(name));
     int fd = mkstemp(tmpl);
     if (fd < 0) {
-        payload_set_err(err, errlen, "failed to create staged session payload");
+        int saved = errno;
+        if (errlen) snprintf(err, errlen, "failed to create staged session payload in %s: %s",
+                             dir, strerror(saved));
+        free(tmpl);
         return 1;
     }
     FILE *fp = fdopen(fd, "wb");
@@ -70796,6 +70851,7 @@ int ds4_session_stage_payload(ds4_session *s, ds4_session_payload_file *out,
         int saved = errno;
         close(fd);
         unlink(tmpl);
+        free(tmpl);
         if (errlen) snprintf(err, errlen, "failed to open staged session payload: %s",
                              strerror(saved));
         return 1;
@@ -70820,9 +70876,10 @@ int ds4_session_stage_payload(ds4_session *s, ds4_session_payload_file *out,
     }
     if (rc != 0) {
         unlink(tmpl);
+        free(tmpl);
         return 1;
     }
-    out->path = ds4_strdup(tmpl);
+    out->path = tmpl;
     out->bytes = (uint64_t)pos;
     return 0;
 }

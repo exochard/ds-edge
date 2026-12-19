@@ -370,7 +370,7 @@ static void test_qwen_capture_prefill(void *ud, const char *event, int current, 
     p->captured = true;
     p->pos = current;
     char err[192] = {0};
-    int rc = ds4_session_stage_payload(p->session, &p->payload, err, sizeof(err));
+    int rc = ds4_session_stage_payload(p->session, NULL, &p->payload, err, sizeof(err));
     if (rc) fprintf(stderr, "ds4-test: prefill checkpoint at %d: %s\n", current, err);
     TEST_ASSERT(rc == 0);
 }

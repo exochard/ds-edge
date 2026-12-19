@@ -5471,16 +5471,21 @@ static bool agent_kv_save_path(agent_worker *w, const char *path,
         ds4_kvstore_sha1_bytes_hex(text, text_len, sha);
     if (sha_out) memcpy(sha_out, sha, sizeof(sha));
 
+    /* Stream the payload into the cache file when its size is known; stage
+     * it in TMPDIR otherwise. */
     ds4_session_payload_file staged = {0};
     char save_err[160] = {0};
-    if (!text_only && ds4_session_stage_payload(w->session, &staged,
-                                  save_err, sizeof(save_err)) != 0) {
-        snprintf(err, err_len, "%s",
-                 save_err[0] ? save_err : "session has no valid KV payload");
-        free(text);
-        return false;
+    uint64_t payload_bytes = text_only ? 0 : ds4_session_payload_bytes(w->session);
+    if (!text_only && payload_bytes == 0) {
+        if (ds4_session_stage_payload(w->session, NULL, &staged,
+                                      save_err, sizeof(save_err)) != 0) {
+            snprintf(err, err_len, "%s",
+                     save_err[0] ? save_err : "session has no valid KV payload");
+            free(text);
+            return false;
+        }
+        payload_bytes = staged.bytes;
     }
-    uint64_t payload_bytes = staged.bytes;
 
     agent_buf tmpl = {0};
     agent_buf_puts(&tmpl, path);
@@ -5520,8 +5525,12 @@ static bool agent_kv_save_path(agent_worker *w, const char *path,
     bool ok = fwrite(h, 1, sizeof(h), fp) == sizeof(h) &&
               fwrite(tb, 1, sizeof(tb), fp) == sizeof(tb) &&
               fwrite(text, 1, text_len, fp) == text_len &&
-              (text_only || ds4_session_write_staged_payload(&staged, fp,
-                                               save_err, sizeof(save_err)) == 0) &&
+              (text_only ||
+               (staged.path ?
+                ds4_session_write_staged_payload(&staged, fp,
+                                                 save_err, sizeof(save_err)) :
+                ds4_session_write_payload(w->session, fp, payload_bytes,
+                                          save_err, sizeof(save_err))) == 0) &&
               (!session_identity ||
                agent_kv_write_title_trailer(fp, session_title,
                                             save_err, sizeof(save_err))) &&
