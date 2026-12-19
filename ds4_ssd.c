@@ -204,14 +204,21 @@ bool ds4_ssd_auto_cache_plan(uint64_t            recommended_bytes,
     return out->cache_experts != 0;
 }
 
-uint32_t ds4_ssd_live_cache_slots(uint64_t free_bytes, uint64_t pair_bytes,
-                                  uint32_t ceiling, uint32_t routes) {
-    ds4_ssd_cache_plan plan;
-    if (!routes || ceiling < routes ||
-        !ds4_ssd_auto_cache_plan(free_bytes, 80, 0, 0, pair_bytes, ceiling, &plan) ||
-        plan.cache_experts < routes || plan.effective_cache_bytes > plan.cache_bytes)
-        return 0;
-    return plan.cache_experts;
+uint32_t ds4_ssd_live_cache_slots(uint64_t free_bytes, uint64_t reserve_bytes,
+                                  uint64_t pair_bytes, uint32_t ceiling, uint32_t routes) {
+    if (!routes || !pair_bytes || ceiling < routes) return 0;
+    uint64_t slots;
+    if (reserve_bytes) {
+        slots = free_bytes > reserve_bytes ? (free_bytes - reserve_bytes) / pair_bytes : 0;
+    } else {
+        ds4_ssd_cache_plan plan;
+        if (!ds4_ssd_auto_cache_plan(free_bytes, 80, 0, 0, pair_bytes, ceiling, &plan) ||
+            plan.effective_cache_bytes > plan.cache_bytes)
+            return 0;
+        slots = plan.cache_experts;
+    }
+    if (slots > ceiling) slots = ceiling;
+    return slots < routes ? 0 : (uint32_t)slots;
 }
 
 bool ds4_ssd_memory_lock_acquire(ds4_ssd_memory_lock *lock,

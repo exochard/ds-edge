@@ -40,9 +40,11 @@ bool ds4_ssd_auto_cache_plan(uint64_t            recommended_bytes,
                              ds4_ssd_cache_plan *out);
 
 /* Bound the automatic pool by live device memory after graph allocation.
+ * A nonzero reserve stays free; zero keeps the default share of free memory
+ * (20%, or 100 - DS4_SSD_AUTO_CACHE_PCT).
  * The existing cache ceiling still applies. Never round a partial pair up. */
-uint32_t ds4_ssd_live_cache_slots(uint64_t free_bytes, uint64_t pair_bytes,
-                                  uint32_t ceiling, uint32_t routes);
+uint32_t ds4_ssd_live_cache_slots(uint64_t free_bytes, uint64_t reserve_bytes,
+                                  uint64_t pair_bytes, uint32_t ceiling, uint32_t routes);
 
 bool ds4_ssd_memory_lock_acquire(ds4_ssd_memory_lock *lock,
                                  uint64_t             bytes);

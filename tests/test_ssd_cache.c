@@ -51,12 +51,21 @@ int main(void) {
     const uint64_t gib = 1ull << 30;
     ds4_ssd_cache_plan p;
     unsetenv("DS4_SSD_AUTO_CACHE_PCT");
-    assert(ds4_ssd_live_cache_slots(100, 8, 20, 10) == 10);
-    assert(ds4_ssd_live_cache_slots(99, 8, 20, 10) == 0);
-    assert(ds4_ssd_live_cache_slots(1000, 8, 20, 10) == 20);
-    assert(ds4_ssd_live_cache_slots(1000, 8, 9, 10) == 0);
-    assert(ds4_ssd_live_cache_slots(1, 8, 20, 1) == 0);
-    assert(ds4_ssd_live_cache_slots(100, 0, 20, 10) == 0);
+    assert(ds4_ssd_live_cache_slots(100, 0, 8, 20, 10) == 10);
+    assert(ds4_ssd_live_cache_slots(99, 0, 8, 20, 10) == 0);
+    assert(ds4_ssd_live_cache_slots(1000, 0, 8, 20, 10) == 20);
+    assert(ds4_ssd_live_cache_slots(1000, 0, 8, 9, 10) == 0);
+    assert(ds4_ssd_live_cache_slots(1, 0, 8, 20, 1) == 0);
+    assert(ds4_ssd_live_cache_slots(100, 0, 0, 20, 10) == 0);
+    /* An explicit reserve stays free, whatever the share would have been. */
+    assert(ds4_ssd_live_cache_slots(100, 36, 8, 20, 1) == 8);   /* the share gives 10 */
+    assert(ds4_ssd_live_cache_slots(100, 4, 8, 20, 1) == 12);   /* the share gives 10 */
+    assert(ds4_ssd_live_cache_slots(99, 20, 8, 20, 10) == 0);
+    assert(ds4_ssd_live_cache_slots(1000, 20, 8, 20, 10) == 20);
+    assert(ds4_ssd_live_cache_slots(27, 20, 8, 20, 1) == 0);    /* never a partial pair */
+    assert(ds4_ssd_live_cache_slots(28, 20, 8, 20, 1) == 1);
+    assert(ds4_ssd_live_cache_slots(20, 20, 8, 20, 1) == 0);
+    assert(ds4_ssd_live_cache_slots(10, 20, 8, 20, 1) == 0);    /* reserve above free */
     assert(ds4_ssd_auto_cache_plan(100 * gib, 86, 0, 10 * gib, gib, 1000, &p));
     assert(p.model_target_bytes == 86 * gib && p.cache_experts == 76);
     assert(ds4_ssd_auto_cache_plan(100 * gib, 80, 0, 10 * gib, gib, 1000, &p));

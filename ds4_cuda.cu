@@ -5542,7 +5542,11 @@ static uint64_t cuda_model_transient_slab_target(void) {
                                        : 1024ull * 1048576ull;
 }
 
-static void cuda_model_transient_slab_ensure(void) {
+/* Cleared for models whose non-routed weights all fit at startup. Their
+ * float is reserved by the first range that needs a transient. */
+static int g_model_transient_float_eager = 1;
+
+static void cuda_model_transient_slab_reserve(void) {
     if (!g_ssd_streaming_mode) return;
     if (!g_model_transients.empty()) return;
     const uint64_t target = cuda_model_transient_slab_target();
@@ -5573,6 +5577,10 @@ static void cuda_model_transient_slab_ensure(void) {
     g_model_transient_slab = (char *)dev;
     g_model_transient_slab_bytes = target;
     g_model_transient_slab_used = 0;
+}
+
+static void cuda_model_transient_slab_ensure(void) {
+    if (g_model_transient_float_eager) cuda_model_transient_slab_reserve();
 }
 
 static void cuda_model_transient_slab_release(void) {
@@ -5623,7 +5631,7 @@ static char *cuda_model_transient_alloc(uint64_t offset, uint64_t bytes, const c
                 (double)g_model_transient_bytes / 1073741824.0);
         return NULL;
     }
-    cuda_model_transient_slab_ensure();
+    cuda_model_transient_slab_reserve();
     const uint64_t take = aligned + pad;
     void *dev = NULL;
     int from_slab = 0;
@@ -41952,6 +41960,10 @@ extern "C" void ds4_gpu_set_qwen35_model(bool enabled) {
 extern "C" void ds4_gpu_set_flash_streaming_cache(bool enabled) {
     if (g_stream_flash_cache != enabled) cuda_stream_selected_cache_release();
     g_stream_flash_cache = enabled;
+}
+
+extern "C" void ds4_gpu_set_transient_weight_float(bool eager) {
+    g_model_transient_float_eager = eager ? 1 : 0;
 }
 
 extern "C" void ds4_gpu_set_ssd_streaming(bool enabled) {

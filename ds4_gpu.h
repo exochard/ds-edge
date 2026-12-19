@@ -245,6 +245,9 @@ int ds4_gpu_set_model_fd(int fd);
 int ds4_gpu_set_model_fd_for_map(int fd, const void *model_map);
 /* Preserve the discrete-GPU Flash cache policy alongside the upstream cache. */
 void ds4_gpu_set_flash_streaming_cache(bool enabled);
+/* CUDA SSD streaming normally reserves the transient weight float before the
+ * arena grows. Pass false to reserve it only when a range overflows. */
+void ds4_gpu_set_transient_weight_float(bool eager);
 int ds4_gpu_set_model_path(const char *model_path);
 int ds4_gpu_build_derived_artifacts(const void *model_map, uint64_t model_size,
                                   const char *model_path);

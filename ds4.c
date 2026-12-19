@@ -4199,7 +4199,12 @@ static bool accelerator_cache_model_tensors(ds4_backend backend,
         return false;
     }
 #ifndef DS4_ROCM_BUILD
-    if (!m->ngram_tensor && !accelerator_cache_q8_tensors(m, span_offsets, span_sizes, span_count)) return false;
+    /* Every Mistral 5 Q8_0 projection has a 256-multiple input width, so a
+     * single CUDA device runs it through the fused MMQ and dense-vector
+     * kernels at any batch size. Only their fallbacks read an F16 copy, and
+     * those build one on demand. */
+    if (!m->ngram_tensor && !ds4_model_is_mistral5() &&
+        !accelerator_cache_q8_tensors(m, span_offsets, span_sizes, span_count)) return false;
 #endif
     /* ROCm expands Q8 weights lazily, after required session and support-model
      * allocations. An eager optional cache can otherwise starve those buffers
@@ -47528,6 +47533,8 @@ struct ds4_engine {
     bool mtp_ready;
     bool vision_ready;
     bool vision_map_ready;
+    bool vision_deferred;       /* upload the encoder with the first image */
+    bool vision_cpu_noted;
     bool share_session_prefill_workspace;
 #ifndef DS4_NO_GPU
     bool shared_prefill_workspace_ready;
@@ -77402,11 +77409,26 @@ static void m5_vis_cpu(const ds4_model *vm, const ds4_mistral5_vision_weights *v
     free(sc); free(fu); free(fg); free(tmp); free(O); free(Vbuf); free(Kbuf); free(Q); free(xn);
 }
 
+/* VRAM that Mistral 5 leaves free on a desktop GPU, from
+ * DS4_CUDA_VRAM_RESERVE_GB in whole GiB. Zero keeps each caller's default. */
+static inline uint64_t m5_vram_reserve_env(void) {
+    static int warned;
+    uint64_t bytes = 0;
+    const char *s = getenv("DS4_CUDA_VRAM_RESERVE_GB");
+    if (s && s[0] && strcmp(s, "0") != 0 && !ds4_parse_gib_arg(s, &bytes) && !warned) {
+        warned = 1;
+        fprintf(stderr, "ds4: ignoring DS4_CUDA_VRAM_RESERVE_GB=%s\n", s);
+    }
+    return bytes;
+}
+
+/* keep_free is the VRAM the encoder must leave free. Zero skips the check. */
 static int mistral5_vision_encode_image(
         const ds4_model                   *vm,
         const ds4_mistral5_vision_weights *vw,
         const ds4_image                   *image,
         bool                               gpu,
+        uint64_t                           keep_free,
         float                            **out_emb,
         uint32_t                          *out_tokens,
         uint32_t                          *out_gw,
@@ -77526,6 +77548,17 @@ static int mistral5_vision_encode_image(
     /* 5. Bidirectional attention and SwiGLU. Keep the CPU reference for
      * small fixtures, CPU inference and non-BF16 encoders. */
 #ifdef DS4_HAS_MISTRAL5_GPU
+    if (gpu && keep_free && m5_vis_bf16(vw)) {
+        /* The activations of m5_vis_gpu, freed after this image. */
+        const uint64_t need = (uint64_t)Np * (5u * vw->dim + 2u * vw->ff_dim + 128u) * sizeof(float);
+        const uint64_t free_now = ds4_gpu_tier_free_vram(0);
+        if (free_now < keep_free || free_now - keep_free < need) {
+            gpu = false;
+            fprintf(stderr, "ds4: Mistral 5 vision runs this image on the CPU; "
+                            "it needs %.2f GiB of %.2f GiB free VRAM\n",
+                    (double)need / 1073741824.0, (double)free_now / 1073741824.0);
+        }
+    }
     if (gpu && m5_vis_bf16(vw)) {
         if (!m5_vis_gpu(vm, vw, h, rope_cos, rope_sin, Np)) {
             free(rope_sin); free(rope_cos); free(h);
@@ -77535,6 +77568,7 @@ static int mistral5_vision_encode_image(
     } else
 #else
     (void)gpu;
+    (void)keep_free;
 #endif
     {
         m5_vis_cpu(vm, vw, h, rope_cos, rope_sin, Np);
@@ -78939,8 +78973,20 @@ static bool m5_graph_alloc(ds4_m5_gpu_graph *g, const ds4_model *m, const ds4_we
         !engine->tp.active && !engine->ssd_streaming_cache_experts &&
         !engine->ssd_streaming_cache_bytes && !ds4_gpu_device_is_spark()) {
         const uint64_t available = ds4_gpu_tier_free_vram(0);
-        g->ssd_n_slots = ds4_ssd_live_cache_slots(available,
+        /* A desktop GPU may need a fixed amount left for the display. */
+        const uint64_t reserve = m5_vram_reserve_env();
+        g->ssd_n_slots = ds4_ssd_live_cache_slots(available, reserve,
             g->ssd_up_exp_bytes + g->ssd_dn_exp_bytes, g->ssd_n_slots, (uint32_t)K);
+        if (reserve)
+            fprintf(stderr, "ds4: Mistral 5 expert pool sized from %.2f GiB free VRAM, keeping %.2f GiB free\n",
+                    (double)available / 1073741824.0, (double)reserve / 1073741824.0);
+        else
+            fprintf(stderr, "ds4: Mistral 5 expert pool sized from %.2f GiB free VRAM, keeping the default share free\n",
+                    (double)available / 1073741824.0);
+        if (!g->ssd_n_slots)
+            fprintf(stderr, "ds4: %.2f GiB of free VRAM cannot hold one token's %u experts%s\n",
+                    (double)available / 1073741824.0, (unsigned)K,
+                    reserve ? " beside DS4_CUDA_VRAM_RESERVE_GB" : "");
         ok = g->ssd_n_slots != 0;
         if (ok && g->ssd_n_slots < NE && T * K > g->ssd_n_slots)
             g->cap_tokens = (uint32_t)(g->ssd_n_slots / K);
@@ -83685,6 +83731,10 @@ static int ds4_engine_open_internal(ds4_engine **out,
         ds4_gpu_set_flash_streaming_cache(e->ssd_streaming &&
             DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_DEEPSEEK4 &&
             getenv("DS4_CUDA_ENABLE_SSD_PREFETCH") == NULL);
+        /* Mistral 5 places all its non-routed weights at startup and streams
+         * routed experts through its own pool. An idle float only takes
+         * VRAM from that pool. */
+        ds4_gpu_set_transient_weight_float(!ds4_model_is_mistral5());
 #endif
         ds4_gpu_set_ssd_streaming(e->ssd_streaming);
 #if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
@@ -84229,7 +84279,14 @@ static int ds4_engine_open_internal(ds4_engine **out,
             }
         }
 #endif
-        if (e->vision_ready) {
+        bool defer_vision = false;
+#if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
+        /* With SSD streaming, free VRAM belongs to routed experts. Upload
+         * the Mistral 5 encoder with the first image instead. */
+        defer_vision = e->vision_kind == DS4_VISION_MISTRAL5 && e->ssd_streaming;
+#endif
+        e->vision_deferred = e->vision_ready && defer_vision;
+        if (e->vision_ready && !defer_vision) {
 #if defined(__APPLE__)
             e->vision_map_ready = ds4_gpu_set_model_map_range(
                     e->vision_model.map,
@@ -84899,11 +84956,35 @@ static int ds4_engine_vision_encode_image(
     }
     memset(out, 0, sizeof(*out));
     if (e->vision_kind == DS4_VISION_MISTRAL5) {
+        uint64_t keep_free = 0;
+#if !defined(DS4_NO_GPU) && !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
+        /* A deferred upload must leave the same reserve as the expert pool:
+         * DS4_CUDA_VRAM_RESERVE_GB, or 20% of free VRAM. Without room the
+         * encoder runs on the CPU, which is slower. Check again each image. */
+        if (e->vision_deferred) {
+            const uint64_t free_now = ds4_gpu_tier_free_vram(0);
+            const uint64_t reserve = m5_vram_reserve_env();
+            const uint64_t bytes = e->vision_model.size - e->vision_model.tensor_data_pos;
+            keep_free = reserve ? reserve : free_now / 5u;
+            if (!e->vision_map_ready && free_now > keep_free && free_now - keep_free >= bytes) {
+                e->vision_map_ready = ds4_gpu_set_aux_model_map_range(
+                        e->vision_model.map, e->vision_model.size,
+                        e->vision_model.tensor_data_pos, bytes) != 0;
+            }
+            if (!e->vision_map_ready && !e->vision_cpu_noted) {
+                e->vision_cpu_noted = true;
+                fprintf(stderr, "ds4: Mistral 5 vision runs on the CPU: the encoder needs %.2f GiB "
+                                "and %.2f GiB of %.2f GiB free VRAM stays free\n",
+                        (double)bytes / 1073741824.0, (double)keep_free / 1073741824.0,
+                        (double)free_now / 1073741824.0);
+            }
+        }
+#endif
         float *embedding = NULL;
         uint32_t token_count = 0, gw = 0, gh = 0, cw = 0, ch = 0;
         if (!mistral5_vision_encode_image(&e->vision_model, &e->mistral5_vision_weights,
                                           image, e->backend != DS4_BACKEND_CPU && e->vision_map_ready,
-                                          &embedding, &token_count, &gw, &gh, &cw, &ch,
+                                          keep_free, &embedding, &token_count, &gw, &gh, &cw, &ch,
                                           error, error_cap)) {
             return 0;
         }
