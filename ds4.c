@@ -1296,17 +1296,19 @@ static ds4_mistral5_cfg g_ds4_m5;
 #ifdef DS4_NO_GPU
 #define DS4_GPU_M5_CACHE_F32 0u
 #define DS4_GPU_M5_CACHE_F16 1u
+#define DS4_GPU_M5_CACHE_Q8 2u
 #endif
 
-static uint64_t m5_cache_elem_bytes(uint32_t type) {
-    return type == DS4_GPU_M5_CACHE_F16 ? 2u : sizeof(float);
+/* Bytes of n cache values stored as type; Q8 counts whole groups of 32. */
+static uint64_t m5_cache_bytes(uint64_t n, uint32_t type) {
+    if (type == DS4_GPU_M5_CACHE_Q8) return n / 32u * 36u;
+    return n * (type == DS4_GPU_M5_CACHE_F16 ? 2u : sizeof(float));
 }
 
-/* DS4_M5_KV_TYPE and DS4_M5_INDEX_TYPE take f32 (the default) or f16.
- * Only the CUDA graph stores half rows. */
 /* CUDA stores the Mistral 5 attention and index caches as FP16; f32 is the
- * switch that checks it against full precision.  Other backends store f32. */
-static uint32_t m5_cache_type_env(const char *name) {
+ * switch that checks it against full precision, and q8 stores attention K
+ * and V in 8 bits (DS4_M5_KV_TYPE only). Other backends store f32. */
+static uint32_t m5_cache_type_env(const char *name, bool allow_q8) {
 #if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD) && !defined(DS4_NO_GPU)
     const uint32_t backend_default = DS4_GPU_M5_CACHE_F16;
 #else
@@ -1315,12 +1317,14 @@ static uint32_t m5_cache_type_env(const char *name) {
     const char *s = getenv(name);
     if (!s || !s[0]) return backend_default;
     if (!strcmp(s, "f32")) return DS4_GPU_M5_CACHE_F32;
-    if (!strcmp(s, "f16")) {
-        if (backend_default != DS4_GPU_M5_CACHE_F16)
-            fprintf(stderr, "ds4: %s=f16 needs the CUDA backend; storing f32\n", name);
-        return backend_default;
+    if (!strcmp(s, "f16") || (allow_q8 && !strcmp(s, "q8"))) {
+        if (backend_default != DS4_GPU_M5_CACHE_F16) {
+            fprintf(stderr, "ds4: %s=%s needs the CUDA backend; storing f32\n", name, s);
+            return backend_default;
+        }
+        return s[0] == 'q' ? DS4_GPU_M5_CACHE_Q8 : DS4_GPU_M5_CACHE_F16;
     }
-    fprintf(stderr, "ds4: ignoring %s=%s; expected f32 or f16\n", name, s);
+    fprintf(stderr, "ds4: ignoring %s=%s; expected f32, f16%s\n", name, s, allow_q8 ? " or q8" : "");
     return backend_default;
 }
 
@@ -1500,10 +1504,10 @@ static ds4_context_memory mistral5_context_memory_plan(uint32_t ctx, uint32_t pr
     m.raw_cap = ctx;
     m.comp_cap = ctx;
     /* Attention KV cache (K + V per attention block) */
-    m.raw_bytes = (uint64_t)n_attn * 2u * ctx * KV_DIM * m5_cache_elem_bytes(kv_type);
+    m.raw_bytes = (uint64_t)n_attn * 2u * m5_cache_bytes((uint64_t)ctx * KV_DIM, kv_type);
     /* DSA indexer K cache + GDP recurrent state + conv1d histories */
     const uint64_t dsa_cache = g_ds4_m5.dsa_n_head > 0
-        ? (uint64_t)n_attn * ctx * g_ds4_m5.dsa_head_dim * m5_cache_elem_bytes(idx_type) : 0u;
+        ? (uint64_t)n_attn * m5_cache_bytes((uint64_t)ctx * g_ds4_m5.dsa_head_dim, idx_type) : 0u;
     const uint64_t gdp_state = (uint64_t)n_gdp *
         ((uint64_t)g_ds4_m5.gdp_v_head * g_ds4_m5.gdp_qk_head_dim * g_ds4_m5.gdp_v_head_dim +
          HT * (QK_DIM + NH * QK_DIM + NH * V_DIM)) * sizeof(float);
@@ -8823,8 +8827,12 @@ static void config_validate_mistral5_model(const ds4_model *m) {
     g_ds4_m5.dsa_n_head = dsa_h;
     g_ds4_m5.dsa_head_dim = dsa_d;
     g_ds4_m5.dsa_top_k = dsa_k;
-    g_ds4_m5.kv_type = m5_cache_type_env("DS4_M5_KV_TYPE");
-    g_ds4_m5.idx_type = m5_cache_type_env("DS4_M5_INDEX_TYPE");
+    g_ds4_m5.kv_type = m5_cache_type_env("DS4_M5_KV_TYPE", true);
+    g_ds4_m5.idx_type = m5_cache_type_env("DS4_M5_INDEX_TYPE", false);
+    if (g_ds4_m5.kv_type == DS4_GPU_M5_CACHE_Q8 && (DS4_N_HEAD_DIM % 32u)) {
+        fprintf(stderr, "ds4: DS4_M5_KV_TYPE=q8 needs heads of whole 32-value groups; storing f16\n");
+        g_ds4_m5.kv_type = DS4_GPU_M5_CACHE_F16;
+    }
 
     uint32_t nextn = 0;
     (void)model_get_u32(m, "mistral5.nextn_predict_layers", &nextn);
@@ -71198,21 +71206,95 @@ static void mistral5_session_cache_types(const ds4_session *s, uint32_t *kv_type
 #endif
 }
 
+/* Q8 cache groups: 32 signed bytes, then the float scale amax / 127, the
+ * rule the CUDA store uses. Restores convert with it on the host. */
+static DS4_MAYBE_UNUSED void m5_q8_quantize(const float *x, uint8_t *dst, uint64_t n) {
+    for (uint64_t g = 0; g < n / 32u; g++, x += 32, dst += 36) {
+        float amax = 0.0f;
+        for (int i = 0; i < 32; i++) amax = fmaxf(amax, fabsf(x[i]));
+        const float d = amax / 127.0f;
+        for (int i = 0; i < 32; i++) {
+            float q = d > 0.0f ? rintf(x[i] / d) : 0.0f;
+            q = q > 127.0f ? 127.0f : (q < -127.0f ? -127.0f : q);
+            dst[i] = (uint8_t)(int8_t)q;
+        }
+        memcpy(dst + 32, &d, sizeof(d));
+    }
+}
+
+static void m5_q8_dequantize(const uint8_t *src, float *x, uint64_t n) {
+    for (uint64_t g = 0; g < n / 32u; g++, x += 32, src += 36) {
+        float d;
+        memcpy(&d, src + 32, sizeof(d));
+        for (int i = 0; i < 32; i++) x[i] = (float)(int8_t)src[i] * d;
+    }
+}
+
+/* Decode count cache values stored as type into float. */
+static void m5_cache_decode(const uint8_t *src, uint32_t type, float *x, uint64_t count) {
+    if (type == DS4_GPU_M5_CACHE_Q8) {
+        m5_q8_dequantize(src, x, count);
+    } else if (type == DS4_GPU_M5_CACHE_F16) {
+        for (uint64_t i = 0; i < count; i++) {
+            uint16_t h;
+            memcpy(&h, src + 2u * i, sizeof(h));
+            x[i] = f16_to_f32(h);
+        }
+    } else {
+        memcpy(x, src, count * sizeof(float));
+    }
+}
+
 /* Restore count cache elements saved as file_type, converting between
  * half and float when this session stores them the other way. FP16 to
- * FP32 is exact; FP32 to FP16 rounds each value once. */
+ * FP32 is exact; FP32 to FP16 rounds each value once. Q8 converts through
+ * float a chunk of whole groups at a time: Q8 to FP32 is exact, to FP16 it
+ * rounds once, and FP32 or FP16 to Q8 quantizes each group once. */
 #ifdef DS4_HAS_MISTRAL5_GPU
 static int m5_payload_read_cache(FILE *fp, ds4_gpu_tensor *t, uint64_t count,
                                  uint32_t file_type, uint32_t type, uint8_t *buf,
                                  uint64_t *remaining, char *err, size_t errlen) {
     if (file_type == type)
-        return payload_read_tensor_span(fp, t, 0, count * m5_cache_elem_bytes(type),
+        return payload_read_tensor_span(fp, t, 0, m5_cache_bytes(count, type),
                                         buf, DS4_SESSION_IO_CHUNK, remaining, err, errlen);
-    if (file_type == DS4_GPU_M5_CACHE_F32)
-        return payload_read_tensor_span_f32_to_f16(fp, t, 0, count, buf, DS4_SESSION_IO_CHUNK,
-                                                   remaining, true, err, errlen);
-    return payload_read_tensor_span_f16_as_f32(fp, t, 0, count, buf, DS4_SESSION_IO_CHUNK,
-                                               remaining, err, errlen);
+    if (file_type != DS4_GPU_M5_CACHE_Q8 && type != DS4_GPU_M5_CACHE_Q8) {
+        if (file_type == DS4_GPU_M5_CACHE_F32)
+            return payload_read_tensor_span_f32_to_f16(fp, t, 0, count, buf, DS4_SESSION_IO_CHUNK,
+                                                       remaining, true, err, errlen);
+        return payload_read_tensor_span_f16_as_f32(fp, t, 0, count, buf, DS4_SESSION_IO_CHUNK,
+                                                   remaining, err, errlen);
+    }
+    if (count % 32u || m5_cache_bytes(count, type) > ds4_gpu_tensor_bytes(t)) {
+        payload_set_err(err, errlen, "session tensor is smaller than the Q8 restore");
+        return 1;
+    }
+    const uint64_t in_g = m5_cache_bytes(32, file_type), out_g = m5_cache_bytes(32, type);
+    const uint64_t groups = DS4_SESSION_IO_CHUNK / (in_g + out_g + 32u * sizeof(float));
+    uint8_t *in = buf, *out = buf + groups * in_g;
+    float *x = (float *)(void *)(out + groups * out_g);
+    for (uint64_t done = 0; done < count; ) {
+        const uint64_t n = count - done > groups * 32u ? groups * 32u : count - done;
+        if (payload_read_bytes(fp, in, m5_cache_bytes(n, file_type), remaining, err, errlen) != 0) return 1;
+        m5_cache_decode(in, file_type, x, n);
+        if (type == DS4_GPU_M5_CACHE_Q8) {
+            m5_q8_quantize(x, out, n);
+        } else if (type == DS4_GPU_M5_CACHE_F16) {
+            for (uint64_t i = 0; i < n; i++) {
+                float v = x[i];
+                if (isfinite(v)) v = v > 65504.0f ? 65504.0f : (v < -65504.0f ? -65504.0f : v);
+                const uint16_t h = f32_to_f16(v);
+                memcpy(out + 2u * i, &h, sizeof(h));
+            }
+        } else {
+            memcpy(out, x, n * sizeof(float));
+        }
+        if (ds4_gpu_tensor_write(t, m5_cache_bytes(done, type), out, m5_cache_bytes(n, type)) == 0) {
+            payload_set_err(err, errlen, "failed to restore accelerator session tensor");
+            return 1;
+        }
+        done += n;
+    }
+    return 0;
 }
 #endif
 
@@ -71221,11 +71303,16 @@ static int m5_payload_read_cache_host(FILE *fp, float *dst, uint64_t count, uint
                                       uint64_t *remaining, char *err, size_t errlen) {
     if (file_type == DS4_GPU_M5_CACHE_F32)
         return payload_read_bytes(fp, dst, count * sizeof(float), remaining, err, errlen);
-    uint16_t h[4096];
+    uint8_t in[36u * 256u];
+    const uint64_t step = file_type == DS4_GPU_M5_CACHE_Q8 ? 32u * 256u : sizeof(in) / sizeof(uint16_t);
+    if (file_type == DS4_GPU_M5_CACHE_Q8 && count % 32u) {
+        payload_set_err(err, errlen, "Mistral 5 Q8 cache is not whole groups");
+        return 1;
+    }
     for (uint64_t done = 0; done < count; ) {
-        const size_t n = count - done > 4096u ? 4096u : (size_t)(count - done);
-        if (payload_read_bytes(fp, h, (uint64_t)n * sizeof(uint16_t), remaining, err, errlen) != 0) return 1;
-        for (size_t i = 0; i < n; i++) dst[done + i] = f16_to_f32(h[i]);
+        const uint64_t n = count - done > step ? step : count - done;
+        if (payload_read_bytes(fp, in, m5_cache_bytes(n, file_type), remaining, err, errlen) != 0) return 1;
+        m5_cache_decode(in, file_type, dst + done, n);
         done += n;
     }
     return 0;
@@ -71241,9 +71328,9 @@ static uint64_t mistral5_payload_tensor_bytes(uint32_t rows, uint32_t kv_type, u
     uint64_t total = 0;
     for (uint32_t il = 0; il < g_ds4_m5.n_blocks; il++) {
         if (ds4_m5_is_attn(il)) {
-            total += 2u * (uint64_t)rows * kv_dim * m5_cache_elem_bytes(kv_type);
+            total += 2u * m5_cache_bytes((uint64_t)rows * kv_dim, kv_type);
             if (g_ds4_m5.dsa_n_head > 0) {
-                total += (uint64_t)rows * g_ds4_m5.dsa_head_dim * m5_cache_elem_bytes(idx_type);
+                total += m5_cache_bytes((uint64_t)rows * g_ds4_m5.dsa_head_dim, idx_type);
             }
         } else if (ds4_m5_is_gdp(il)) {
             total += gdp_s * sizeof(float);
@@ -71358,8 +71445,8 @@ static int mistral5_session_save_payload(ds4_session *s, FILE *fp, char *err, si
 
     for (uint32_t il = 0; rc == 0 && il < g_ds4_m5.n_blocks; il++) {
         if (ds4_m5_is_attn(il)) {
-            const uint64_t kv_bytes = (uint64_t)rows * kv_dim * m5_cache_elem_bytes(kv_type);
-            const uint64_t idx_bytes = (uint64_t)rows * g_ds4_m5.dsa_head_dim * m5_cache_elem_bytes(idx_type);
+            const uint64_t kv_bytes = m5_cache_bytes((uint64_t)rows * kv_dim, kv_type);
+            const uint64_t idx_bytes = m5_cache_bytes((uint64_t)rows * g_ds4_m5.dsa_head_dim, idx_type);
             if (gpu_ok) {
 #ifdef DS4_HAS_MISTRAL5_GPU
                 rc = payload_write_tensor_span(fp, g->kv_k[il], 0, kv_bytes, buf, DS4_SESSION_IO_CHUNK, err, errlen);
@@ -71463,7 +71550,8 @@ static int mistral5_session_load_payload(ds4_session *s, FILE *fp, const uint32_
         }
         file_kv = storage & 0xffu;
         file_idx = storage >> 8;
-        if ((file_kv != DS4_GPU_M5_CACHE_F32 && file_kv != DS4_GPU_M5_CACHE_F16) ||
+        if ((file_kv != DS4_GPU_M5_CACHE_F32 && file_kv != DS4_GPU_M5_CACHE_F16 &&
+             file_kv != DS4_GPU_M5_CACHE_Q8) ||
             (file_idx != DS4_GPU_M5_CACHE_F32 && file_idx != DS4_GPU_M5_CACHE_F16)) {
             token_vec_free(&new_checkpoint);
             payload_set_err(err, errlen, "Mistral 5 checkpoint stores its caches in an unknown format");
@@ -78152,7 +78240,7 @@ static ds4_gpu_tensor *m5_alloc_f32(uint64_t n) {
 }
 
 static ds4_gpu_tensor *m5_alloc_cache(uint64_t n, uint32_t type) {
-    return ds4_gpu_tensor_alloc((n ? n : 1u) * m5_cache_elem_bytes(type));
+    return ds4_gpu_tensor_alloc(m5_cache_bytes(n ? n : 32u, type));
 }
 
 static ds4_gpu_tensor *m5_take_f32(ds4_gpu_tensor *base, uint64_t *offset, uint64_t n) {
@@ -79245,9 +79333,9 @@ static bool m5_graph_alloc(ds4_m5_gpu_graph *g, const ds4_model *m, const ds4_we
                 if (ds4_m5_is_gdp(il)) mtp += gdp_s + HT * (QK_DIM + NH * QK_DIM + NH * V_DIM);
             graph += mtp * sizeof(float);
             if (w->m5_mtp_attn_q) {
-                graph += 2u * (uint64_t)ctx_cap * KV_DIM * m5_cache_elem_bytes(g->kv_type);
+                graph += 2u * m5_cache_bytes((uint64_t)ctx_cap * KV_DIM, g->kv_type);
                 if (g_ds4_m5.dsa_n_head > 0 && w->m5_mtp_idx_wq_b)
-                    graph += (uint64_t)ctx_cap * g_ds4_m5.dsa_head_dim * m5_cache_elem_bytes(g->idx_type);
+                    graph += m5_cache_bytes((uint64_t)ctx_cap * g_ds4_m5.dsa_head_dim, g->idx_type);
             }
         }
         const uint64_t pair = g->ssd_up_exp_bytes + g->ssd_dn_exp_bytes;

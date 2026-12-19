@@ -86,6 +86,7 @@ __pycache__/
 /tests/test_cuda_indexer
 /tests/test_cuda_m5_dsa
 /tests/test_cuda_m5_moe
+/tests/test_cuda_m5_kv
 /tests/test_cuda_mxfp4_split
 /tests/test_cuda_pool
 /tests/test_cuda_q8_0_gemv

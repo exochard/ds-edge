@@ -913,6 +913,108 @@ def test_f16_cache_parity(tmp: str) -> None:
           "disk checkpoint restored exactly by f16 and converted by f32 CUDA and CPU")
 
 
+def test_q8_cache_parity(tmp: str) -> None:
+    """CUDA can store attention K/V in 8 bits (DS4_M5_KV_TYPE=q8) beside
+    FP16 index keys. Report its distance from FP32 and FP16 and between the
+    prefill and decode kernels; these fixtures have no bound to assert.
+    Require exact snapshots, resident == streamed and MTP == plain, and
+    disk checkpoints that restore across Q8 and the other storages."""
+    if detect_gpu_flag() != "--cuda":
+        print("[SKIP] q8_cache_parity (CUDA only)")
+        return
+    lock_env = {"DS4_LOCK_FILE": os.path.join(tmp, "ds4.lock"), "NVIDIA_TF32_OVERRIDE": "0"}
+    ids = [1] + [65 + i % 23 for i in range(195)]
+    V = 1024
+    def storage(kv, idx):
+        return {"DS4_M5_KV_TYPE": kv, "DS4_M5_INDEX_TYPE": idx}
+    full, half, q8 = storage("f32", "f32"), storage("f16", "f16"), storage("q8", "f16")
+    for label, quant, bias in (("m5_f32_q2k_exps", "q2_k", "score"), ("m5_f32_iq2_exps", "iq2_xxs", "logit"),
+                               ("m5_metal_f32_logit_dsa", None, "logit")):
+        gguf = os.path.join(tmp, label + ".gguf")
+        if not os.path.exists(gguf):
+            run([sys.executable, CONVERTER, "--synthetic-mini", "--out", gguf, "--quant", "f32",
+                 *(["--expert-quant", quant] if quant else []), "--bias-space", bias, "--with-dsa"])
+
+        def rows(env, chunk):
+            out = os.path.join(tmp, "q8-rows.bin")
+            run([DS4_BIN, "--cuda", "-m", gguf, "--first-token-test", "-p", "Hi", "--quality"],
+                env={**lock_env, **env, "DS4_M5_FT_TOKENS": ",".join(map(str, ids)),
+                     "DS4_M5_FT_OUT": out, "DS4_M5_FT_CHUNK": str(chunk)})
+            got = load_f32(out)
+            assert len(got) == V * len(ids), (label, len(got))
+            return got
+
+        def compare(a, b):
+            top = sum(max(range(V), key=lambda i: a[t * V + i]) == max(range(V), key=lambda i: b[t * V + i])
+                      for t in range(len(ids)))
+            return max(abs(x - y) for x, y in zip(a, b)), top
+
+        ref = rows(full, 97)
+        q8_rows = rows(q8, 97)
+        mad, top = compare(ref, q8_rows)
+        mad16, top16 = compare(ref, rows(half, 97))
+        chunk_mad, chunk_top = compare(q8_rows, rows(q8, 1))
+        print(f"[INFO] q8_cache_parity {label}: vs f32 q8 {mad:.1e} argmax {top}/{len(ids)}, "
+              f"f16 {mad16:.1e} argmax {top16}/{len(ids)}; prefill vs decode {chunk_mad:.1e} argmax {chunk_top}")
+        assert mad > 0, (label, "Q8 setting had no effect")
+
+    prompt = os.path.join(tmp, "q8_bench_prompt.txt")
+    with open(prompt, "w") as fp:
+        fp.write("The quick brown fox jumps over the lazy dog. " * 40)
+    mini = os.path.join(tmp, "m5_metal_f32_logit_dsa.gguf")
+
+    def bench_hashes(model, frontiers, env):
+        start, end, step = frontiers
+        p = run([DS4_BENCH_BIN, "--cuda", "-m", model, "--prompt-file", prompt,
+                 "--ctx-start", str(start), "--ctx-max", str(end), "--step-incr", str(step),
+                 "--gen-tokens", "6", "--teacher-forced-decode"],
+                env={"DS4_LOCK_FILE": lock_env["DS4_LOCK_FILE"], "DS4_BENCH_DECODE_LOGITS_HASH": "1", **env})
+        return re.findall(r"decode-hash frontier=\d+ step=\d+ [0-9a-f]+", p.stderr)
+
+    iq2 = os.path.join(tmp, "m5_f32_iq2_exps.gguf")
+    for model, frontiers in ((iq2, (64, 112, 48)), (mini, (16, 48, 16))):
+        restored = bench_hashes(model, frontiers, q8)
+        replayed = bench_hashes(model, frontiers, {**q8, "DS4_BENCH_DISABLE_SNAPSHOT": "1"})
+        assert len(restored) == 6 * ((frontiers[1] - frontiers[0]) // frontiers[2] + 1), restored
+        assert restored == replayed, f"{model}: Q8 snapshot restore differs from prefix replay"
+        assert restored != bench_hashes(model, frontiers, half), f"{model}: Q8 setting had no effect"
+
+    gen = [DS4_BIN, "--cuda", "-m", iq2, "-p", "Hello world", "--nothink", "-n", "12", "--temp", "0", "--ctx", "256"]
+    resident = run(gen, env={**lock_env, **q8}, binary=True)
+    streamed = run(gen + ["--ssd-streaming", "--ssd-streaming-cache-experts", "19"], env={**lock_env, **q8}, binary=True)
+    assert resident.stdout == streamed.stdout, (resident.stdout, streamed.stdout)
+
+    mtp_gguf = os.path.join(tmp, "m5_moe_mtp_iq2.gguf")
+    if not os.path.exists(mtp_gguf):
+        run([sys.executable, CONVERTER, "--synthetic-mini", "--out", mtp_gguf, "--quant", "q8_0",
+             "--bias-space", "logit", "--with-dsa", "--with-moe-mtp", "--expert-quant", "iq2_xxs"])
+    args = [DS4_BIN, "--cuda", "-m", mtp_gguf, "--raw", "-p", "a" * 253, "--ctx", "512", "--temp", "0", "-n", "32"]
+    mtp_env = {**lock_env, **q8, "DS4_MTP_SPEC_ENABLE": "1"}
+    plain = run(args, env=mtp_env, binary=True)
+    mtp = run([*args, "--mtp-timing"], env=mtp_env, binary=True)
+    assert plain.stdout == mtp.stdout, "Q8 MTP verification differs from plain decode"
+
+    # A Q8 checkpoint restores exactly into Q8 and converts into FP16, FP32
+    # and the CPU reference; an FP16 checkpoint converts into Q8.
+    kv_dir = os.path.join(tmp, "kv_cache_q8")
+    os.makedirs(kv_dir, exist_ok=True)
+    _, h1, h2, _ = _server_two_turns(tmp, mini, kv_dir, "--cuda", [], q8)
+    _, r1, r2, err = _server_two_turns(tmp, mini, kv_dir, "--cuda", [], q8)
+    assert (h1, h2) == (r1, r2), ((h1, h2), (r1, r2))
+    assert "kv cache hit" in err and "load failed" not in err, err
+    for backend, env in (("--cuda", half), ("--cuda", full), ("--cpu", full)):
+        _, c1, c2, err = _server_two_turns(tmp, mini, kv_dir, backend, [], env)
+        assert c1 and c2, (backend, env, c1, c2)
+        assert "kv cache hit" in err and "load failed" not in err, (backend, env, err)
+    kv16 = os.path.join(tmp, "kv_cache_f16_to_q8")
+    os.makedirs(kv16, exist_ok=True)
+    _server_two_turns(tmp, mini, kv16, "--cuda", [], half)
+    _, c1, c2, err = _server_two_turns(tmp, mini, kv16, "--cuda", [], q8)
+    assert c1 and c2 and "kv cache hit" in err and "load failed" not in err, err
+    print("[PASS] q8_cache_parity: snapshots == replay, resident == streamed, MTP == plain, "
+          "disk checkpoint restored exactly by q8 and converted to and from it")
+
+
 def test_metal_ssd_streaming_parity(tmp: str) -> None:
     """Verify GPU SSD expert streaming under aggressive LRU eviction (8 slots for 48 total experts)
     matches resident GPU bit-for-bit on F32+DSA and Q8_0+MXFP4, plus byte-identical generation."""
@@ -1575,6 +1677,7 @@ def main() -> None:
         test_bench_snapshot_roundtrip(tmp)
         test_mtp_speculative_parity(tmp)
         test_f16_cache_parity(tmp)
+        test_q8_cache_parity(tmp)
         test_prefill_checkpoint_restore(tmp)
         test_vision_multimodal_parity(tmp)
         test_tensor_parallel_parity(tmp)

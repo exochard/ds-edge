@@ -4166,9 +4166,12 @@ int ds4_gpu_qwen4_mtp_combine_tensor(
         ds4_gpu_tensor *R_out, const ds4_gpu_tensor *proj, uint32_t n_embd, uint32_t n_hc);
 
 /* Element types of the Mistral 5 persistent caches: attention K and V,
- * and the DSA index keys. ds4.c asks for F16 only on CUDA; Metal refuses it. */
+ * and the DSA index keys. ds4.c asks for F16 and Q8 only on CUDA; Metal
+ * refuses them. Q8 holds attention K and V only: each group of 32 values
+ * is 32 signed bytes and then one float scale, 36 bytes in all. */
 #define DS4_GPU_M5_CACHE_F32 0u
 #define DS4_GPU_M5_CACHE_F16 1u
+#define DS4_GPU_M5_CACHE_Q8 2u
 
 /* Mistral 5. The Pixtral encoder has 128-wide heads, interleaved 2D
  * rotary pairs and unrestricted attention across all patches. */

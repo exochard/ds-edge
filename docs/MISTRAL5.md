@@ -553,6 +553,45 @@ the other way, or the CPU reference, converts them while restoring.
 FP16 to FP32 is exact, and FP32 to FP16 rounds each value once, with
 values past the half range clamped to 65504 as the cache writer does.
 
+### 8-bit keys and values
+
+`DS4_M5_KV_TYPE=q8` stores attention keys and values in 8 bits on CUDA.
+Each group of 32 values keeps 32 signed bytes and one float scale, the
+group's largest magnitude over 127, so a 256-wide row takes 288 bytes
+instead of 512. The index keys stay FP16, since they decide which 2048
+positions attention reads. Attention multiplies each stored byte by its
+scale and adds up in FP32 as before. At 350K this frees 1.17 GiB.
+
+At 32K, over the same 128 teacher-forced steps as above, Q8 keys and
+values moved the logits by a mean KL of 2.5e-3 against FP32 (maximum
+0.034), top-1 matched 127/128 and the loss changed by +0.0028. That is
+inside the 2.8e-3 FP32 shows against itself with half the batch. On
+the parity suite's random-weight fixtures, though, Q8 moves the logits
+by up to 1.9 where FP16 moves them by 3.4e-3, so FP16 stays the default
+until Q8 has been tried on longer contexts and real tasks.
+
+With a 350K context and a 16K-token prompt, the freed memory lets the
+default 4096-token batch keep about 790 experts, so the session no
+longer falls back to 2048-token batches:
+
+| 350K context, 16K-token prompt | FP16 K/V | Q8 K/V |
+|---|---:|---:|
+| expert cache | 682, 747 | 782, 793 |
+| prefill | 424, 429 tokens/s | 585, 594 tokens/s |
+| read from the drive | 305 GiB | 181 GiB |
+| decode | 11.5, 11.9 tokens/s | 12.0, 11.9 tokens/s |
+
+For long replies, `--prefill-chunk 2048` with Q8 keeps 1,118 experts:
+decode went to 13.4 tokens/s and the 16K prompt to 411 tokens/s.
+
+A checkpoint keeps Q8 rows as they are. A session that stores FP16 or
+FP32, or the CPU reference, dequantizes them while restoring, and a Q8
+session quantizes FP16 or FP32 rows with the writer's rule. The host
+builds with fast math, so a restored scale can differ in its last bit.
+`tests/test_cuda_m5_kv` checks that the writer's bytes follow that rule
+and that attention over Q8 rows equals, bit for bit, FP32 attention over
+the dequantized values.
+
 ### DSA selection at depth
 
 Before each attention layer reads its 2048 keys, the indexer scores

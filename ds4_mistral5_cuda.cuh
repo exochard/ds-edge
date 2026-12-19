@@ -7,6 +7,7 @@
 #ifndef DS4_GPU_M5_CACHE_F32
 #define DS4_GPU_M5_CACHE_F32 0u
 #define DS4_GPU_M5_CACHE_F16 1u
+#define DS4_GPU_M5_CACHE_Q8 2u
 #endif
 
 namespace m5_gpu {
@@ -41,10 +42,20 @@ static bool has_bytes(const ds4_gpu_tensor *t, uint64_t bytes) {
     return t && t->ptr && bytes <= t->bytes;
 }
 
-/* Bytes per element of a persistent cache type, 0 if unknown. */
-static uint64_t cache_elem(uint32_t type) {
-    return type == DS4_GPU_M5_CACHE_F32 ? sizeof(float) :
-           type == DS4_GPU_M5_CACHE_F16 ? sizeof(__half) : 0;
+/* One Q8 attention cache group (DS4_GPU_M5_CACHE_Q8): value i of a row is
+ * q[i % 32] * d of group i / 32, with d = amax / 127 over the group. */
+struct q8_group {
+    int8_t q[32];
+    float d;
+};
+static_assert(sizeof(q8_group) == 36, "Q8 cache group layout");
+
+/* Bytes of n values of a persistent cache type, 0 if unknown. Q8 needs
+ * whole groups. */
+static uint64_t cache_bytes(uint64_t n, uint32_t type) {
+    return type == DS4_GPU_M5_CACHE_F32 ? n * sizeof(float) :
+           type == DS4_GPU_M5_CACHE_F16 ? n * sizeof(__half) :
+           type == DS4_GPU_M5_CACHE_Q8 && n % 32u == 0 ? n / 32u * sizeof(q8_group) : 0;
 }
 
 static const uint32_t *g_m5_d_pos0 = NULL;
@@ -228,6 +239,13 @@ __device__ __forceinline__ float4 cache_load4(const __half *p, uint64_t i) {
     const float2 a = __half22float2(*(const __half2 *)&u.x);
     const float2 b = __half22float2(*(const __half2 *)&u.y);
     return make_float4(a.x, a.y, b.x, b.y);
+}
+/* Value i of an attention cache row block. */
+__device__ __forceinline__ float cache_at(const float *p, uint64_t i) { return p[i]; }
+__device__ __forceinline__ float cache_at(const __half *p, uint64_t i) { return __half2float(p[i]); }
+__device__ __forceinline__ float cache_at(const q8_group *p, uint64_t i) {
+    const q8_group *g = p + (i >> 5);
+    return (float)g->q[i & 31u] * g->d;
 }
 __device__ __forceinline__ void cache_store(float *p, float v) { *p = v; }
 /* A finite value past the half range saturates instead of turning into
@@ -526,6 +544,39 @@ __global__ void kv_store_kernel(C *kv_k, C *kv_v,
     const uint64_t src = (uint64_t)t * kv_dim + d;
     cache_store(kv_k + dst, k_in[src]);
     cache_store(kv_v + dst, v_in[src]);
+}
+
+/* Each warp quantizes one 32-value group of K and of V, with divisions that
+ * round correctly under fast math. The host restore applies the same rule;
+ * built with fast math there, a scale can differ in its last bit. */
+__device__ __forceinline__ void q8_store(q8_group *g, uint32_t lane, float x) {
+    float amax = fabsf(x);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+#ifdef __HIP_PLATFORM_AMD__
+        amax = fmaxf(amax, __shfl_xor(amax, o, 32));
+#else
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+#endif
+    }
+    const float d = __fdiv_rn(amax, 127.0f);
+    const float q = d > 0.0f ? rintf(__fdiv_rn(x, d)) : 0.0f;
+    g->q[lane] = (int8_t)fmaxf(-127.0f, fminf(127.0f, q));
+    if (!lane) g->d = d;
+}
+
+__global__ void kv_store_q8_kernel(q8_group *kv_k, q8_group *kv_v,
+        const float *k_in, const float *v_in,
+        uint32_t T, uint32_t kv_dim, uint32_t pos0_arg, const uint32_t *d_pos0) {
+    const uint32_t d = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t t = blockIdx.y;
+    /* kv_dim is whole groups, so a warp leaves or stays as a unit. */
+    if (t >= T || d >= kv_dim) return;
+    const uint32_t pos0 = d_pos0 ? *d_pos0 : pos0_arg;
+    const uint64_t group = ((uint64_t)(pos0 + t) * kv_dim + d) >> 5;
+    const uint64_t src = (uint64_t)t * kv_dim + d;
+    q8_store(kv_k + group, d & 31u, k_in[src]);
+    q8_store(kv_v + group, d & 31u, v_in[src]);
 }
 
 /* Transpose 32 index keys in shared memory. Each warp reuses
@@ -1118,7 +1169,7 @@ __global__ void attn_nope_mqa_kernel(float *out, const float *q,
             float dotp[H] = {};
 #pragma unroll
             for (int i = 0; i < 8; i++) {
-                const float key = cache_load(kv_k + base + 32*i);
+                const float key = cache_at(kv_k, base + 32*i);
 #pragma unroll
                 for (int u = 0; u < H; u++) dotp[u] += query[u][i] * key;
             }
@@ -1128,7 +1179,7 @@ __global__ void attn_nope_mqa_kernel(float *out, const float *q,
                 const float next = fmaxf(peak[u], score);
                 const float a = expf(peak[u] - next), b = expf(score - next);
 #pragma unroll
-                for (int i = 0; i < 8; i++) accum[u][i] = accum[u][i] * a + b * cache_load(kv_v + base + 32*i);
+                for (int i = 0; i < 8; i++) accum[u][i] = accum[u][i] * a + b * cache_at(kv_v, base + 32*i);
                 den[u] = den[u] * a + b;
                 peak[u] = next;
             }
@@ -1176,12 +1227,12 @@ __global__ void attn_nope_mqa_kernel(float *out, const float *q,
         const int32_t pos = sparse ? sel_t[it] : (int32_t)it;
         if (pos < 0 || (uint32_t)pos >= seq_len) continue;
         const uint64_t kv_off = (uint64_t)pos * kv_dim + (uint64_t)kh * head_dim + d;
-        const float prod = qd * cache_load(kv_k + kv_off);
+        const float prod = qd * cache_at(kv_k, kv_off);
         const float score = block_sum(prod, sh_sum) * scale;
         const float m_new = fmaxf(m_run, score);
         const float e_old = expf(m_run - m_new);
         const float e_new = expf(score - m_new);
-        acc = acc * e_old + e_new * cache_load(kv_v + kv_off);
+        acc = acc * e_old + e_new * cache_at(kv_v, kv_off);
         l_run = l_run * e_old + e_new;
         m_run = m_new;
     }
@@ -1790,7 +1841,7 @@ extern "C" int ds4_gpu_m5_layernorm_tensor(
         ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
         const void *model_map, uint64_t model_size, uint64_t g_offset, uint64_t b_offset,
         uint32_t n_tokens, uint32_t dim, uint32_t dst_row_offset, float eps, uint32_t out_type) {
-    const uint64_t es = m5_gpu::cache_elem(out_type);
+    const uint64_t es = m5_gpu::cache_bytes(1, out_type);
     if (!n_tokens || !dim || !es) return 0;
     const bool use_dpos = (dst_row_offset == UINT32_MAX && m5_gpu::g_m5_d_pos0 != NULL);
     const uint64_t min_out = use_dpos ? ((uint64_t)n_tokens * dim * es)
@@ -1901,14 +1952,18 @@ extern "C" int ds4_gpu_m5_kv_store_tensor(
         ds4_gpu_tensor *kv_k, ds4_gpu_tensor *kv_v,
         const ds4_gpu_tensor *k_in, const ds4_gpu_tensor *v_in,
         uint32_t n_tokens, uint32_t kv_dim, uint32_t pos0, uint32_t kv_type) {
-    const uint64_t es = m5_gpu::cache_elem(kv_type);
-    if (!n_tokens || !kv_dim || !es) return 0;
-    if (!m5_gpu::has_bytes(kv_k, (uint64_t)(pos0 + n_tokens) * kv_dim * es) ||
-        !m5_gpu::has_bytes(kv_v, (uint64_t)(pos0 + n_tokens) * kv_dim * es) ||
+    const uint64_t kv_bytes = m5_gpu::cache_bytes((uint64_t)(pos0 + n_tokens) * kv_dim, kv_type);
+    if (!n_tokens || !kv_dim || !kv_bytes || (kv_type == DS4_GPU_M5_CACHE_Q8 && kv_dim % 32u)) return 0;
+    if (!m5_gpu::has_bytes(kv_k, kv_bytes) || !m5_gpu::has_bytes(kv_v, kv_bytes) ||
         !m5_gpu::has_bytes(k_in, (uint64_t)n_tokens * kv_dim * sizeof(float)) ||
         !m5_gpu::has_bytes(v_in, (uint64_t)n_tokens * kv_dim * sizeof(float))) return 0;
     const dim3 grid((kv_dim + 255u) / 256u, n_tokens);
-    if (kv_type == DS4_GPU_M5_CACHE_F16)
+    if (kv_type == DS4_GPU_M5_CACHE_Q8)
+        m5_gpu::kv_store_q8_kernel<<<grid, 256, 0, cuda_decode_stream()>>>(
+            (m5_gpu::q8_group *)kv_k->ptr, (m5_gpu::q8_group *)kv_v->ptr,
+            (const float *)k_in->ptr, (const float *)v_in->ptr,
+            n_tokens, kv_dim, pos0, m5_gpu::g_m5_d_pos0);
+    else if (kv_type == DS4_GPU_M5_CACHE_F16)
         m5_gpu::kv_store_kernel<<<grid, 256, 0, cuda_decode_stream()>>>(
             (__half *)kv_k->ptr, (__half *)kv_v->ptr, (const float *)k_in->ptr, (const float *)v_in->ptr,
             n_tokens, kv_dim, pos0, m5_gpu::g_m5_d_pos0);
@@ -1972,7 +2027,7 @@ extern "C" int ds4_gpu_m5_dsa_select_tensor(
         const ds4_gpu_tensor *qi, const ds4_gpu_tensor *wi, const ds4_gpu_tensor *idx_k,
         uint32_t n_tokens, uint32_t pos0, uint32_t idx_heads, uint32_t idx_head_dim, uint32_t top_k,
         uint32_t idx_type) {
-    const uint64_t es = m5_gpu::cache_elem(idx_type);
+    const uint64_t es = m5_gpu::cache_bytes(1, idx_type);
     if (!n_tokens || !idx_heads || !idx_head_dim || !top_k || !es) return 0;
     const uint32_t max_seq = pos0 + n_tokens;
     const uint32_t stride = (uint32_t)(scores->bytes / (sizeof(float) * (uint64_t)n_tokens));
@@ -2032,9 +2087,9 @@ extern "C" int ds4_gpu_m5_attn_nope_mqa_tensor(
         const ds4_gpu_tensor *kv_k, const ds4_gpu_tensor *kv_v, const ds4_gpu_tensor *sel,
         uint32_t n_tokens, uint32_t pos0, uint32_t n_heads, uint32_t n_kv_heads,
         uint32_t head_dim, uint32_t dsa_top_k, uint32_t kv_type) {
-    const uint64_t es = m5_gpu::cache_elem(kv_type);
-    if (!n_tokens || !n_heads || !n_kv_heads || !head_dim || head_dim > 256u || !es) return 0;
-    const uint64_t kv_bytes = (uint64_t)(pos0 + n_tokens) * n_kv_heads * head_dim * es;
+    const uint64_t kv_bytes = m5_gpu::cache_bytes((uint64_t)(pos0 + n_tokens) * n_kv_heads * head_dim, kv_type);
+    if (!n_tokens || !n_heads || !n_kv_heads || !head_dim || head_dim > 256u || !kv_bytes ||
+        (kv_type == DS4_GPU_M5_CACHE_Q8 && head_dim % 32u)) return 0;
     if (!m5_gpu::has_bytes(out, (uint64_t)n_tokens * n_heads * head_dim * sizeof(float)) ||
         !m5_gpu::has_bytes(q, (uint64_t)n_tokens * n_heads * head_dim * sizeof(float)) ||
         !m5_gpu::has_bytes(kv_k, kv_bytes) || !m5_gpu::has_bytes(kv_v, kv_bytes)) return 0;
@@ -2047,7 +2102,10 @@ extern "C" int ds4_gpu_m5_attn_nope_mqa_tensor(
         (float *)(split ? scratch : out)->ptr, (const float *)q->ptr, (const C *)kv_k->ptr, (const C *)kv_v->ptr, \
         sel ? (const int32_t *)sel->ptr : NULL, \
         n_tokens, pos0, m5_gpu::g_m5_d_pos0, n_heads, n_kv_heads, head_dim, dsa_top_k)
-    if (kv_type == DS4_GPU_M5_CACHE_F16) {
+    if (kv_type == DS4_GPU_M5_CACHE_Q8) {
+        if (paired) M5_ATTN(2, m5_gpu::q8_group);
+        else M5_ATTN(1, m5_gpu::q8_group);
+    } else if (kv_type == DS4_GPU_M5_CACHE_F16) {
         if (paired) M5_ATTN(2, __half);
         else M5_ATTN(1, __half);
     } else {

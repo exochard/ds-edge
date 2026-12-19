@@ -658,6 +658,16 @@ tests/test_cuda_m5_moe: tests/test_cuda_m5_moe.o ds4_cuda.o ds4_image.o $(CUDA_A
 test-cuda-m5-moe: tests/test_cuda_m5_moe
 	./tests/test_cuda_m5_moe
 
+tests/test_cuda_m5_kv.o: tests/test_cuda_m5_kv.cu ds4_gpu.h
+	$(NVCC) $(NVCCFLAGS) -std=c++17 -I. -c -o $@ $<
+
+tests/test_cuda_m5_kv: tests/test_cuda_m5_kv.o ds4_cuda.o ds4_image.o $(CUDA_AUX_OBJS)
+	$(DS4_LINK) -o $@ $^ $(DS4_LINK_LIBS)
+
+.PHONY: test-cuda-m5-kv
+test-cuda-m5-kv: tests/test_cuda_m5_kv
+	./tests/test_cuda_m5_kv
+
 tests/test_cuda_f16_chunks.o: tests/test_cuda_f16_chunks.cu ds4_gpu.h
 	$(NVCC) $(NVCCFLAGS) -std=c++17 -I. -c -o $@ $<
 
@@ -1681,7 +1691,7 @@ clean:
 	rm -f tests/test_cuda_q8_pair
 	rm -f tests/test_cuda_reductions
 	rm -f tests/test_cuda_indexer
-	rm -f tests/test_cuda_m5_dsa tests/test_cuda_m5_moe
+	rm -f tests/test_cuda_m5_dsa tests/test_cuda_m5_moe tests/test_cuda_m5_kv
 	rm -f tests/test_cuda_f16_chunks
 	rm -f tests/test_cuda_indexed_one
 	rm -f tests/test_cuda_hc_norm
