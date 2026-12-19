@@ -69199,10 +69199,12 @@ static DS4_MAYBE_UNUSED int payload_write_tensor_span_f16_as_f32(FILE *fp, const
     return 0;
 }
 
-static DS4_MAYBE_UNUSED int payload_read_tensor_span_f32_as_f16(FILE *fp, ds4_gpu_tensor *tensor,
+/* With `saturate`, a finite value past the half range becomes +-65504, as
+ * the Mistral 5 CUDA cache writer stores it; infinities and NaN pass. */
+static DS4_MAYBE_UNUSED int payload_read_tensor_span_f32_to_f16(FILE *fp, ds4_gpu_tensor *tensor,
                                                                 uint64_t offset_f16, uint64_t count,
                                                                 uint8_t *buf, size_t cap, uint64_t *remaining,
-                                                                char *err, size_t errlen) {
+                                                                bool saturate, char *err, size_t errlen) {
     if (!tensor ||
         count > (UINT64_MAX / sizeof(uint16_t)) ||
         count > (UINT64_MAX / sizeof(float)) ||
@@ -69228,7 +69230,11 @@ static DS4_MAYBE_UNUSED int payload_read_tensor_span_f32_as_f16(FILE *fp, ds4_gp
             ? cap_elems
             : (size_t)(count - done);
         if (payload_read_bytes(fp, f, (uint64_t)n * sizeof(float), remaining, err, errlen) != 0) return 1;
-        for (size_t i = 0; i < n; i++) h[i] = f32_to_f16(f[i]);
+        for (size_t i = 0; i < n; i++) {
+            float v = f[i];
+            if (saturate && isfinite(v)) v = v > 65504.0f ? 65504.0f : (v < -65504.0f ? -65504.0f : v);
+            h[i] = f32_to_f16(v);
+        }
         if (ds4_gpu_tensor_write(tensor, offset_f16 + done * sizeof(uint16_t),
                                  h, n * sizeof(uint16_t)) == 0) {
             payload_set_err(err, errlen, "failed to restore Metal F16 session tensor");
@@ -69237,6 +69243,14 @@ static DS4_MAYBE_UNUSED int payload_read_tensor_span_f32_as_f16(FILE *fp, ds4_gp
         done += n;
     }
     return 0;
+}
+
+static DS4_MAYBE_UNUSED int payload_read_tensor_span_f32_as_f16(FILE *fp, ds4_gpu_tensor *tensor,
+                                                                uint64_t offset_f16, uint64_t count,
+                                                                uint8_t *buf, size_t cap, uint64_t *remaining,
+                                                                char *err, size_t errlen) {
+    return payload_read_tensor_span_f32_to_f16(fp, tensor, offset_f16, count, buf, cap, remaining,
+                                               false, err, errlen);
 }
 
 static DS4_MAYBE_UNUSED int payload_read_tensor_span_f16_as_f32(FILE *fp, ds4_gpu_tensor *tensor,
@@ -71189,8 +71203,8 @@ static int m5_payload_read_cache(FILE *fp, ds4_gpu_tensor *t, uint64_t count,
         return payload_read_tensor_span(fp, t, 0, count * m5_cache_elem_bytes(type),
                                         buf, DS4_SESSION_IO_CHUNK, remaining, err, errlen);
     if (file_type == DS4_GPU_M5_CACHE_F32)
-        return payload_read_tensor_span_f32_as_f16(fp, t, 0, count, buf, DS4_SESSION_IO_CHUNK,
-                                                   remaining, err, errlen);
+        return payload_read_tensor_span_f32_to_f16(fp, t, 0, count, buf, DS4_SESSION_IO_CHUNK,
+                                                   remaining, true, err, errlen);
     return payload_read_tensor_span_f16_as_f32(fp, t, 0, count, buf, DS4_SESSION_IO_CHUNK,
                                                remaining, err, errlen);
 }
