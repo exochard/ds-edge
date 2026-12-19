@@ -525,7 +525,28 @@ at 10.5 tokens/s at a depth of 64K, 8.9 at 128K, 9.8 at 256K and 8.5 at
 A session snapshot keeps the caches in the format they are stored in,
 so an FP16 checkpoint takes half the disk. A session that stores them
 the other way, or the CPU reference, converts them while restoring.
-FP16 to FP32 is exact, and FP32 to FP16 rounds each value once.
+FP16 to FP32 is exact, and FP32 to FP16 rounds each value once, with
+values past the half range clamped to 65504 as the cache writer does.
+
+### DSA selection at depth
+
+Before each attention layer reads its 2048 keys, the indexer scores
+every cached key and keeps the top 2048. At decode this scan grows with
+the context: at 344K it reads 88 MB of FP16 index keys per layer. On
+CUDA a decode row reads each key once with vector loads, and rows of
+6144 keys or more pick the top 2048 with a radix select spread over
+2048-key chunks instead of one thread block. The scores and the
+selected positions, ties included, are exactly those of the earlier
+kernels, which `DS4_M5_DSA_REFERENCE=1` brings back for comparison and
+`tests/test_cuda_m5_dsa` checks against.
+
+Per decode token, across the eight layers of a populated 350K session:
+
+| Depth | Selection before | Selection after | Decode before | Decode after |
+| ---: | ---: | ---: | ---: | ---: |
+| 32K | 2.6 ms | 0.4 ms | 10.3 t/s | 10.4 t/s |
+| 128K | 10.0 ms | 1.2 ms | 8.3 t/s | 9.0 t/s |
+| 344K | 27.1 ms | 2.9 ms | 9.1 t/s | 11.1 t/s |
 
 ### Agent sessions
 
