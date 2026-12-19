@@ -784,6 +784,127 @@ def test_metal_vs_cpu_parity(tmp: str) -> None:
         print(f"[PASS] live_generation_parity ({label}): CPU == {gpu_name} ({len(p_gpu.stdout.strip())} bytes)")
 
 
+def test_f16_cache_parity(tmp: str) -> None:
+    """CUDA can store attention K/V and DSA index keys as FP16. Check the
+    production head shapes against FP32, the prefill kernels against the
+    decode kernels, captured decode against streamed decode, and exact
+    snapshot restores of the typed payload."""
+    if detect_gpu_flag() != "--cuda":
+        print("[SKIP] f16_cache_parity (CUDA only)")
+        return
+    lock_env = {"DS4_LOCK_FILE": os.path.join(tmp, "ds4.lock"), "NVIDIA_TF32_OVERRIDE": "0"}
+    ids = [1] + [65 + i % 23 for i in range(195)]
+    V = 1024
+    def storage(kv, idx):
+        return {"DS4_M5_KV_TYPE": kv, "DS4_M5_INDEX_TYPE": idx}
+    full, half = storage("f32", "f32"), storage("f16", "f16")
+    arms = {"f32": full, "kv": storage("f16", "f32"), "idx": storage("f32", "f16"), "f16": half}
+    # Four index heads with an exact small top-k, eight with the radix
+    # select, and Mini's 64-wide heads on the generic kernels.
+    for label, quant, bias in (("m5_f32_q2k_exps", "q2_k", "score"), ("m5_f32_iq2_exps", "iq2_xxs", "logit"),
+                               ("m5_metal_f32_logit_dsa", None, "logit")):
+        gguf = os.path.join(tmp, label + ".gguf")
+        if not os.path.exists(gguf):
+            run([sys.executable, CONVERTER, "--synthetic-mini", "--out", gguf, "--quant", "f32",
+                 *(["--expert-quant", quant] if quant else []), "--bias-space", bias, "--with-dsa"])
+
+        def rows(arm, chunk):
+            out = os.path.join(tmp, "f16-rows.bin")
+            run([DS4_BIN, "--cuda", "-m", gguf, "--first-token-test", "-p", "Hi", "--quality"],
+                env={**lock_env, **arms[arm], "DS4_M5_FT_TOKENS": ",".join(map(str, ids)),
+                     "DS4_M5_FT_OUT": out, "DS4_M5_FT_CHUNK": str(chunk)})
+            got = load_f32(out)
+            assert len(got) == V * len(ids), (label, arm, len(got))
+            return got
+
+        def compare(a, b):
+            top = sum(max(range(V), key=lambda i: a[t * V + i]) == max(range(V), key=lambda i: b[t * V + i])
+                      for t in range(len(ids)))
+            return max(abs(x - y) for x, y in zip(a, b)), top
+
+        # On these fixtures FP16 moved logits by at most 3.4e-3, and the
+        # prefill and decode kernels differed by at most 4.5e-4. Rounded
+        # K/V always move the logits; rounded index keys only do when a
+        # selection changes.
+        ref = rows("f32", 97)
+        report = []
+        for arm in ("kv", "idx", "f16"):
+            mad, top = compare(ref, rows(arm, 97))
+            assert mad <= 1e-2 and top == len(ids), (label, arm, mad, top)
+            assert mad > 0 or arm == "idx", (label, arm, "FP16 setting had no effect")
+            report.append(f"{arm} {mad:.1e}")
+        mad, top = compare(rows("f16", 97), rows("f16", 1))
+        assert mad <= 2e-3 and top == len(ids), (label, "chunks", mad, top)
+        print(f"[PASS] f16_cache_parity {label}: max error vs f32 {', '.join(report)}; "
+              f"prefill vs decode {mad:.1e}, argmax {top}/{len(ids)}")
+
+    # Captured decode graphs run only for resident one-token steps.
+    gen = [DS4_BIN, "--cuda", "-m", os.path.join(tmp, "m5_f32_iq2_exps.gguf"), "-p", "Hello world", "--nothink", "-n", "12", "--temp", "0", "--ctx", "256"]
+    resident = run(gen, env={**lock_env, **half}, binary=True)
+    streamed = run(gen + ["--ssd-streaming", "--ssd-streaming-cache-experts", "19"], env={**lock_env, **half}, binary=True)
+    assert resident.stdout == streamed.stdout, (resident.stdout, streamed.stdout)
+
+    # In-memory snapshots carry the FP16 rows. The restored session adds
+    # whole frontiers as one batch, so pick frontiers where that matches
+    # the replay's batches on the production shapes too. As in the FP32
+    # bench test, cuBLAS keeps TF32: forcing FP32 GEMMs makes the last
+    # frontier depend on its batch split in either storage.
+    prompt = os.path.join(tmp, "f16_bench_prompt.txt")
+    with open(prompt, "w") as fp:
+        fp.write("The quick brown fox jumps over the lazy dog. " * 40)
+    mini = os.path.join(tmp, "m5_metal_f32_logit_dsa.gguf")
+    if not os.path.exists(mini):
+        run([sys.executable, CONVERTER, "--synthetic-mini", "--out", mini, "--quant", "f32",
+             "--bias-space", "logit", "--with-dsa"])
+
+    def bench_hashes(model, frontiers, env):
+        start, end, step = frontiers
+        p = run([DS4_BENCH_BIN, "--cuda", "-m", model, "--prompt-file", prompt,
+                 "--ctx-start", str(start), "--ctx-max", str(end), "--step-incr", str(step),
+                 "--gen-tokens", "6", "--teacher-forced-decode"],
+                env={"DS4_LOCK_FILE": lock_env["DS4_LOCK_FILE"], "DS4_BENCH_DECODE_LOGITS_HASH": "1", **env})
+        return re.findall(r"decode-hash frontier=\d+ step=\d+ [0-9a-f]+", p.stderr)
+
+    iq2 = os.path.join(tmp, "m5_f32_iq2_exps.gguf")
+    for model, frontiers in ((iq2, (64, 112, 48)), (mini, (16, 48, 16))):
+        restored = bench_hashes(model, frontiers, half)
+        replayed = bench_hashes(model, frontiers, {**half, "DS4_BENCH_DISABLE_SNAPSHOT": "1"})
+        rows_expected = 6 * ((frontiers[1] - frontiers[0]) // frontiers[2] + 1)
+        assert len(restored) == rows_expected, restored
+        assert restored == replayed, f"{model}: FP16 snapshot restore differs from prefix replay"
+        assert restored != bench_hashes(model, frontiers, full), f"{model}: FP16 setting had no effect"
+
+    # Both rows of an MTP verification read the typed caches, across 256
+    # keys and the switch to 265 selected keys.
+    mtp_gguf = os.path.join(tmp, "m5_moe_mtp_iq2.gguf")
+    if not os.path.exists(mtp_gguf):
+        run([sys.executable, CONVERTER, "--synthetic-mini", "--out", mtp_gguf, "--quant", "q8_0",
+             "--bias-space", "logit", "--with-dsa", "--with-moe-mtp", "--expert-quant", "iq2_xxs"])
+    args = [DS4_BIN, "--cuda", "-m", mtp_gguf, "--raw", "-p", "a" * 253, "--ctx", "512", "--temp", "0", "-n", "32"]
+    mtp_env = {**lock_env, **half, "DS4_MTP_SPEC_ENABLE": "1"}
+    plain = run(args, env=mtp_env, binary=True)
+    mtp = run([*args, "--mtp-timing"], env=mtp_env, binary=True)
+    assert plain.stdout == mtp.stdout, "FP16 MTP verification differs from plain decode"
+    assert b"Mistral 5 MTP stats: cycles=" in mtp.stderr
+
+    # A disk checkpoint keeps its storage across restarts. A session that
+    # stores its caches the other way, the CPU reference included,
+    # converts them while restoring.
+    srv_gguf = os.path.join(tmp, "m5_metal_f32_logit_dsa.gguf")
+    kv_dir = os.path.join(tmp, "kv_cache_f16")
+    os.makedirs(kv_dir, exist_ok=True)
+    _, h1, h2, _ = _server_two_turns(tmp, srv_gguf, kv_dir, "--cuda", [], half)
+    _, r1, r2, err = _server_two_turns(tmp, srv_gguf, kv_dir, "--cuda", [], half)
+    assert (h1, h2) == (r1, r2), ((h1, h2), (r1, r2))
+    assert "kv cache hit" in err and "load failed" not in err, err
+    for backend in ("--cuda", "--cpu"):
+        _, c1, c2, err = _server_two_turns(tmp, srv_gguf, kv_dir, backend, [], full)
+        assert c1 and c2, (backend, c1, c2)
+        assert "kv cache hit" in err and "load failed" not in err, (backend, err)
+    print("[PASS] f16_cache_parity: resident == streamed generation, snapshots == replay, MTP == plain, "
+          "disk checkpoint restored exactly by f16 and converted by f32 CUDA and CPU")
+
+
 def test_metal_ssd_streaming_parity(tmp: str) -> None:
     """Verify GPU SSD expert streaming under aggressive LRU eviction (8 slots for 48 total experts)
     matches resident GPU bit-for-bit on F32+DSA and Q8_0+MXFP4, plus byte-identical generation."""
@@ -951,6 +1072,65 @@ def _http_json(url: str, body: dict | None = None) -> dict:
         return json.loads(resp.read().decode("utf-8", errors="replace"))
 
 
+def _server_two_turns(tmp: str, gguf: str, kv_dir: str, backend_flag: str, extra_flags: list[str],
+                      env_extra: dict[str, str] | None = None) -> tuple[dict, str, str, str]:
+    """Start ds4-server on a disk KV cache, send a two-turn chat, stop it.
+    Returns the model list, both replies and the server's stderr."""
+    port = _free_port()
+    cmd = [
+        DS4_SERVER_BIN, backend_flag, "-m", gguf,
+        "--host", "127.0.0.1", "--port", str(port),
+        "--ctx", "128", "--kv-disk-dir", kv_dir,
+        "--kv-cache-min-tokens", "1",
+        "--kv-cache-continued-interval-tokens", "1",
+        "--kv-cache-boundary-trim-tokens", "0",
+        "--kv-cache-boundary-align-tokens", "1",
+        *extra_flags,
+    ]
+    env = os.environ.copy()
+    env["DS4_LOCK_FILE"] = os.path.join(tmp, f"ds4_srv_{port}.lock")
+    env.update(env_extra or {})
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, text=True)
+    try:
+        base = f"http://127.0.0.1:{port}"
+        models = None
+        for _ in range(100):
+            if proc.poll() is not None:
+                raise RuntimeError(f"ds4-server exited early ({proc.returncode}):\n{proc.stderr.read()}")
+            try:
+                models = _http_json(f"{base}/v1/models")
+                break
+            except Exception:
+                time.sleep(0.1)
+        assert models is not None, "ds4-server did not become ready"
+        r1 = _http_json(f"{base}/v1/chat/completions", {
+            "model": "mistral-5-mini-chat",
+            "messages": [{"role": "user", "content": "Hello Mistral"}],
+            "max_tokens": 8,
+            "temperature": 0.0,
+        })
+        c1 = r1["choices"][0]["message"]["content"]
+        r2 = _http_json(f"{base}/v1/chat/completions", {
+            "model": "mistral-5-mini-chat",
+            "messages": [
+                {"role": "user", "content": "Hello Mistral"},
+                {"role": "assistant", "content": c1},
+                {"role": "user", "content": "Continue"},
+            ],
+            "max_tokens": 8,
+            "temperature": 0.0,
+        })
+        c2 = r2["choices"][0]["message"]["content"]
+    finally:
+        proc.terminate()
+        try:
+            _, err = proc.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            _, err = proc.communicate()
+    return models, c1, c2, err
+
+
 def test_server_and_snapshot_roundtrip(tmp: str) -> None:
     """Verify ds4-server /v1/models, /v1/chat/completions, and KV snapshot save/restore
     across server restarts for Mistral 5 Mini."""
@@ -967,61 +1147,7 @@ def test_server_and_snapshot_roundtrip(tmp: str) -> None:
     gpu_flag = detect_gpu_flag()
     backend_flag = gpu_flag if gpu_flag else "--cpu"
 
-    def run_server_once(extra_flags: list[str]) -> tuple[dict, str, str]:
-        port = _free_port()
-        cmd = [
-            DS4_SERVER_BIN, backend_flag, "-m", gguf,
-            "--host", "127.0.0.1", "--port", str(port),
-            "--ctx", "128", "--kv-disk-dir", kv_dir,
-            "--kv-cache-min-tokens", "1",
-            "--kv-cache-continued-interval-tokens", "1",
-            "--kv-cache-boundary-trim-tokens", "0",
-            "--kv-cache-boundary-align-tokens", "1",
-            *extra_flags,
-        ]
-        env = os.environ.copy()
-        env["DS4_LOCK_FILE"] = os.path.join(tmp, f"ds4_srv_{port}.lock")
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, text=True)
-        try:
-            base = f"http://127.0.0.1:{port}"
-            models = None
-            for _ in range(100):
-                if proc.poll() is not None:
-                    raise RuntimeError(f"ds4-server exited early ({proc.returncode}):\n{proc.stderr.read()}")
-                try:
-                    models = _http_json(f"{base}/v1/models")
-                    break
-                except Exception:
-                    time.sleep(0.1)
-            assert models is not None, "ds4-server did not become ready"
-            r1 = _http_json(f"{base}/v1/chat/completions", {
-                "model": "mistral-5-mini-chat",
-                "messages": [{"role": "user", "content": "Hello Mistral"}],
-                "max_tokens": 8,
-                "temperature": 0.0,
-            })
-            c1 = r1["choices"][0]["message"]["content"]
-            r2 = _http_json(f"{base}/v1/chat/completions", {
-                "model": "mistral-5-mini-chat",
-                "messages": [
-                    {"role": "user", "content": "Hello Mistral"},
-                    {"role": "assistant", "content": c1},
-                    {"role": "user", "content": "Continue"},
-                ],
-                "max_tokens": 8,
-                "temperature": 0.0,
-            })
-            c2 = r2["choices"][0]["message"]["content"]
-            return models, c1, c2
-        finally:
-            proc.terminate()
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait()
-
-    models, c1_a, c2_a = run_server_once([])
+    models, c1_a, c2_a, _ = _server_two_turns(tmp, gguf, kv_dir, backend_flag, [])
     ids = [m["id"] for m in models["data"]]
     assert "mistral-5-mini" in ids and "mistral-5-mini-chat" in ids and "mistral-5-mini-reasoner" in ids, f"unexpected models: {ids}"
     kv_files = [f for f in os.listdir(kv_dir) if f.endswith(".ds4kv") or f.endswith(".kv") or not f.startswith(".")]
@@ -1029,7 +1155,7 @@ def test_server_and_snapshot_roundtrip(tmp: str) -> None:
 
     # Restart server pointing at the same --kv-disk-dir (with --ssd-streaming when on GPU!)
     extra = ["--ssd-streaming", "--ssd-streaming-cache-experts", "8"] if gpu_flag else []
-    _, c1_b, c2_b = run_server_once(extra)
+    _, c1_b, c2_b, _ = _server_two_turns(tmp, gguf, kv_dir, backend_flag, extra)
     assert c1_a == c1_b and c2_a == c2_b, f"snapshot roundtrip mismatch: ({c1_a!r}, {c2_a!r}) != ({c1_b!r}, {c2_b!r})"
     print(f"[PASS] server_and_snapshot_roundtrip ({backend_flag}): models={ids}, snapshots={len(kv_files)}, exact_restore=True")
 
@@ -1394,6 +1520,7 @@ def main() -> None:
         test_server_and_snapshot_roundtrip(tmp)
         test_bench_snapshot_roundtrip(tmp)
         test_mtp_speculative_parity(tmp)
+        test_f16_cache_parity(tmp)
         test_vision_multimodal_parity(tmp)
         test_tensor_parallel_parity(tmp)
     print("ALL MISTRAL 5 PARITY TESTS PASSED!")

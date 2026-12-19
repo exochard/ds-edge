@@ -3,6 +3,12 @@
  * right after ds4_qwen4_cuda.cuh / rocm/ds4_rocm_qwen4.cuh so model
  * residency, streams, and multi-quant dot products are shared verbatim. */
 
+/* ds4_cuda.cu does not include ds4_gpu.h. These match its definitions. */
+#ifndef DS4_GPU_M5_CACHE_F32
+#define DS4_GPU_M5_CACHE_F32 0u
+#define DS4_GPU_M5_CACHE_F16 1u
+#endif
+
 namespace m5_gpu {
 
 #ifdef __HIP_PLATFORM_AMD__
@@ -33,6 +39,12 @@ static const char *weight_ptr(const void *map, uint64_t size, uint64_t off, uint
 
 static bool has_bytes(const ds4_gpu_tensor *t, uint64_t bytes) {
     return t && t->ptr && bytes <= t->bytes;
+}
+
+/* Bytes per element of a persistent cache type, 0 if unknown. */
+static uint64_t cache_elem(uint32_t type) {
+    return type == DS4_GPU_M5_CACHE_F32 ? sizeof(float) :
+           type == DS4_GPU_M5_CACHE_F16 ? sizeof(__half) : 0;
 }
 
 static const uint32_t *g_m5_d_pos0 = NULL;
@@ -200,8 +212,31 @@ __global__ void rmsnorm_kernel(float *out, const float *x, const float *w,
     }
 }
 
+/* Persistent K, V and index keys are stored as float or half. Every
+ * product and sum stays in float. */
+__device__ __forceinline__ float cache_load(const float *p) { return *p; }
+__device__ __forceinline__ float cache_load(const __half *p) { return __half2float(*p); }
+__device__ __forceinline__ float4 cache_load4(const float *p, uint64_t i) {
+    return ((const float4 *)p)[i];
+}
+__device__ __forceinline__ float4 cache_load4(const __half *p, uint64_t i) {
+    const uint2 u = ((const uint2 *)p)[i];
+    const float2 a = __half22float2(*(const __half2 *)&u.x);
+    const float2 b = __half22float2(*(const __half2 *)&u.y);
+    return make_float4(a.x, a.y, b.x, b.y);
+}
+__device__ __forceinline__ void cache_store(float *p, float v) { *p = v; }
+/* A finite value past the half range saturates instead of turning into
+ * an infinity that every later query would read. Infinities and NaN
+ * pass through, as they would in float. */
+__device__ __forceinline__ void cache_store(__half *p, float v) {
+    const float c = v > 65504.0f ? 65504.0f : (v < -65504.0f ? -65504.0f : v);
+    *p = __float2half_rn(isinf(v) ? v : c);
+}
+
 /* 5. LayerNorm with bias */
-__global__ void layernorm_kernel(float *out, const float *x,
+template<typename O>
+__global__ void layernorm_kernel(O *out, const float *x,
         const float *g, const float *b,
         uint32_t T, uint32_t D, uint32_t dst_row_offset, const uint32_t *d_row_off, float eps) {
     const uint32_t t = blockIdx.x;
@@ -209,7 +244,7 @@ __global__ void layernorm_kernel(float *out, const float *x,
     const uint32_t row_off = d_row_off ? *d_row_off : dst_row_offset;
     __shared__ float sh_sum[8];
     const float *xt = x + (uint64_t)t * D;
-    float *yt = out + (uint64_t)(row_off + t) * D;
+    O *yt = out + (uint64_t)(row_off + t) * D;
     float s1 = 0.0f;
     for (uint32_t d = threadIdx.x; d < D; d += blockDim.x) s1 += xt[d];
     const float mean = block_sum(s1, sh_sum) / (float)D;
@@ -220,7 +255,7 @@ __global__ void layernorm_kernel(float *out, const float *x,
     }
     const float inv = rsqrtf(block_sum(s2, sh_sum) / (float)D + eps);
     for (uint32_t d = threadIdx.x; d < D; d += blockDim.x) {
-        yt[d] = (xt[d] - mean) * inv * g[d] + b[d];
+        cache_store(yt + d, (xt[d] - mean) * inv * g[d] + b[d]);
     }
 }
 
@@ -464,7 +499,8 @@ __global__ void gdp_gated_rms_kernel(float *out, const float *o, const float *ga
 }
 
 /* 10. KV cache store */
-__global__ void kv_store_kernel(float *kv_k, float *kv_v,
+template<typename C>
+__global__ void kv_store_kernel(C *kv_k, C *kv_v,
         const float *k_in, const float *v_in,
         uint32_t T, uint32_t kv_dim, uint32_t pos0_arg, const uint32_t *d_pos0) {
     const uint32_t d = blockIdx.x * blockDim.x + threadIdx.x;
@@ -473,16 +509,16 @@ __global__ void kv_store_kernel(float *kv_k, float *kv_v,
     const uint32_t pos0 = d_pos0 ? *d_pos0 : pos0_arg;
     const uint64_t dst = (uint64_t)(pos0 + t) * kv_dim + d;
     const uint64_t src = (uint64_t)t * kv_dim + d;
-    kv_k[dst] = k_in[src];
-    kv_v[dst] = v_in[src];
+    cache_store(kv_k + dst, k_in[src]);
+    cache_store(kv_v + dst, v_in[src]);
 }
 
 /* Transpose 32 index keys in shared memory. Each warp reuses
  * them across R queries and all heads. Vectorize the query loads but
  * retain the original accumulation order for all 128 components. */
-template<int NH, int R>
+template<int NH, int R, typename C>
 __global__ void dsa_scores_prefill(float *scores, const float *qi, const float *wi,
-        const float *keys, uint32_t T, uint32_t pos0, uint32_t top_k, uint32_t stride) {
+        const C *keys, uint32_t T, uint32_t pos0, uint32_t top_k, uint32_t stride) {
     const uint32_t first = blockIdx.x * 32u;
     const uint32_t end = pos0 + min(T, blockIdx.y * (8*R) + 8*R);
     if (end <= top_k || first >= end) return;
@@ -491,7 +527,7 @@ __global__ void dsa_scores_prefill(float *scores, const float *qi, const float *
 #pragma unroll
     for (uint32_t r = warp; r < 32; r += 8) {
         if (first + r < end) {
-            const float4 v = ((const float4 *)keys)[(first + r) * 32u + lane];
+            const float4 v = cache_load4(keys, (uint64_t)(first + r) * 32u + lane);
             key[r][4*lane] = v.x; key[r][4*lane+1] = v.y;
             key[r][4*lane+2] = v.z; key[r][4*lane+3] = v.w;
         }
@@ -532,8 +568,9 @@ __global__ void dsa_scores_prefill(float *scores, const float *qi, const float *
 }
 
 /* 11a. DSA indexer score pass (stride-looped for static CUDA Graph launch grid) */
+template<typename C>
 __global__ void dsa_scores_kernel(float *scores, const float *qi, const float *wi,
-        const float *idx_k, uint32_t T, uint32_t pos0_arg, const uint32_t *d_pos0,
+        const C *idx_k, uint32_t T, uint32_t pos0_arg, const uint32_t *d_pos0,
         uint32_t IH, uint32_t ID, uint32_t top_k, uint32_t stride) {
     const uint32_t t = blockIdx.y;
     if (t >= T) return;
@@ -544,12 +581,12 @@ __global__ void dsa_scores_kernel(float *scores, const float *qi, const float *w
     const float *wt = wi + (uint64_t)t * IH;
     const uint32_t step = gridDim.x * blockDim.x;
     for (uint32_t j = blockIdx.x * blockDim.x + threadIdx.x; j < seq_len; j += step) {
-        const float *kj = idx_k + (uint64_t)j * ID;
+        const C *kj = idx_k + (uint64_t)j * ID;
         float s = 0.0f;
         for (uint32_t ih = 0; ih < IH; ih++) {
             const float *qh = qt + (uint64_t)ih * ID;
             float dotp = 0.0f;
-            for (uint32_t d = 0; d < ID; d++) dotp += qh[d] * kj[d];
+            for (uint32_t d = 0; d < ID; d++) dotp += qh[d] * cache_load(kj + d);
             if (dotp > 0.0f) s += wt[ih] * dotp;
         }
         scores[(uint64_t)t * stride + j] = s;
@@ -687,9 +724,9 @@ __global__ void dsa_topk_kernel(int32_t *sel, float *scores,
 }
 
 /* 12. Online-softmax NoPE MQA (dense or DSA sparse) */
-template<int H>
+template<int H, typename C>
 __global__ void attn_nope_mqa_kernel(float *out, const float *q,
-        const float *kv_k, const float *kv_v, const int32_t *sel,
+        const C *kv_k, const C *kv_v, const int32_t *sel,
         uint32_t T, uint32_t pos0_arg, const uint32_t *d_pos0,
         uint32_t n_heads, uint32_t n_kv_heads,
         uint32_t head_dim, uint32_t dsa_top_k) {
@@ -732,7 +769,7 @@ __global__ void attn_nope_mqa_kernel(float *out, const float *q,
             float dotp[H] = {};
 #pragma unroll
             for (int i = 0; i < 8; i++) {
-                const float key = kv_k[base + 32*i];
+                const float key = cache_load(kv_k + base + 32*i);
 #pragma unroll
                 for (int u = 0; u < H; u++) dotp[u] += query[u][i] * key;
             }
@@ -742,7 +779,7 @@ __global__ void attn_nope_mqa_kernel(float *out, const float *q,
                 const float next = fmaxf(peak[u], score);
                 const float a = expf(peak[u] - next), b = expf(score - next);
 #pragma unroll
-                for (int i = 0; i < 8; i++) accum[u][i] = accum[u][i] * a + b * kv_v[base + 32*i];
+                for (int i = 0; i < 8; i++) accum[u][i] = accum[u][i] * a + b * cache_load(kv_v + base + 32*i);
                 den[u] = den[u] * a + b;
                 peak[u] = next;
             }
@@ -790,12 +827,12 @@ __global__ void attn_nope_mqa_kernel(float *out, const float *q,
         const int32_t pos = sparse ? sel_t[it] : (int32_t)it;
         if (pos < 0 || (uint32_t)pos >= seq_len) continue;
         const uint64_t kv_off = (uint64_t)pos * kv_dim + (uint64_t)kh * head_dim + d;
-        const float prod = qd * kv_k[kv_off];
+        const float prod = qd * cache_load(kv_k + kv_off);
         const float score = block_sum(prod, sh_sum) * scale;
         const float m_new = fmaxf(m_run, score);
         const float e_old = expf(m_run - m_new);
         const float e_new = expf(score - m_new);
-        acc = acc * e_old + e_new * kv_v[kv_off];
+        acc = acc * e_old + e_new * cache_load(kv_v + kv_off);
         l_run = l_run * e_old + e_new;
         m_run = m_new;
     }
@@ -1403,19 +1440,25 @@ extern "C" void ds4_gpu_m5_set_decode_pos_tensor(const ds4_gpu_tensor *d_pos0) {
 extern "C" int ds4_gpu_m5_layernorm_tensor(
         ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
         const void *model_map, uint64_t model_size, uint64_t g_offset, uint64_t b_offset,
-        uint32_t n_tokens, uint32_t dim, uint32_t dst_row_offset, float eps) {
-    if (!n_tokens || !dim) return 0;
+        uint32_t n_tokens, uint32_t dim, uint32_t dst_row_offset, float eps, uint32_t out_type) {
+    const uint64_t es = m5_gpu::cache_elem(out_type);
+    if (!n_tokens || !dim || !es) return 0;
     const bool use_dpos = (dst_row_offset == UINT32_MAX && m5_gpu::g_m5_d_pos0 != NULL);
-    const uint64_t min_out = use_dpos ? ((uint64_t)n_tokens * dim * sizeof(float))
-                                      : ((uint64_t)(dst_row_offset + n_tokens) * dim * sizeof(float));
+    const uint64_t min_out = use_dpos ? ((uint64_t)n_tokens * dim * es)
+                                      : ((uint64_t)(dst_row_offset + n_tokens) * dim * es);
     if (!m5_gpu::has_bytes(out, min_out) ||
         !m5_gpu::has_bytes(x, (uint64_t)n_tokens * dim * sizeof(float))) return 0;
     const float *gw = (const float *)m5_gpu::weight_ptr(model_map, model_size, g_offset, (uint64_t)dim * sizeof(float));
     const float *bw = (const float *)m5_gpu::weight_ptr(model_map, model_size, b_offset, (uint64_t)dim * sizeof(float));
     if (!gw || !bw) return 0;
-    m5_gpu::layernorm_kernel<<<n_tokens, 256, 0, cuda_decode_stream()>>>(
-        (float *)out->ptr, (const float *)x->ptr, gw, bw, n_tokens, dim,
-        use_dpos ? 0u : dst_row_offset, use_dpos ? m5_gpu::g_m5_d_pos0 : NULL, eps);
+    const uint32_t row = use_dpos ? 0u : dst_row_offset;
+    const uint32_t *d_row = use_dpos ? m5_gpu::g_m5_d_pos0 : NULL;
+    if (out_type == DS4_GPU_M5_CACHE_F16)
+        m5_gpu::layernorm_kernel<<<n_tokens, 256, 0, cuda_decode_stream()>>>(
+            (__half *)out->ptr, (const float *)x->ptr, gw, bw, n_tokens, dim, row, d_row, eps);
+    else
+        m5_gpu::layernorm_kernel<<<n_tokens, 256, 0, cuda_decode_stream()>>>(
+            (float *)out->ptr, (const float *)x->ptr, gw, bw, n_tokens, dim, row, d_row, eps);
     return m5_gpu::ok_launch("Mistral 5 layernorm");
 }
 
@@ -1508,39 +1551,38 @@ extern "C" int ds4_gpu_m5_gdp_gated_rms_tensor(
 extern "C" int ds4_gpu_m5_kv_store_tensor(
         ds4_gpu_tensor *kv_k, ds4_gpu_tensor *kv_v,
         const ds4_gpu_tensor *k_in, const ds4_gpu_tensor *v_in,
-        uint32_t n_tokens, uint32_t kv_dim, uint32_t pos0) {
-    if (!n_tokens || !kv_dim) return 0;
-    if (!m5_gpu::has_bytes(kv_k, (uint64_t)(pos0 + n_tokens) * kv_dim * sizeof(float)) ||
-        !m5_gpu::has_bytes(kv_v, (uint64_t)(pos0 + n_tokens) * kv_dim * sizeof(float)) ||
+        uint32_t n_tokens, uint32_t kv_dim, uint32_t pos0, uint32_t kv_type) {
+    const uint64_t es = m5_gpu::cache_elem(kv_type);
+    if (!n_tokens || !kv_dim || !es) return 0;
+    if (!m5_gpu::has_bytes(kv_k, (uint64_t)(pos0 + n_tokens) * kv_dim * es) ||
+        !m5_gpu::has_bytes(kv_v, (uint64_t)(pos0 + n_tokens) * kv_dim * es) ||
         !m5_gpu::has_bytes(k_in, (uint64_t)n_tokens * kv_dim * sizeof(float)) ||
         !m5_gpu::has_bytes(v_in, (uint64_t)n_tokens * kv_dim * sizeof(float))) return 0;
     const dim3 grid((kv_dim + 255u) / 256u, n_tokens);
-    m5_gpu::kv_store_kernel<<<grid, 256, 0, cuda_decode_stream()>>>(
-        (float *)kv_k->ptr, (float *)kv_v->ptr, (const float *)k_in->ptr, (const float *)v_in->ptr,
-        n_tokens, kv_dim, pos0, m5_gpu::g_m5_d_pos0);
+    if (kv_type == DS4_GPU_M5_CACHE_F16)
+        m5_gpu::kv_store_kernel<<<grid, 256, 0, cuda_decode_stream()>>>(
+            (__half *)kv_k->ptr, (__half *)kv_v->ptr, (const float *)k_in->ptr, (const float *)v_in->ptr,
+            n_tokens, kv_dim, pos0, m5_gpu::g_m5_d_pos0);
+    else
+        m5_gpu::kv_store_kernel<<<grid, 256, 0, cuda_decode_stream()>>>(
+            (float *)kv_k->ptr, (float *)kv_v->ptr, (const float *)k_in->ptr, (const float *)v_in->ptr,
+            n_tokens, kv_dim, pos0, m5_gpu::g_m5_d_pos0);
     return m5_gpu::ok_launch("Mistral 5 kv_store");
 }
 
-extern "C" int ds4_gpu_m5_dsa_select_tensor(
-        ds4_gpu_tensor *sel, ds4_gpu_tensor *scores,
-        const ds4_gpu_tensor *qi, const ds4_gpu_tensor *wi, const ds4_gpu_tensor *idx_k,
-        uint32_t n_tokens, uint32_t pos0, uint32_t idx_heads, uint32_t idx_head_dim, uint32_t top_k) {
-    if (!n_tokens || !idx_heads || !idx_head_dim || !top_k) return 0;
+namespace m5_gpu {
+
+template<typename C>
+static void dsa_score_keys(float *scores, const float *qi, const float *wi, const C *keys,
+        uint32_t n_tokens, uint32_t pos0, uint32_t heads, uint32_t dim,
+        uint32_t top_k, uint32_t stride) {
     const uint32_t max_seq = pos0 + n_tokens;
-    const uint32_t stride = (uint32_t)(scores->bytes / (sizeof(float) * (uint64_t)n_tokens));
-    if (stride < max_seq) return 0;
-    if (!m5_gpu::has_bytes(sel, (uint64_t)n_tokens * top_k * sizeof(int32_t)) ||
-        !m5_gpu::has_bytes(qi, (uint64_t)n_tokens * idx_heads * idx_head_dim * sizeof(float)) ||
-        !m5_gpu::has_bytes(wi, (uint64_t)n_tokens * idx_heads * sizeof(float)) ||
-        !m5_gpu::has_bytes(idx_k, (uint64_t)max_seq * idx_head_dim * sizeof(float))) return 0;
-    if (!m5_gpu::g_m5_d_pos0 && max_seq <= top_k) return 1;
-    if (!m5_gpu::g_m5_d_pos0 && n_tokens >= 8 && idx_head_dim == 128 && (idx_heads == 4 || idx_heads == 8)) {
+    if (!g_m5_d_pos0 && n_tokens >= 8 && dim == 128 && (heads == 4 || heads == 8)) {
         const uint32_t cols = (max_seq + 31u) / 32u;
-        if (idx_heads == 4) {
+        if (heads == 4) {
             const dim3 tiles(cols, (n_tokens + 31u) / 32u);
-            m5_gpu::dsa_scores_prefill<4, 4><<<tiles, 256, 0, cuda_decode_stream()>>>(
-                (float *)scores->ptr, (const float *)qi->ptr, (const float *)wi->ptr,
-                (const float *)idx_k->ptr, n_tokens, pos0, top_k, stride);
+            dsa_scores_prefill<4, 4><<<tiles, 256, 0, cuda_decode_stream()>>>(
+                scores, qi, wi, keys, n_tokens, pos0, top_k, stride);
         } else {
             /* On CUDA the eight-head product uses fewer registers and
              * runs faster with just one query per warp. */
@@ -1550,21 +1592,46 @@ extern "C" int ds4_gpu_m5_dsa_select_tensor(
             constexpr unsigned R = 1;
 #endif
             const dim3 tiles(cols, (n_tokens + 8*R - 1) / (8*R));
-            m5_gpu::dsa_scores_prefill<8, R><<<tiles, 256, 0, cuda_decode_stream()>>>(
-                (float *)scores->ptr, (const float *)qi->ptr, (const float *)wi->ptr,
-                (const float *)idx_k->ptr, n_tokens, pos0, top_k, stride);
+            dsa_scores_prefill<8, R><<<tiles, 256, 0, cuda_decode_stream()>>>(
+                scores, qi, wi, keys, n_tokens, pos0, top_k, stride);
         }
     } else {
-        const uint32_t span = m5_gpu::g_m5_d_pos0 ? stride : max_seq;
+        const uint32_t span = g_m5_d_pos0 ? stride : max_seq;
         const uint32_t bx = ((span + 255u) / 256u) < 64u ? ((span + 255u) / 256u) : 64u;
         const dim3 grid(bx ? bx : 1u, n_tokens);
-        m5_gpu::dsa_scores_kernel<<<grid, 256, 0, cuda_decode_stream()>>>(
-            (float *)scores->ptr, (const float *)qi->ptr, (const float *)wi->ptr, (const float *)idx_k->ptr,
-            n_tokens, pos0, m5_gpu::g_m5_d_pos0, idx_heads, idx_head_dim, top_k, stride);
+        dsa_scores_kernel<<<grid, 256, 0, cuda_decode_stream()>>>(
+            scores, qi, wi, keys, n_tokens, pos0, g_m5_d_pos0, heads, dim, top_k, stride);
     }
+}
+
+} /* namespace m5_gpu */
+
+extern "C" int ds4_gpu_m5_dsa_select_tensor(
+        ds4_gpu_tensor *sel, ds4_gpu_tensor *scores,
+        const ds4_gpu_tensor *qi, const ds4_gpu_tensor *wi, const ds4_gpu_tensor *idx_k,
+        uint32_t n_tokens, uint32_t pos0, uint32_t idx_heads, uint32_t idx_head_dim, uint32_t top_k,
+        uint32_t idx_type) {
+    const uint64_t es = m5_gpu::cache_elem(idx_type);
+    if (!n_tokens || !idx_heads || !idx_head_dim || !top_k || !es) return 0;
+    const uint32_t max_seq = pos0 + n_tokens;
+    const uint32_t stride = (uint32_t)(scores->bytes / (sizeof(float) * (uint64_t)n_tokens));
+    if (stride < max_seq) return 0;
+    if (!m5_gpu::has_bytes(sel, (uint64_t)n_tokens * top_k * sizeof(int32_t)) ||
+        !m5_gpu::has_bytes(qi, (uint64_t)n_tokens * idx_heads * idx_head_dim * sizeof(float)) ||
+        !m5_gpu::has_bytes(wi, (uint64_t)n_tokens * idx_heads * sizeof(float)) ||
+        !m5_gpu::has_bytes(idx_k, (uint64_t)max_seq * idx_head_dim * es)) return 0;
+    if (!m5_gpu::g_m5_d_pos0 && max_seq <= top_k) return 1;
+    float *sc = (float *)scores->ptr;
+    const float *q = (const float *)qi->ptr, *w = (const float *)wi->ptr;
+    if (idx_type == DS4_GPU_M5_CACHE_F16)
+        m5_gpu::dsa_score_keys(sc, q, w, (const __half *)idx_k->ptr,
+                               n_tokens, pos0, idx_heads, idx_head_dim, top_k, stride);
+    else
+        m5_gpu::dsa_score_keys(sc, q, w, (const float *)idx_k->ptr,
+                               n_tokens, pos0, idx_heads, idx_head_dim, top_k, stride);
     if (!m5_gpu::ok_launch("Mistral 5 dsa_scores")) return 0;
     m5_gpu::dsa_topk_kernel<<<n_tokens, 256, 0, cuda_decode_stream()>>>(
-        (int32_t *)sel->ptr, (float *)scores->ptr, n_tokens, pos0, m5_gpu::g_m5_d_pos0, top_k, stride);
+        (int32_t *)sel->ptr, sc, n_tokens, pos0, m5_gpu::g_m5_d_pos0, top_k, stride);
     return m5_gpu::ok_launch("Mistral 5 dsa_topk");
 }
 
@@ -1572,21 +1639,29 @@ extern "C" int ds4_gpu_m5_attn_nope_mqa_tensor(
         ds4_gpu_tensor *out, ds4_gpu_tensor *scratch, const ds4_gpu_tensor *q,
         const ds4_gpu_tensor *kv_k, const ds4_gpu_tensor *kv_v, const ds4_gpu_tensor *sel,
         uint32_t n_tokens, uint32_t pos0, uint32_t n_heads, uint32_t n_kv_heads,
-        uint32_t head_dim, uint32_t dsa_top_k) {
-    if (!n_tokens || !n_heads || !n_kv_heads || !head_dim || head_dim > 256u) return 0;
+        uint32_t head_dim, uint32_t dsa_top_k, uint32_t kv_type) {
+    const uint64_t es = m5_gpu::cache_elem(kv_type);
+    if (!n_tokens || !n_heads || !n_kv_heads || !head_dim || head_dim > 256u || !es) return 0;
+    const uint64_t kv_bytes = (uint64_t)(pos0 + n_tokens) * n_kv_heads * head_dim * es;
     if (!m5_gpu::has_bytes(out, (uint64_t)n_tokens * n_heads * head_dim * sizeof(float)) ||
-        !m5_gpu::has_bytes(q, (uint64_t)n_tokens * n_heads * head_dim * sizeof(float))) return 0;
+        !m5_gpu::has_bytes(q, (uint64_t)n_tokens * n_heads * head_dim * sizeof(float)) ||
+        !m5_gpu::has_bytes(kv_k, kv_bytes) || !m5_gpu::has_bytes(kv_v, kv_bytes)) return 0;
     const bool paired = head_dim == 256 && n_kv_heads == 1 && n_heads % 2 == 0 && n_tokens >= 32;
     const unsigned parts = 8;
     const bool split = head_dim == 256 && n_tokens <= 2 &&
         m5_gpu::has_bytes(scratch, (uint64_t)n_tokens * n_heads * parts * 258 * sizeof(float));
     const dim3 grid(paired ? n_heads / 2 : n_heads, n_tokens, split ? parts : 1);
-#define M5_ATTN(H) m5_gpu::attn_nope_mqa_kernel<H><<<grid, head_dim, 0, cuda_decode_stream()>>>( \
-        (float *)(split ? scratch : out)->ptr, (const float *)q->ptr, (const float *)kv_k->ptr, (const float *)kv_v->ptr, \
+#define M5_ATTN(H, C) m5_gpu::attn_nope_mqa_kernel<H><<<grid, head_dim, 0, cuda_decode_stream()>>>( \
+        (float *)(split ? scratch : out)->ptr, (const float *)q->ptr, (const C *)kv_k->ptr, (const C *)kv_v->ptr, \
         sel ? (const int32_t *)sel->ptr : NULL, \
         n_tokens, pos0, m5_gpu::g_m5_d_pos0, n_heads, n_kv_heads, head_dim, dsa_top_k)
-    if (paired) M5_ATTN(2);
-    else M5_ATTN(1);
+    if (kv_type == DS4_GPU_M5_CACHE_F16) {
+        if (paired) M5_ATTN(2, __half);
+        else M5_ATTN(1, __half);
+    } else {
+        if (paired) M5_ATTN(2, float);
+        else M5_ATTN(1, float);
+    }
 #undef M5_ATTN
     if (split) {
         if (!m5_gpu::ok_launch("Mistral 5 attn partitions")) return 0;

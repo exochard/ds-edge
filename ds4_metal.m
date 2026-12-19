@@ -55269,10 +55269,10 @@ int ds4_gpu_m5_rmsnorm_tensor(
 int ds4_gpu_m5_layernorm_tensor(
         ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
         const void *model_map, uint64_t model_size, uint64_t g_offset, uint64_t b_offset,
-        uint32_t n_tokens, uint32_t dim, uint32_t dst_row_offset, float eps) {
+        uint32_t n_tokens, uint32_t dim, uint32_t dst_row_offset, float eps, uint32_t out_type) {
     struct { uint32_t n_tokens, dim, dst_row_offset; float eps; } args = { n_tokens, dim, dst_row_offset, eps };
     qwen4_bind b[4];
-    if (n_tokens == 0 || dim == 0 ||
+    if (n_tokens == 0 || dim == 0 || out_type != DS4_GPU_M5_CACHE_F32 ||
         !qwen4_bind_tensor(&b[0], x, (uint64_t)n_tokens * dim * sizeof(float), "m5 ln x") ||
         !qwen4_bind_weight(&b[1], model_map, model_size, g_offset, (uint64_t)dim * sizeof(float), "m5 ln g") ||
         !qwen4_bind_weight(&b[2], model_map, model_size, b_offset, (uint64_t)dim * sizeof(float), "m5 ln b") ||
@@ -55378,10 +55378,10 @@ int ds4_gpu_m5_gdp_gated_rms_tensor(
 int ds4_gpu_m5_kv_store_tensor(
         ds4_gpu_tensor *kv_k, ds4_gpu_tensor *kv_v,
         const ds4_gpu_tensor *k_in, const ds4_gpu_tensor *v_in,
-        uint32_t n_tokens, uint32_t kv_dim, uint32_t pos0) {
+        uint32_t n_tokens, uint32_t kv_dim, uint32_t pos0, uint32_t kv_type) {
     struct { uint32_t n_tokens, kv_dim, pos0; } args = { n_tokens, kv_dim, pos0 };
     qwen4_bind b[4];
-    if (n_tokens == 0 || kv_dim == 0 ||
+    if (n_tokens == 0 || kv_dim == 0 || kv_type != DS4_GPU_M5_CACHE_F32 ||
         !qwen4_bind_tensor(&b[0], k_in, (uint64_t)n_tokens * kv_dim * sizeof(float), "m5 k_in") ||
         !qwen4_bind_tensor(&b[1], v_in, (uint64_t)n_tokens * kv_dim * sizeof(float), "m5 v_in") ||
         !qwen4_bind_tensor(&b[2], kv_k, (uint64_t)(pos0 + n_tokens) * kv_dim * sizeof(float), "m5 kv_k") ||
@@ -55395,12 +55395,14 @@ int ds4_gpu_m5_kv_store_tensor(
 int ds4_gpu_m5_dsa_select_tensor(
         ds4_gpu_tensor *sel, ds4_gpu_tensor *scores,
         const ds4_gpu_tensor *qi, const ds4_gpu_tensor *wi, const ds4_gpu_tensor *idx_k,
-        uint32_t n_tokens, uint32_t pos0, uint32_t idx_heads, uint32_t idx_head_dim, uint32_t top_k) {
+        uint32_t n_tokens, uint32_t pos0, uint32_t idx_heads, uint32_t idx_head_dim, uint32_t top_k,
+        uint32_t idx_type) {
     struct { uint32_t n_tokens, pos0, idx_heads, idx_head_dim, top_k; } args = {
         n_tokens, pos0, idx_heads, idx_head_dim, top_k
     };
     qwen4_bind b[5];
     if (n_tokens == 0 || idx_heads == 0 || idx_head_dim == 0 || top_k == 0 ||
+        idx_type != DS4_GPU_M5_CACHE_F32 ||
         !qwen4_bind_tensor(&b[0], qi, (uint64_t)n_tokens * idx_heads * idx_head_dim * sizeof(float), "m5 dsa qi") ||
         !qwen4_bind_tensor(&b[1], wi, (uint64_t)n_tokens * idx_heads * sizeof(float), "m5 dsa wi") ||
         !qwen4_bind_tensor(&b[2], idx_k, (uint64_t)(pos0 + n_tokens) * idx_head_dim * sizeof(float), "m5 dsa idx_k") ||
@@ -55425,14 +55427,14 @@ int ds4_gpu_m5_attn_nope_mqa_tensor(
         ds4_gpu_tensor *out, ds4_gpu_tensor *scratch, const ds4_gpu_tensor *q,
         const ds4_gpu_tensor *kv_k, const ds4_gpu_tensor *kv_v, const ds4_gpu_tensor *sel,
         uint32_t n_tokens, uint32_t pos0, uint32_t n_heads, uint32_t n_kv_heads,
-        uint32_t head_dim, uint32_t dsa_top_k) {
+        uint32_t head_dim, uint32_t dsa_top_k, uint32_t kv_type) {
     struct { uint32_t n_tokens, pos0, n_heads, n_kv_heads, head_dim, dsa_top_k; } args = {
         n_tokens, pos0, n_heads, n_kv_heads, head_dim, dsa_top_k
     };
     const uint64_t kv_dim = (uint64_t)n_kv_heads * head_dim;
     const ds4_gpu_tensor *sel_bind = sel ? sel : q;
     qwen4_bind b[5];
-    if (n_tokens == 0 || head_dim == 0 || head_dim > 256u ||
+    if (n_tokens == 0 || head_dim == 0 || head_dim > 256u || kv_type != DS4_GPU_M5_CACHE_F32 ||
         !qwen4_bind_tensor(&b[0], q, (uint64_t)n_tokens * n_heads * head_dim * sizeof(float), "m5 attn q") ||
         !qwen4_bind_tensor(&b[1], kv_k, (uint64_t)(pos0 + n_tokens) * kv_dim * sizeof(float), "m5 attn kv_k") ||
         !qwen4_bind_tensor(&b[2], kv_v, (uint64_t)(pos0 + n_tokens) * kv_dim * sizeof(float), "m5 attn kv_v") ||

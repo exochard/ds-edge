@@ -4165,6 +4165,11 @@ int ds4_gpu_qwen4_mtp_project_tensor(
 int ds4_gpu_qwen4_mtp_combine_tensor(
         ds4_gpu_tensor *R_out, const ds4_gpu_tensor *proj, uint32_t n_embd, uint32_t n_hc);
 
+/* Element types of the Mistral 5 persistent caches: attention K and V,
+ * and the DSA index keys. ds4.c asks for F16 only on CUDA; Metal refuses it. */
+#define DS4_GPU_M5_CACHE_F32 0u
+#define DS4_GPU_M5_CACHE_F16 1u
+
 /* Mistral 5. The Pixtral encoder has 128-wide heads, interleaved 2D
  * rotary pairs and unrestricted attention across all patches. */
 int ds4_gpu_m5_vision_attention_tensor(
@@ -4187,10 +4192,11 @@ int ds4_gpu_m5_rmsnorm_tensor(
         ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
         const void *model_map, uint64_t model_size, uint64_t norm_offset,
         uint32_t n_tokens, uint32_t dim, uint32_t dst_row_offset, float eps);
+/* out_type is a DS4_GPU_M5_CACHE_* element type for the output rows. */
 int ds4_gpu_m5_layernorm_tensor(
         ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
         const void *model_map, uint64_t model_size, uint64_t g_offset, uint64_t b_offset,
-        uint32_t n_tokens, uint32_t dim, uint32_t dst_row_offset, float eps);
+        uint32_t n_tokens, uint32_t dim, uint32_t dst_row_offset, float eps, uint32_t out_type);
 int ds4_gpu_m5_sqrelu_tensor(ds4_gpu_tensor *x, uint32_t count, float clamp_scale);
 int ds4_gpu_m5_conv1d_silu_tensor(
         ds4_gpu_tensor *out, ds4_gpu_tensor *hist, ds4_gpu_tensor *hist_snap_t0,
@@ -4212,18 +4218,19 @@ int ds4_gpu_m5_gdp_gated_rms_tensor(
 int ds4_gpu_m5_kv_store_tensor(
         ds4_gpu_tensor *kv_k, ds4_gpu_tensor *kv_v,
         const ds4_gpu_tensor *k_in, const ds4_gpu_tensor *v_in,
-        uint32_t n_tokens, uint32_t kv_dim, uint32_t pos0);
+        uint32_t n_tokens, uint32_t kv_dim, uint32_t pos0, uint32_t kv_type);
 int ds4_gpu_m5_dsa_select_tensor(
         ds4_gpu_tensor *sel, ds4_gpu_tensor *scores,
         const ds4_gpu_tensor *qi, const ds4_gpu_tensor *wi, const ds4_gpu_tensor *idx_k,
-        uint32_t n_tokens, uint32_t pos0, uint32_t idx_heads, uint32_t idx_head_dim, uint32_t top_k);
+        uint32_t n_tokens, uint32_t pos0, uint32_t idx_heads, uint32_t idx_head_dim, uint32_t top_k,
+        uint32_t idx_type);
 /* During decode the DSA scores are dead after top-k. Reuse that space
  * for partial softmaxes when available. */
 int ds4_gpu_m5_attn_nope_mqa_tensor(
         ds4_gpu_tensor *out, ds4_gpu_tensor *scratch, const ds4_gpu_tensor *q,
         const ds4_gpu_tensor *kv_k, const ds4_gpu_tensor *kv_v, const ds4_gpu_tensor *sel,
         uint32_t n_tokens, uint32_t pos0, uint32_t n_heads, uint32_t n_kv_heads,
-        uint32_t head_dim, uint32_t dsa_top_k);
+        uint32_t head_dim, uint32_t dsa_top_k, uint32_t kv_type);
 int ds4_gpu_m5_moe_router_tensor(
         ds4_gpu_tensor *top_idx, ds4_gpu_tensor *top_w, const ds4_gpu_tensor *logits,
         const void *model_map, uint64_t model_size, uint64_t bias_offset,

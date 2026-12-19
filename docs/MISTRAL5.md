@@ -476,6 +476,56 @@ On Linux, `make test-mistral5-readers` exercises the SSD scheduler with
 in-memory GPU destinations. Use `make test-mistral5` with a matching CLI
 and server build to check logits on the synthetic model.
 
+### FP16 attention caches
+
+Each of Nano's eight attention layers keeps three rows per token: a
+256-wide key, a 256-wide value and a 128-wide DSA index key. In FP32
+that comes to 20 KiB per token, or 6.7 GiB for 350K tokens, more than a
+16 GiB card can spare next to the experts. With `--mtp`, the predictor's
+attention layer adds a ninth set of rows. On CUDA,
+`DS4_M5_KV_TYPE=f16` stores keys and values as FP16 and
+`DS4_M5_INDEX_TYPE=f16` does the same for the index keys. With both,
+a token takes 10 KiB. A row is rounded once, when it is written.
+Attention, the DSA scores and the softmax still add up in FP32. Both
+settings default to `f32`, and Metal and ROCm keep FP32.
+
+We compared the combinations on Nano at a depth of 32K tokens, over
+128 teacher-forced steps through C source. For scale, the first row
+runs FP32 with a 1024-token prefill batch instead of 2048. That changes
+only the order of some sums.
+
+| Storage | KL mean | KL max | Top-1 | Loss change | DSA overlap |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| FP32, 1024-token batches | 2.8e-3 | 0.045 | 128/128 | -0.0065 | 0.960 |
+| FP16 K/V | 3.0e-3 | 0.050 | 127/128 | +0.0008 | 0.964 |
+| FP16 index keys | 4.6e-3 | 0.256 | 126/128 | +0.0000 | 0.966 |
+| FP16 both | 2.9e-3 | 0.056 | 127/128 | -0.0038 | 0.963 |
+
+The reference loss is 0.868 nats per token. DSA overlap is the share
+of the 2048 selected positions that both runs pick, averaged over steps
+and layers. The 0.256 maximum is a single step where the reference was
+already unsure, at 1.1 nats of entropy. Every row has 8 to 13 steps
+above a KL of 0.01. The first attention layer sees identical inputs in
+every run, and FP16 index keys keep 99.98% of its selection there.
+Later layers drift by about the same amount in all four rows. The
+largest cached value at this depth was 25.3, far inside the FP16 range.
+
+With a 131K-token context, FP16 for both halves the 2.5 GiB of caches.
+At a fixed 715-expert pool, decode stays at 9.6 tokens/s. Sizing the
+pool automatically gives 1116 experts and 11.1 tokens/s.
+
+A 350K-token context fits with FP16 for both. Pass `--prefill-chunk
+2048` as well: the default 4096-token batch needs 0.7 GiB more scratch,
+which leaves 438 experts, fewer than one layer holds. With 2048-token
+batches the pool has 709 experts. One session filled this way decoded
+at 10.5 tokens/s at a depth of 64K, 8.9 at 128K, 9.8 at 256K and 8.5 at
+344K. Filling it to 344K from empty took 19 minutes.
+
+A session snapshot keeps the caches in the format they are stored in,
+so an FP16 checkpoint takes half the disk. A session that stores them
+the other way, or the CPU reference, converts them while restoring.
+FP16 to FP32 is exact, and FP32 to FP16 rounds each value once.
+
 ### Why can Flash MXFP4 catch up with IQ2 on the Spark?
 
 We repeated the comparison on two Sparks, using 61.5 GiB for experts
