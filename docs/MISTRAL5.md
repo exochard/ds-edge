@@ -136,7 +136,9 @@ allocation fails. The context and the expert cache stay the same. With
 SSD streaming we also try a smaller batch when the expert cache, sized
 from the VRAM the rest leaves, would hold fewer experts than one layer
 has: the larger batch's scratch then goes to the cache. An explicit
-batch size disables both retries.
+batch size disables both retries. A cache smaller than one layer then
+loads each layer's experts in groups that fit, one group after the
+other, and keeps the batch whole. The result is the same, bit for bit.
 
 Big batches are particularly useful with the SSD. Once we read an expert
 we can use it for all the tokens in the batch that need it. We also try
@@ -527,6 +529,16 @@ from the drive; now it takes 377 tokens/s and 49 GiB. One session
 filled with 2048-token batches decoded at 10.5 tokens/s at a depth of
 64K, 8.9 at 128K, 9.8 at 256K and 8.5 at 344K. Filling it to 344K from
 empty took 19 minutes.
+
+`--prefill-chunk 4096` keeps the larger batch at 350K and runs the
+experts in groups. It suits long prompts with short replies:
+
+| 350K context, 16K-token prompt | 2048-token batches | 4096-token batches |
+|---|---:|---:|
+| expert cache | 704 | 459 |
+| prefill | 398 tokens/s | 601 tokens/s |
+| read from the drive | 306 GiB | 192 GiB |
+| decode | 10.9 tokens/s | 9.1 tokens/s |
 
 A session snapshot keeps the caches in the format they are stored in,
 so an FP16 checkpoint takes half the disk. A session that stores them

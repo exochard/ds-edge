@@ -2083,6 +2083,12 @@ extern "C" int ds4_gpu_m5_moe_router_tensor(
 /* The packed MMQ entry points belong to the NVIDIA backend. HIP uses
  * the vectorized MXFP4 kernels below for both resident and streamed rows. */
 #ifndef __HIP_PLATFORM_AMD__
+bool ds4_mmid_large_enabled(void);
+
+/* Batches up to this many tokens take the vector kernels, larger ones the
+ * matrix kernels. */
+static constexpr uint32_t M5_MMQ_VEC_TOKENS = 8u;
+
 static int m5_try_mxfp4_mmq_up(
         float *h_out, const float *latent, const int32_t *ids, const void *W,
         uint32_t n_tokens, uint32_t n_experts, uint32_t top_k,
@@ -2090,7 +2096,7 @@ static int m5_try_mxfp4_mmq_up(
     if (g_quality_mode || (latent_dim % 256u) != 0u || !cuda_use_mxfp4_mmq()) return 0;
     const cudaStream_t stream = cuda_decode_stream();
     int rc = -1;
-    if (n_tokens <= 8u) {
+    if (n_tokens <= M5_MMQ_VEC_TOKENS) {
         rc = ds4_mmq_mxfp4_moe_vec(W, latent, ids, h_out,
                 (int)ff_exp, (int)latent_dim, (int)n_tokens, (int)n_experts, (int)top_k, stream);
     } else if (g_network_tp_rank < 0) {
@@ -2112,7 +2118,7 @@ static int m5_try_mxfp4_mmq_down(
     const cudaStream_t stream = cuda_decode_stream();
     const size_t need = (size_t)n_tokens * top_k * latent_dim * sizeof(float);
     float *scratch = m5_gpu::mmq_down_scratch(need, stream);
-    if (n_tokens <= 8u) {
+    if (n_tokens <= M5_MMQ_VEC_TOKENS) {
         /* Parallel across all n_tokens*top_k expert slots (~6x faster than serial qwarp32)! */
         if (scratch && ds4_mmq_mxfp4_moe_vec(W, h_in, ids, scratch,
                 (int)latent_dim, (int)ff_exp, (int)(n_tokens * top_k), (int)n_experts, 1, stream) == 0) {
@@ -2423,6 +2429,75 @@ extern "C" int ds4_gpu_m5_moe_experts_down_accum_buf_tensor(
         dim3((latent_dim + 3u) / 4u, n_tokens), cuda_decode_stream()
     };
     return m5_gpu::dispatch_quant(weight_type, fn) && m5_gpu::ok_launch("Mistral 5 moe_down_buf");
+}
+
+/* Expert groups let a pool smaller than one layer's experts keep a large
+ * batch. Each group leaves its routes' down products at their own rows
+ * of the MMQ scratch, and one weighted sum then runs in route order, as
+ * after a single call. Returns the smallest batch that can run in groups
+ * in this mode, or 0 if none can. DS4_MMQ_OUT_MEMSET=1 would clear the
+ * earlier groups' rows and DS4_MMID_LARGE=0 refuses large batches, which
+ * have no other kernel in groups. */
+extern "C" uint32_t ds4_gpu_m5_moe_expert_groups_min_tokens(uint32_t latent_dim, uint32_t ff_exp) {
+#ifndef __HIP_PLATFORM_AMD__
+    const char *memset_env = getenv("DS4_MMQ_OUT_MEMSET");
+    if (g_quality_mode || latent_dim % 256u || ff_exp % 256u || !cuda_use_mxfp4_mmq() ||
+        g_network_tp_rank >= 0 || (memset_env && memset_env[0] == '1') || !ds4_mmid_large_enabled())
+        return 0;
+    return M5_MMQ_VEC_TOKENS + 1u;
+#else
+    (void)latent_dim; (void)ff_exp;
+    return 0;
+#endif
+}
+
+/* One group's routed down products. Routes of other groups carry slot -1;
+ * the gather skips them, so their rows keep what an earlier group wrote. */
+extern "C" int ds4_gpu_m5_moe_experts_down_group_tensor(
+        const ds4_gpu_tensor *h_in, const ds4_gpu_tensor *slot_idx,
+        const ds4_gpu_tensor *w_dn_pool, uint32_t weight_type,
+        uint32_t n_tokens, uint32_t n_slots, uint32_t top_k, uint32_t max_rows,
+        uint32_t ff_exp, uint32_t latent_dim) {
+#ifndef __HIP_PLATFORM_AMD__
+    const uint64_t exp_stride = (uint64_t)latent_dim * m5_gpu::row_bytes(weight_type, ff_exp);
+    const uint32_t min_tokens = ds4_gpu_m5_moe_expert_groups_min_tokens(latent_dim, ff_exp);
+    if (weight_type != 39u || !min_tokens || n_tokens < min_tokens || !n_slots || !top_k ||
+        !m5_gpu::has_bytes(w_dn_pool, (uint64_t)n_slots * exp_stride)) return 0;
+    const cudaStream_t stream = cuda_decode_stream();
+    float *scratch = m5_gpu::mmq_down_scratch((size_t)n_tokens * top_k * latent_dim * sizeof(float), stream);
+    if (!scratch || ds4_mmq_mxfp4_moe_bounded(w_dn_pool->ptr, (const float *)h_in->ptr,
+            (const int32_t *)slot_idx->ptr, scratch, (int)latent_dim, (int)ff_exp,
+            (int)(n_tokens * top_k), (int)n_slots, 1, (int)(max_rows ? max_rows : n_tokens), stream) != 0)
+        return 0;
+    return m5_gpu::ok_launch("Mistral 5 moe_down_group");
+#else
+    (void)h_in; (void)slot_idx; (void)w_dn_pool; (void)weight_type; (void)n_tokens;
+    (void)n_slots; (void)top_k; (void)max_rows; (void)ff_exp; (void)latent_dim;
+    return 0;
+#endif
+}
+
+/* The weighted sum of every group's down products. route_idx marks the
+ * routes to add with a value >= 0; the router's expert ids mark all. */
+extern "C" int ds4_gpu_m5_moe_experts_down_groups_sum_tensor(
+        ds4_gpu_tensor *out, const ds4_gpu_tensor *route_idx, const ds4_gpu_tensor *top_w,
+        uint32_t n_tokens, uint32_t top_k, uint32_t latent_dim) {
+#ifndef __HIP_PLATFORM_AMD__
+    int dev = 0;
+    const size_t need = (size_t)n_tokens * top_k * latent_dim * sizeof(float);
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16 ||
+        !m5_gpu::g_down_ptr[dev] || m5_gpu::g_down_cap[dev] < need ||
+        !m5_gpu::has_bytes(out, (uint64_t)n_tokens * latent_dim * sizeof(float)) ||
+        !m5_gpu::has_bytes(route_idx, (uint64_t)n_tokens * top_k * sizeof(int32_t)) ||
+        !m5_gpu::has_bytes(top_w, (uint64_t)n_tokens * top_k * sizeof(float))) return 0;
+    m5_gpu::moe_down_weighted_sum_kernel<<<dim3((latent_dim + 255u) / 256u, n_tokens), 256, 0, cuda_decode_stream()>>>(
+        (float *)out->ptr, m5_gpu::g_down_ptr[dev], (const int32_t *)route_idx->ptr,
+        (const float *)top_w->ptr, n_tokens, top_k, latent_dim);
+    return m5_gpu::ok_launch("Mistral 5 moe_down_groups_sum");
+#else
+    (void)out; (void)route_idx; (void)top_w; (void)n_tokens; (void)top_k; (void)latent_dim;
+    return 0;
+#endif
 }
 
 #ifndef __HIP_PLATFORM_AMD__

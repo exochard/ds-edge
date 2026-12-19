@@ -67011,6 +67011,8 @@ typedef struct {
     int32_t        *ssd_layer_slot; /* [n_blocks * n_experts] -> slot or -1 */
     int32_t        *ssd_top_idx_host;
     int32_t        *ssd_slots_host;
+    uint16_t       *ssd_groups;     /* [n_experts] expert group of a layer */
+    uint64_t        ssd_grouped_layers;
     uint8_t        *ssd_stage_buf;
     uint64_t        ssd_stage_cap;
     uint64_t        ssd_clock;
@@ -78259,6 +78261,9 @@ static void m5_graph_free(ds4_m5_gpu_graph *g) {
                     (unsigned long long)(g->ssd_single_misses * pair),
                     g->ssd_single_ms);
         }
+        if (g->ssd_grouped_layers)
+            fprintf(stderr, "ds4: m5 ssd expert groups: layers=%llu\n",
+                    (unsigned long long)g->ssd_grouped_layers);
     }
     for (uint32_t il = 0; il < DS4_MAX_LAYER; il++) {
         ds4_gpu_tensor_free(g->kv_k[il]);
@@ -78330,6 +78335,7 @@ static void m5_graph_free(ds4_m5_gpu_graph *g) {
     free(g->ssd_layer_slot);
     free(g->ssd_top_idx_host);
     free(g->ssd_slots_host);
+    free(g->ssd_groups);
     if (g->ssd_streaming && g->ssd_direct_fd >= 0) close(g->ssd_direct_fd);
     ds4_ssd_rows_free(g->ssd_host);
     free(g->ssd_stage_buf);
@@ -78807,12 +78813,64 @@ static bool m5_ssd_decode(ds4_m5_gpu_graph *g, const ds4_layer_weights *l,
     return ok;
 }
 
+/* The smallest batch whose streamed experts can run in groups on this
+ * layer, or 0: the CUDA MMQ path for MXFP4, which keeps each route's down
+ * product at its own row. Smaller batches take kernels without groups. */
+static uint32_t m5_ssd_group_min_tokens(const ds4_layer_weights *l, uint32_t tp_world) {
+#if defined(__APPLE__) || defined(DS4_ROCM_BUILD)
+    (void)l; (void)tp_world;
+    return 0;
+#else
+    if (tp_world > 1u || !l->ffn_up_exps || !l->ffn_down_exps ||
+        l->ffn_up_exps->type != DS4_TENSOR_MXFP4 || l->ffn_down_exps->type != DS4_TENSOR_MXFP4) return 0;
+    return ds4_gpu_m5_moe_expert_groups_min_tokens(g_ds4_m5.expert_latent_dim, DS4_N_FF_EXP);
+#endif
+}
+
+/* Every streamed layer can run in groups on one rank, and the pool still
+ * holds every route of a batch too small for groups. */
+static bool m5_ssd_groups_all(const ds4_weights *w, const ds4_engine *engine, uint32_t n_slots) {
+    if (engine->tp.active) return false;
+    for (uint32_t il = 0; il < g_ds4_m5.n_blocks; il++) {
+        if (!ds4_m5_is_moe(il)) continue;
+        const uint32_t min_tokens = m5_ssd_group_min_tokens(&w->layer[il], 1u);
+        if (!min_tokens || n_slots < (min_tokens - 1u) * DS4_N_EXPERT_USED) return false;
+    }
+    return true;
+}
+
+/* A batch can route to more experts than the pool holds. Split them into
+ * groups that each fit, cached experts first, so each is loaded once per
+ * layer. groups[e] numbers the group of expert e. Returns the count. */
+static uint32_t m5_ssd_expert_groups(const ds4_m5_gpu_graph *g, uint32_t il, uint32_t T,
+                                     uint16_t *groups) {
+    const uint32_t K = DS4_N_EXPERT_USED, NE = DS4_N_EXPERT, total = T * K;
+    if (total <= g->ssd_n_slots || g->tp_world > 1u) return 1;
+    bool used[DS4_MAX_EXPERT] = {false};
+    uint32_t n_used = 0;
+    for (uint32_t i = 0; i < total; i++) {
+        const uint32_t e = (uint32_t)g->ssd_top_idx_host[i];
+        if (e < NE && !used[e]) {
+            used[e] = true;
+            n_used++;
+        }
+    }
+    if (n_used <= g->ssd_n_slots) return 1;
+    const int32_t *map = g->ssd_layer_slot + (size_t)il * NE;
+    uint32_t n = 0;
+    for (uint32_t pass = 0; pass < 2; pass++)
+        for (uint32_t e = 0; e < NE; e++)
+            if (used[e] && (map[e] >= 0) == (pass == 0)) groups[e] = (uint16_t)(n++ / g->ssd_n_slots);
+    return (n_used + g->ssd_n_slots - 1) / g->ssd_n_slots;
+}
+
 /* Populate GPU LRU expert cache slots for layer `il` given `top_idx[T*K]`,
  * then upload the slot indices into `g->ssd_slots_gpu`.
- * `top_idx` must already be populated in `g->ssd_top_idx_host` before calling. */
+ * `top_idx` must already be populated in `g->ssd_top_idx_host` before calling.
+ * With groups, only the routes of `group` get a slot; the others get -1. */
 static bool m5_ssd_prepare_layer_from_host(ds4_m5_gpu_graph *g, const ds4_layer_weights *l,
                                            uint32_t il, uint32_t T, const m5_ssd_ahead *ahead,
-                                           bool *up_done) {
+                                           bool *up_done, const uint16_t *groups, uint32_t group) {
 #ifdef __APPLE__
     (void)ahead;
 #endif
@@ -78837,7 +78895,10 @@ static bool m5_ssd_prepare_layer_from_host(ds4_m5_gpu_graph *g, const ds4_layer_
     for (uint32_t i = 0; i < total; i++) {
         const uint32_t e = (uint32_t)top_idx[i];
         if (e < exp_first || e >= exp_end) continue;
+        /* Every group launches with the layer's bound, so each routed
+         * product sees the same MMQ grid as without groups. */
         if (++counts[e] > g->ssd_max_rows) g->ssd_max_rows = counts[e];
+        if (groups && groups[e] != group) continue;
         const int32_t slot = layer_map[e];
         if (slot >= 0) {
             g->ssd_slot_lru[slot] = pin_mark;
@@ -78854,7 +78915,7 @@ static bool m5_ssd_prepare_layer_from_host(ds4_m5_gpu_graph *g, const ds4_layer_
 
     for (uint32_t i = 0; i < total; i++) {
         const uint32_t e = (uint32_t)top_idx[i];
-        if (e < exp_first || e >= exp_end) {
+        if (e < exp_first || e >= exp_end || (groups && groups[e] != group)) {
             slots[i] = -1;
             continue;
         }
@@ -78898,7 +78959,7 @@ static bool m5_ssd_prepare_layer_from_host(ds4_m5_gpu_graph *g, const ds4_layer_
         n_miss++;
     }
 
-    if (ok && T >= 64) m5_ssd_retain_hot(g, layer_map, counts, NE);
+    if (ok && T >= 64 && !groups) m5_ssd_retain_hot(g, layer_map, counts, NE);
     if (ok && n_miss && T == 1 && up_done && g->tp_world <= 1 && K <= DS4_MAX_EXPERT_USED) {
         ok = m5_ssd_decode(g, l, misses, n_miss);
         *up_done = ok;
@@ -79044,8 +79105,9 @@ static bool m5_graph_alloc(ds4_m5_gpu_graph *g, const ds4_model *m, const ds4_we
             if (n_slots < (uint32_t)K) n_slots = (uint32_t)K;
             if ((uint64_t)n_slots > total_exps) n_slots = (uint32_t)total_exps;
             /* A layer has at most NE distinct experts, even for thousands
-             * of tokens. Only a sub-layer cache needs a worst-case T*K cap. */
-            if (n_slots < NE && cap_tokens > n_slots / K)
+             * of tokens. A sub-layer cache needs a worst-case T*K cap,
+             * unless the layer's experts can run in groups. */
+            if (n_slots < NE && cap_tokens > n_slots / K && !m5_ssd_groups_all(w, engine, n_slots))
                 cap_tokens = (uint32_t)(n_slots / K);
 
             g->ssd_streaming = true;
@@ -79289,7 +79351,8 @@ static bool m5_graph_alloc(ds4_m5_gpu_graph *g, const ds4_model *m, const ds4_we
                     (double)available / 1073741824.0, (unsigned)K,
                     reserve ? " beside DS4_CUDA_VRAM_RESERVE_GB" : "");
         ok = g->ssd_n_slots != 0;
-        if (ok && g->ssd_n_slots < NE && T * K > g->ssd_n_slots)
+        if (ok && g->ssd_n_slots < NE && T * K > g->ssd_n_slots &&
+            !m5_ssd_groups_all(w, engine, g->ssd_n_slots))
             g->cap_tokens = (uint32_t)(g->ssd_n_slots / K);
     }
 #endif
@@ -79310,6 +79373,7 @@ static bool m5_graph_alloc(ds4_m5_gpu_graph *g, const ds4_model *m, const ds4_we
         g->ssd_layer_slot   = xmalloc(n_ssd_layers * NE * sizeof(int32_t));
         g->ssd_top_idx_host = xmalloc((size_t)T * K * sizeof(int32_t));
         g->ssd_slots_host   = xmalloc((size_t)T * K * sizeof(int32_t));
+        g->ssd_groups       = xmalloc((size_t)NE * sizeof(uint16_t));
 #ifdef __APPLE__
         g->ssd_direct_ptr   = true;
         g->ssd_stage_buf    = NULL;
@@ -79669,6 +79733,7 @@ static bool m5_graph_forward_tokens_ex(ds4_m5_gpu_graph *g, const ds4_model *m, 
                     l->m5_ffn_write->abs_offset, l->m5_ffn_retain->abs_offset, T, E, WR, max_forget);
         } else if (is_moe) {
             bool up_done = false;
+            uint32_t n_groups = 1;
             /* Shared expert runs before routed experts so that in --ssd-streaming
              * mode the GPU executes Mixer + Shared Expert asynchronously while
              * the CPU runs parallel NVMe pread for any missed routed experts. */
@@ -79684,7 +79749,12 @@ static bool m5_graph_forward_tokens_ex(ds4_m5_gpu_graph *g, const ds4_model *m, 
                 ok = ok && ds4_gpu_flush_commands() != 0;
 #endif
                 m5_ssd_ahead_finish(g, ahead, ok ? T * K : 0);
-                ok = ok && m5_ssd_prepare_layer_from_host(g, l, il, T, ahead, &up_done);
+                if (g->ssd_n_slots < T * K) {
+                    const uint32_t min_tokens = m5_ssd_group_min_tokens(l, g->tp_world);
+                    if (min_tokens && T >= min_tokens) n_groups = m5_ssd_expert_groups(g, il, T, g->ssd_groups);
+                }
+                ok = ok && m5_ssd_prepare_layer_from_host(g, l, il, T, ahead, &up_done,
+                                                          n_groups > 1 ? g->ssd_groups : NULL, 0);
                 if (ok && predict) m5_ssd_ahead_start(g, ahead, &w->layer[next], next, sample * K);
             }
             const uint32_t up = l->ffn_up_exps->type, down = l->ffn_down_exps->type;
@@ -79702,7 +79772,25 @@ static bool m5_graph_forward_tokens_ex(ds4_m5_gpu_graph *g, const ds4_model *m, 
              * With Q2_K down we also need the grouped route lists. */
             if (up == DS4_TENSOR_MXFP4 && down == DS4_TENSOR_MXFP4) grouped = false;
 #endif
-            if (grouped) {
+            if (n_groups > 1) {
+#if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
+                /* Load each group into the slots the previous one used. Its
+                 * uploads are synchronous copies on the stream the kernels
+                 * run on, so they wait for the previous group's kernels. */
+                for (uint32_t gi = 0; ok && gi < n_groups; gi++) {
+                    if (gi) ok = m5_ssd_prepare_layer_from_host(g, l, il, T, NULL, NULL, g->ssd_groups, gi);
+                    ok = ok && ds4_gpu_m5_moe_experts_up_sqrelu_buf_tensor(g->moe_h, g->latent,
+                            g->ssd_slots_gpu, g->ssd_up_pool, l->ffn_up_exps->type,
+                            T, g->ssd_n_slots, K, g->ssd_max_rows, LD, FE, g_ds4_m5.sqrelu_clamp);
+                    ok = ok && ds4_gpu_m5_moe_experts_down_group_tensor(g->moe_h, g->ssd_slots_gpu,
+                            g->ssd_dn_pool, l->ffn_down_exps->type,
+                            T, g->ssd_n_slots, K, g->ssd_max_rows, FE, LD);
+                }
+                ok = ok && ds4_gpu_m5_moe_experts_down_groups_sum_tensor(g->routed_acc, g->top_idx,
+                        g->top_w, T, K, LD);
+                g->ssd_grouped_layers++;
+#endif
+            } else if (grouped) {
                 /* The router and shared expert are done. Reuse their scratch
                  * for per-expert token lists, counts and down partials. Group
                  * by logical expert, even if its physical SSD slot changes. */
@@ -79988,7 +80076,7 @@ static bool m5_graph_mtp_predict_ex(ds4_m5_gpu_graph *g, const ds4_model *m, con
                 memset(&mtp_l, 0, sizeof(mtp_l));
                 mtp_l.ffn_up_exps = w->m5_mtp_up_exps;
                 mtp_l.ffn_down_exps = w->m5_mtp_down_exps;
-                ok = ok && m5_ssd_prepare_layer_from_host(g, &mtp_l, g_ds4_m5.n_blocks, 1, NULL, NULL);
+                ok = ok && m5_ssd_prepare_layer_from_host(g, &mtp_l, g_ds4_m5.n_blocks, 1, NULL, NULL, NULL, 0);
                 ok = ok && ds4_gpu_m5_moe_experts_up_sqrelu_buf_tensor(g->moe_h, g->latent,
                               g->ssd_slots_gpu, g->ssd_up_pool, w->m5_mtp_up_exps->type,
                               1, g->ssd_n_slots, K, g->ssd_max_rows, LD, FE, g_ds4_m5.sqrelu_clamp);
@@ -86165,8 +86253,11 @@ int ds4_session_create(ds4_session **out, ds4_engine *e, int ctx_size) {
         for (;;) {
             const bool ok = m5_graph_alloc(&s->m5_graph, &e->model, &e->weights, (uint32_t)ctx_size, cap, 1u, e);
             /* A pool sized from free VRAM that cannot hold one layer's
-             * experts cuts the batch to slots / K tokens. A smaller batch
-             * leaves its scratch to the pool instead. */
+             * experts runs the layer in expert groups, or cuts the batch to
+             * slots / K tokens where groups are unavailable. Either way
+             * decode, which needs no batch scratch, hits the pool less.
+             * Prefer a smaller batch that leaves its scratch to the pool;
+             * --prefill-chunk keeps the larger one. */
             const bool cut = ok && s->m5_graph.ssd_live_pool && s->m5_graph.ssd_n_slots < DS4_N_EXPERT;
             if (ok && !cut) break;
             /* The larger default batch may no longer fit next to an existing
