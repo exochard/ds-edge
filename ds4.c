@@ -1421,7 +1421,10 @@ static uint64_t m5_score_count(uint32_t ctx, uint32_t tokens) {
     return full < limit ? full : limit;
 }
 
-static ds4_context_memory mistral5_context_memory_estimate(uint32_t ctx, uint32_t prefill_chunk, bool ssd) {
+/* `mtp_enabled` adds the embedded predictor, when the model has one. The
+ * public estimate assumes the session drafts with it. */
+static ds4_context_memory mistral5_context_memory_plan(uint32_t ctx, uint32_t prefill_chunk,
+                                                       bool ssd, bool mtp_enabled) {
     ds4_context_memory m = {0};
     if (ctx == 0) ctx = 1u;
     const uint32_t T = m5_prefill_cap(ctx, prefill_chunk, ssd);
@@ -1454,7 +1457,7 @@ static ds4_context_memory mistral5_context_memory_estimate(uint32_t ctx, uint32_
 
     /* The embedded MTP head has its own KV and the two-token verifier
      * snapshots every recurrent state for a rejected second token. */
-    const bool mtp = DS4_N_NEXTN_PREDICT != 0;
+    const bool mtp = DS4_N_NEXTN_PREDICT != 0 && mtp_enabled;
     if (mtp) n_attn++;
     m.prefill_cap = T;
     m.raw_cap = ctx;
@@ -1482,6 +1485,10 @@ static ds4_context_memory mistral5_context_memory_estimate(uint32_t ctx, uint32_
     if (mtp) m.scratch_bytes += gdp_state + (8u * E + FD + 2u * V) * sizeof(float);
     m.total_bytes = m.raw_bytes + m.compressed_bytes + m.scratch_bytes;
     return m;
+}
+
+static ds4_context_memory mistral5_context_memory_estimate(uint32_t ctx, uint32_t prefill_chunk, bool ssd) {
+    return mistral5_context_memory_plan(ctx, prefill_chunk, ssd, true);
 }
 
 static int g_ds4_lock_fd = -1;
@@ -78794,6 +78801,61 @@ static bool m5_graph_alloc(ds4_m5_gpu_graph *g, const ds4_model *m, const ds4_we
     const uint64_t mixer = MAX_Q + MAX_K + MAX_V + QK_DIM + NH * (QK_DIM + V_DIM);
     const uint64_t work = mixer > K * FE ? mixer : K * FE;
 
+    const bool explicit_pool = engine->ssd_streaming_cache_experts || engine->ssd_streaming_cache_bytes;
+    /* The predictor only drafts on a single rank. */
+    const bool mtp_graph = DS4_N_NEXTN_PREDICT > 0 && engine->glm_mtp && !engine->tp.active;
+    (void)explicit_pool;
+#if defined(__linux__) && !defined(DS4_ROCM_BUILD)
+    /* Refuse a graph that cannot fit before allocating any of it. Once
+     * allocated, a graph that crosses the reserve has already taken that
+     * VRAM from the display. The plan is an upper bound on the graph. */
+    if (!ds4_gpu_device_is_spark()) {
+        const uint64_t reserve = m5_vram_reserve_env();
+        const uint64_t available = ds4_gpu_tier_free_vram(0);
+        const ds4_context_memory plan = mistral5_context_memory_plan(ctx_cap, (uint32_t)T,
+                                                                     engine->ssd_streaming, false);
+        /* The plan's logits cover three rows; a diagnostic graph keeps one
+         * row per batch token. Count the predictor as allocated below. */
+        uint64_t graph = plan.raw_bytes + plan.compressed_bytes + plan.scratch_bytes +
+            ((uint64_t)logit_rows * V + T * K * LD) * sizeof(float) +
+            ds4_gpu_m5_batch_scratch_bytes((uint32_t)T, (uint32_t)K, (uint32_t)NE,
+                                           (uint32_t)LD, (uint32_t)FE, (uint32_t)FD);
+        if (mtp_graph) {
+            const uint64_t gdp_s = (uint64_t)g_ds4_m5.gdp_v_head * g_ds4_m5.gdp_qk_head_dim * g_ds4_m5.gdp_v_head_dim;
+            uint64_t mtp = 8u * E + FD + V;
+            if (w->m5_mtp_attn_q) {
+                mtp += 2u * (uint64_t)ctx_cap * KV_DIM;
+                if (g_ds4_m5.dsa_n_head > 0 && w->m5_mtp_idx_wq_b) mtp += (uint64_t)ctx_cap * g_ds4_m5.dsa_head_dim;
+            }
+            for (uint32_t il = 0; il < g_ds4_m5.n_blocks; il++)
+                if (ds4_m5_is_gdp(il)) mtp += gdp_s + HT * (QK_DIM + NH * QK_DIM + NH * V_DIM);
+            graph += mtp * sizeof(float);
+        }
+        const uint64_t pair = g->ssd_up_exp_bytes + g->ssd_dn_exp_bytes;
+        const uint64_t pool = g->ssd_streaming ?
+            (explicit_pool ? (uint64_t)g->ssd_n_slots : K) * pair + T * K * sizeof(int32_t) : 0;
+        const uint64_t need = graph + pool;
+        if (getenv("DS4_M5_PROFILE"))
+            fprintf(stderr, "ds4: m5 graph plan: %.3f GiB (kv %.3f, state %.3f, scratch %.3f) "
+                            "with %.2f GiB free before allocating it\n",
+                    (double)graph / 1073741824.0, (double)plan.raw_bytes / 1073741824.0,
+                    (double)plan.compressed_bytes / 1073741824.0, (double)plan.scratch_bytes / 1073741824.0,
+                    (double)available / 1073741824.0);
+        /* With a reserve configured, an unreadable free count refuses too. */
+        if ((reserve && !available) ||
+            (available && (available < reserve || available - reserve < need))) {
+            fprintf(stderr, "ds4: Mistral 5 needs %.2f GiB of VRAM for a %u-token context, a %llu-token batch "
+                            "and %.2f GiB of experts; %.2f GiB is free%s\n",
+                    (double)need / 1073741824.0, ctx_cap, (unsigned long long)T,
+                    (double)pool / 1073741824.0, (double)available / 1073741824.0,
+                    reserve ? " and DS4_CUDA_VRAM_RESERVE_GB keeps part of it" : "");
+            if (g->ssd_streaming && g->ssd_direct_fd >= 0) close(g->ssd_direct_fd);
+            g->ssd_direct_fd = -1;
+            return false;
+        }
+    }
+#endif
+
     bool ok = true;
     for (uint32_t il = 0; il < g_ds4_m5.n_blocks && ok; il++) {
         if (ds4_m5_is_attn(il)) {
@@ -78867,7 +78929,9 @@ static bool m5_graph_alloc(ds4_m5_gpu_graph *g, const ds4_model *m, const ds4_we
         ok = ok && g->idx_qin && g->idx_qi && g->idx_ki_raw && g->idx_wi && g->idx_scores && g->idx_sel;
     }
 
-    if (ok && DS4_N_NEXTN_PREDICT > 0) {
+    /* The predictor's KV grows with the context like a trunk layer's.
+     * Allocate it only for an engine that will draft with it. */
+    if (ok && mtp_graph) {
         g->mtp_h      = m5_alloc_f32(2u * E);
         g->mtp_e_raw  = m5_alloc_f32(E);
         g->mtp_cat    = m5_alloc_f32(2u * E);
@@ -78899,12 +78963,35 @@ static bool m5_graph_alloc(ds4_m5_gpu_graph *g, const ds4_model *m, const ds4_we
         }
     }
 
+    /* Its size depends only on the batch; take it before reading free VRAM. */
+    if (ok && g->ssd_streaming) {
+        g->ssd_slots_gpu = m5_alloc_i32(T * K);
+        ok = g->ssd_slots_gpu != NULL;
+    }
 #if defined(__linux__) && !defined(DS4_ROCM_BUILD)
+    /* So does the batch scratch the CUDA kernels would otherwise allocate
+     * during the first forward, after the pool. */
+    ok = ok && ds4_gpu_m5_reserve_batch_scratch((uint32_t)T, (uint32_t)K, (uint32_t)NE,
+                                                (uint32_t)LD, (uint32_t)FE, (uint32_t)FD) != 0;
+    const bool live_pool = g->ssd_streaming && DS4_MODEL_VARIANT == DS4_VARIANT_MISTRAL5_NANO &&
+        !engine->tp.active && !explicit_pool && !ds4_gpu_device_is_spark();
+    /* A pool not sized from free VRAM keeps its size; it still has to
+     * leave the reserve. */
+    if (ok && g->ssd_streaming && !live_pool && !ds4_gpu_device_is_spark()) {
+        const uint64_t reserve = m5_vram_reserve_env();
+        const uint64_t available = ds4_gpu_tier_free_vram(0);
+        const uint64_t need = (uint64_t)g->ssd_n_slots * (g->ssd_up_exp_bytes + g->ssd_dn_exp_bytes);
+        if (reserve && (!available || available < reserve || available - reserve < need)) {
+            fprintf(stderr, "ds4: a %u-expert Mistral 5 pool needs %.2f GiB; %.2f GiB of VRAM is free "
+                            "and DS4_CUDA_VRAM_RESERVE_GB keeps %.2f GiB\n",
+                    g->ssd_n_slots, (double)need / 1073741824.0,
+                    (double)available / 1073741824.0, (double)reserve / 1073741824.0);
+            ok = false;
+        }
+    }
     /* Query after KV, recurrent state and predictor scratch are resident.
      * Explicit budgets and rank-local TP plans must stay unchanged. */
-    if (ok && g->ssd_streaming && DS4_MODEL_VARIANT == DS4_VARIANT_MISTRAL5_NANO &&
-        !engine->tp.active && !engine->ssd_streaming_cache_experts &&
-        !engine->ssd_streaming_cache_bytes && !ds4_gpu_device_is_spark()) {
+    if (ok && live_pool) {
         const uint64_t available = ds4_gpu_tier_free_vram(0);
         /* A desktop GPU may need a fixed amount left for the display. */
         const uint64_t reserve = m5_vram_reserve_env();
@@ -78931,7 +79018,6 @@ static bool m5_graph_alloc(ds4_m5_gpu_graph *g, const ds4_model *m, const ds4_we
             g->ssd_keep_per_layer = (uint32_t)((g->ssd_n_slots - NE) / (n_moe - 1));
         g->ssd_up_pool      = ds4_gpu_tensor_alloc((uint64_t)g->ssd_n_slots * g->ssd_up_exp_bytes);
         g->ssd_dn_pool      = ds4_gpu_tensor_alloc((uint64_t)g->ssd_n_slots * g->ssd_dn_exp_bytes);
-        g->ssd_slots_gpu    = m5_alloc_i32(T * K);
         g->ssd_slot_key     = xmalloc((size_t)g->ssd_n_slots * sizeof(int32_t));
         g->ssd_slot_lru     = xcalloc((size_t)g->ssd_n_slots, sizeof(uint64_t));
         g->ssd_lru_prev     = xmalloc((size_t)g->ssd_n_slots * sizeof(int32_t));
@@ -82834,6 +82920,14 @@ static int ds4_engine_open_internal(ds4_engine **out,
         return 1;
     }
     config_validate_model(&e->model);
+#if !defined(DS4_NO_GPU) && !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
+    /* With a VRAM reserve, load every kernel before the expert pool reads
+     * free VRAM. Lazily loaded kernels would take their memory out of the
+     * reserve during the first forward. An explicit setting wins. */
+    if (ds4_model_is_mistral5() && opt->ssd_streaming && opt->backend == DS4_BACKEND_CUDA &&
+        m5_vram_reserve_env())
+        setenv("CUDA_MODULE_LOADING", "EAGER", 0);
+#endif
 #if defined(__APPLE__) && !defined(DS4_NO_GPU)
     /* V4.1's model views are read-only to the GPU: untracked by default */
     if (e->backend == DS4_BACKEND_METAL)
@@ -84898,18 +84992,23 @@ static int ds4_engine_vision_encode_image(
             const uint64_t free_now = ds4_gpu_tier_free_vram(0);
             const uint64_t reserve = m5_vram_reserve_env();
             const uint64_t bytes = e->vision_model.size - e->vision_model.tensor_data_pos;
+            /* DS4_MISTRAL5_VISION_CPU keeps the encoder's VRAM for the context. */
+            const bool cpu_only = getenv("DS4_MISTRAL5_VISION_CPU") != NULL;
             keep_free = reserve ? reserve : free_now / 5u;
-            if (!e->vision_map_ready && free_now > keep_free && free_now - keep_free >= bytes) {
+            if (!e->vision_map_ready && !cpu_only && free_now > keep_free && free_now - keep_free >= bytes) {
                 e->vision_map_ready = ds4_gpu_set_aux_model_map_range(
                         e->vision_model.map, e->vision_model.size,
                         e->vision_model.tensor_data_pos, bytes) != 0;
             }
             if (!e->vision_map_ready && !e->vision_cpu_noted) {
                 e->vision_cpu_noted = true;
-                fprintf(stderr, "ds4: Mistral 5 vision runs on the CPU: the encoder needs %.2f GiB "
-                                "and %.2f GiB of %.2f GiB free VRAM stays free\n",
-                        (double)bytes / 1073741824.0, (double)keep_free / 1073741824.0,
-                        (double)free_now / 1073741824.0);
+                if (cpu_only)
+                    fprintf(stderr, "ds4: Mistral 5 vision runs on the CPU: DS4_MISTRAL5_VISION_CPU is set\n");
+                else
+                    fprintf(stderr, "ds4: Mistral 5 vision runs on the CPU: the encoder needs %.2f GiB "
+                                    "and %.2f GiB of %.2f GiB free VRAM stays free\n",
+                            (double)bytes / 1073741824.0, (double)keep_free / 1073741824.0,
+                            (double)free_now / 1073741824.0);
             }
         }
 #endif

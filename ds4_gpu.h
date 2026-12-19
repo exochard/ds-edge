@@ -4250,6 +4250,12 @@ int ds4_gpu_m5_moe_experts_down_accum_tensor(
         const void *model_map, uint64_t model_size, uint64_t w_dn_offset, uint32_t weight_type,
         uint32_t n_tokens, uint32_t n_experts, uint32_t top_k,
         uint32_t ff_exp, uint32_t latent_dim);
+/* CUDA: peak scratch a Mistral 5 batch of n_tokens takes after the graph
+ * is allocated, and a call that takes it up front and keeps it. */
+uint64_t ds4_gpu_m5_batch_scratch_bytes(uint32_t n_tokens, uint32_t top_k, uint32_t n_experts,
+                                        uint32_t latent_dim, uint32_t ff_exp, uint32_t dense_in);
+int ds4_gpu_m5_reserve_batch_scratch(uint32_t n_tokens, uint32_t top_k, uint32_t n_experts,
+                                     uint32_t latent_dim, uint32_t ff_exp, uint32_t dense_in);
 int ds4_gpu_m5_moe_experts_up_sqrelu_buf_tensor(
         ds4_gpu_tensor *h_out, const ds4_gpu_tensor *latent, const ds4_gpu_tensor *slot_idx,
         const ds4_gpu_tensor *w_up_pool, uint32_t weight_type,

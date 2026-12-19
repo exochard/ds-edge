@@ -1273,12 +1273,12 @@ def test_vision_multimodal_parity(tmp: str) -> None:
             assert streamed.stdout == p_ssd.stdout
             # Streaming uploads the encoder with the first image. With room
             # to spare it must still run on the GPU.
-            assert b"vision runs on the CPU" not in streamed.stderr, streamed.stderr
+            assert b"on the CPU" not in streamed.stderr, streamed.stderr
             if gpu_flag == "--cuda":
                 assert b"auxiliary model" in streamed.stderr, streamed.stderr
-                # A reserve larger than any card keeps the encoder on the CPU.
+                # A streamed session can keep the encoder on the CPU.
                 on_cpu = run([DS4_BIN, gpu_flag, "--ssd-streaming", "--ssd-streaming-cache-experts",
-                              "8", *embedded], env={**lock_env, "DS4_CUDA_VRAM_RESERVE_GB": "100000"},
+                              "8", *embedded], env={**lock_env, "DS4_MISTRAL5_VISION_CPU": "1"},
                              binary=True)
                 assert b"vision runs on the CPU" in on_cpu.stderr, on_cpu.stderr
                 assert b"auxiliary model" not in on_cpu.stderr, on_cpu.stderr
@@ -1288,6 +1288,17 @@ def test_vision_multimodal_parity(tmp: str) -> None:
                 assert on_cpu.stdout and on_cpu.stdout != text_ssd.stdout, f"{label}: CPU image had no effect"
                 if llm_quant == "f32":
                     assert on_cpu.stdout == p_ssd.stdout, f"{label}: CPU vision fallback mismatch"
+                # A reserve larger than the card refuses the graph before
+                # allocating any of it, even with an explicit expert budget.
+                refused = subprocess.run(
+                    [DS4_BIN, gpu_flag, "--ssd-streaming", "--ssd-streaming-cache-experts", "8",
+                     "-m", llm_gguf, "-p", "Describe", "--nothink", "-n", "4", "--temp", "0",
+                     "--ctx", "64"],
+                    env={**os.environ, **lock_env, "DS4_CUDA_VRAM_RESERVE_GB": "100000"},
+                    capture_output=True)
+                assert refused.returncode != 0, refused.stderr
+                assert b"of VRAM for a 64-token context" in refused.stderr, refused.stderr
+                assert b"SSD expert cache:" not in refused.stderr, refused.stderr
         print(f"[PASS] vision_multimodal_parity ({label}): grid=3x2, img1!=img2!=text, built-in == sidecar")
 
 

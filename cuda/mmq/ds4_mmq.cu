@@ -2686,6 +2686,15 @@ extern "C" int ds4_mmq_mxfp4_moe(
                                              n_tokens, n_experts, n_expert_used, stream);
 }
 
+/* Stream-ordered pool bytes of the Q8_1 activation copy one MMQ call over
+ * `rows` rows of width `k` takes, as computed by the dense and MoE paths. */
+extern "C" uint64_t ds4_mmq_q8_1_scratch_bytes(int64_t rows, int64_t k) {
+    const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+    const int64_t padded = GGML_PAD(k, MATRIX_ROW_PADDING);
+    return (uint64_t)(rows * padded * (int64_t)sizeof(block_q8_1_mmq) / (4 * QK8_1)) +
+           (uint64_t)get_mmq_x_max_host(cc) * sizeof(block_q8_1_mmq);
+}
+
 extern "C" int ds4_mmq_mxfp4_moe_bounded(
         const void * W, const float * X, const int32_t * ids, float * out,
         int M, int K, int n_tokens, int n_experts, int n_expert_used,

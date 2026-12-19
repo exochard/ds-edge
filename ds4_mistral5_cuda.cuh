@@ -1763,6 +1763,73 @@ extern "C" int ds4_gpu_m5_moe_experts_up_sqrelu_tensor(
     return m5_gpu::dispatch_quant(weight_type, fn) && m5_gpu::ok_launch("Mistral 5 moe_up");
 }
 
+/* Peak stream-ordered pool use of one Mistral 5 layer at a batch of
+ * n_tokens: the MXFP4 routed up and down MMQ (their gathered Q8_1 inputs
+ * and expert work maps) or the widest dense Q8_0 MMQ, whichever is larger.
+ * The calls run one after another, so the peak is their maximum. */
+extern "C" uint64_t ds4_gpu_m5_batch_scratch_bytes(uint32_t n_tokens, uint32_t top_k, uint32_t n_experts,
+                                                   uint32_t latent_dim, uint32_t ff_exp, uint32_t dense_in) {
+#ifndef __HIP_PLATFORM_AMD__
+    const int64_t rows = (int64_t)n_tokens * top_k;
+    const uint64_t ids = (uint64_t)(2 * rows + n_experts + 1) * sizeof(int32_t);
+    uint64_t peak = ds4_mmq_q8_1_scratch_bytes(n_tokens, dense_in);
+    const uint64_t up = ids + ds4_mmq_q8_1_scratch_bytes(rows, latent_dim);
+    const uint64_t down = ids + ds4_mmq_q8_1_scratch_bytes(rows, ff_exp);
+    if (up > peak) peak = up;
+    if (down > peak) peak = down;
+    return peak;
+#else
+    (void)n_tokens; (void)top_k; (void)n_experts; (void)latent_dim; (void)ff_exp; (void)dense_in;
+    return 0;
+#endif
+}
+
+/* Take a batch's scratch now: the routed down projection's partials and
+ * the pool's peak, retained by raising its release threshold. A caller
+ * that sizes a cache from free VRAM afterwards then sees that cost
+ * instead of losing it from its reserve during the first forward. */
+extern "C" int ds4_gpu_m5_reserve_batch_scratch(uint32_t n_tokens, uint32_t top_k, uint32_t n_experts,
+                                                uint32_t latent_dim, uint32_t ff_exp, uint32_t dense_in) {
+#ifndef __HIP_PLATFORM_AMD__
+    const cudaStream_t stream = cuda_decode_stream();
+    if (!g_quality_mode && (ff_exp % 256u) == 0u && cuda_use_mxfp4_mmq() &&
+        !m5_gpu::mmq_down_scratch((size_t)n_tokens * top_k * latent_dim * sizeof(float), stream))
+        return 0;
+    const uint64_t bytes = ds4_gpu_m5_batch_scratch_bytes(n_tokens, top_k, n_experts,
+                                                          latent_dim, ff_exp, dense_in);
+    int dev = 0;
+    cudaMemPool_t pool;
+    uint64_t threshold = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess ||
+        cudaDeviceGetDefaultMemPool(&pool, dev) != cudaSuccess ||
+        cudaMemPoolGetAttribute(pool, cudaMemPoolAttrReleaseThreshold, &threshold) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return 1; /* no asynchronous pool: nothing to retain */
+    }
+    void *p = NULL;
+    if (cudaMallocAsync(&p, (size_t)bytes, stream) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return 0;
+    }
+    /* The pool maps whole chunks and trims to the threshold at each sync.
+     * Retain what it actually reserved, or the next peak maps a new chunk. */
+    uint64_t reserved = 0;
+    if (cudaMemPoolGetAttribute(pool, cudaMemPoolAttrReservedMemCurrent, &reserved) != cudaSuccess ||
+        reserved < bytes)
+        reserved = bytes;
+    if (threshold < reserved &&
+        cudaMemPoolSetAttribute(pool, cudaMemPoolAttrReleaseThreshold, &reserved) != cudaSuccess) {
+        (void)cudaGetLastError();
+        (void)cudaFreeAsync(p, stream);
+        return 0;
+    }
+    return cudaFreeAsync(p, stream) == cudaSuccess && cudaStreamSynchronize(stream) == cudaSuccess;
+#else
+    (void)n_tokens; (void)top_k; (void)n_experts; (void)latent_dim; (void)ff_exp; (void)dense_in;
+    return 1;
+#endif
+}
+
 extern "C" int ds4_gpu_m5_moe_experts_up_sqrelu_buf_tensor(
         ds4_gpu_tensor *h_out, const ds4_gpu_tensor *latent, const ds4_gpu_tensor *slot_idx,
         const ds4_gpu_tensor *w_up_pool, uint32_t weight_type,

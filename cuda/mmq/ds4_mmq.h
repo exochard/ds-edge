@@ -350,6 +350,9 @@ int ds4_mmq_mxfp4_moe(
     int             n_expert_used,
     cudaStream_t    stream);
 
+// Pool bytes of the Q8_1 activation copy for `rows` rows of width `k`.
+uint64_t ds4_mmq_q8_1_scratch_bytes(int64_t rows, int64_t k);
+
 // As above, with a known upper bound on the rows assigned to one expert.
 // Only the launch grid is shortened. The activation and output layouts stay the same.
 int ds4_mmq_mxfp4_moe_bounded(
