@@ -1304,19 +1304,24 @@ static uint64_t m5_cache_elem_bytes(uint32_t type) {
 
 /* DS4_M5_KV_TYPE and DS4_M5_INDEX_TYPE take f32 (the default) or f16.
  * Only the CUDA graph stores half rows. */
+/* CUDA stores the Mistral 5 attention and index caches as FP16; f32 is the
+ * switch that checks it against full precision.  Other backends store f32. */
 static uint32_t m5_cache_type_env(const char *name) {
-    const char *s = getenv(name);
-    if (!s || !s[0] || !strcmp(s, "f32")) return DS4_GPU_M5_CACHE_F32;
-    if (!strcmp(s, "f16")) {
 #if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD) && !defined(DS4_NO_GPU)
-        return DS4_GPU_M5_CACHE_F16;
+    const uint32_t backend_default = DS4_GPU_M5_CACHE_F16;
 #else
-        fprintf(stderr, "ds4: %s=f16 needs the CUDA backend; storing f32\n", name);
-        return DS4_GPU_M5_CACHE_F32;
+    const uint32_t backend_default = DS4_GPU_M5_CACHE_F32;
 #endif
+    const char *s = getenv(name);
+    if (!s || !s[0]) return backend_default;
+    if (!strcmp(s, "f32")) return DS4_GPU_M5_CACHE_F32;
+    if (!strcmp(s, "f16")) {
+        if (backend_default != DS4_GPU_M5_CACHE_F16)
+            fprintf(stderr, "ds4: %s=f16 needs the CUDA backend; storing f32\n", name);
+        return backend_default;
     }
     fprintf(stderr, "ds4: ignoring %s=%s; expected f32 or f16\n", name, s);
-    return DS4_GPU_M5_CACHE_F32;
+    return backend_default;
 }
 
 static bool ds4_model_is_mistral5(void) {

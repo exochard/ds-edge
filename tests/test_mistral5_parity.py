@@ -39,8 +39,11 @@ CONVERTER = os.path.join(REPO_ROOT, "gguf-tools", "mistral5_convert.py")
 
 def run(cmd: list[str], env: dict[str, str] | None = None, binary: bool = False) -> subprocess.CompletedProcess:
     full_env = os.environ.copy()
-    if env:
-        full_env.update(env)
+    for key, value in (env or {}).items():
+        if value is None:
+            full_env.pop(key, None)
+        else:
+            full_env[key] = value
     proc = subprocess.run(cmd, env=full_env, capture_output=True, text=not binary)
     if proc.returncode != 0:
         raise RuntimeError(
@@ -874,6 +877,10 @@ def test_f16_cache_parity(tmp: str) -> None:
         assert len(restored) == rows_expected, restored
         assert restored == replayed, f"{model}: FP16 snapshot restore differs from prefix replay"
         assert restored != bench_hashes(model, frontiers, full), f"{model}: FP16 setting had no effect"
+    # Unset, both settings store FP16 on CUDA.
+    unset = {"DS4_M5_KV_TYPE": None, "DS4_M5_INDEX_TYPE": None}
+    assert bench_hashes(iq2, (64, 112, 48), unset) == bench_hashes(iq2, (64, 112, 48), half), \
+        "CUDA default storage is not FP16"
 
     # Both rows of an MTP verification read the typed caches, across 256
     # keys and the switch to 265 selected keys.
@@ -1545,6 +1552,11 @@ def test_tensor_parallel_parity(tmp: str) -> None:
 
 
 def main() -> None:
+    # The comparisons with the CPU reference are sized for FP32 caches.
+    # test_f16_cache_parity pins its own storage and checks the CUDA FP16
+    # default against them.
+    os.environ["DS4_M5_KV_TYPE"] = "f32"
+    os.environ["DS4_M5_INDEX_TYPE"] = "f32"
     with tempfile.TemporaryDirectory(prefix="ds4_m5_test_") as tmp:
         seq8 = [1, 65, 66, 67, 68, 69, 70, 71]
         run_parity_case(tmp, "f32_score_dense", "f32", None, "score", False, seq8, 1e-5, 0.999999, True)
