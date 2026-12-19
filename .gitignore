@@ -24,6 +24,7 @@
 /tools/streaming_storage_check.sh
 /tests/test_native_runtime.py
 /tests/test_ssd_cache
+/tests/test_mistral5_readers
 /core
 /core.*
 /tests/test_engine_mgpu_placement
