@@ -1,7 +1,8 @@
-/* Mistral 5 DSA decode selection: the decode scorer and the wide top-k must
- * reproduce the generic scorer and the one-block top-k exactly, scores bit
- * for bit and selected positions in the same order, including ties at the
- * threshold, chunk edges and captured-graph positions.
+/* Mistral 5 DSA selection: the decode and tiled prefill scorers and the wide
+ * top-k must reproduce the earlier scorers and the one-block top-k exactly,
+ * scores bit for bit and selected positions in the same order, including
+ * ties at the threshold, chunk and tile edges, the dense-window boundary
+ * and captured-graph positions.
  *
  *   test_cuda_m5_dsa                              run the checks
  *   test_cuda_m5_dsa --time [--rows N] [keys...]  time both kernel sets */
@@ -166,6 +167,13 @@ static void run_checks() {
                 compare(in1, 40000, 40001 * sizeof(float), d_pos0);
                 free_inputs(in2);
                 free_inputs(in1);
+                if (heads != 4) continue;
+                /* Prefill tiles, across the dense window and partial tiles. */
+                for (uint32_t rows : {8u, 33u, 97u}) {
+                    inputs in = make_inputs(4, rows, 131072, half, p);
+                    for (uint32_t pos0 : {2040u, 6000u, 40000u}) compare(in, pos0, SCORE_BYTES, NULL);
+                    free_inputs(in);
+                }
             }
         }
     }

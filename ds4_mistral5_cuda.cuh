@@ -571,6 +571,89 @@ __global__ void dsa_scores_prefill(float *scores, const float *qi, const float *
     }
 }
 
+/* Prefill scores in register tiles: a block scores 64 keys for 32 queries,
+ * each thread 4 keys x 2 queries x 4 heads, with both staged 32 dimensions
+ * at a time in shared memory. Each product still adds its 128 components
+ * in order, so the scores match dsa_scores_prefill bit for bit. */
+__device__ __forceinline__ void dsa_load8(const __half *p, uint64_t i, float *v) {
+    const uint4 u = *(const uint4 *)(p + i);
+    const __half2 *h = (const __half2 *)&u;
+#pragma unroll
+    for (int k = 0; k < 4; k++) {
+        const float2 f = __half22float2(h[k]);
+        v[2*k] = f.x; v[2*k+1] = f.y;
+    }
+}
+__device__ __forceinline__ void dsa_load8(const float *p, uint64_t i, float *v) {
+    const float4 a = *(const float4 *)(p + i), b = *(const float4 *)(p + i + 4);
+    v[0] = a.x; v[1] = a.y; v[2] = a.z; v[3] = a.w;
+    v[4] = b.x; v[5] = b.y; v[6] = b.z; v[7] = b.w;
+}
+
+template<typename C>
+__global__ __launch_bounds__(256) void dsa_scores_tiled(float *scores, const float *qi, const float *wi,
+        const C *keys, uint32_t T, uint32_t pos0, uint32_t top_k, uint32_t stride) {
+    constexpr uint32_t KT = 64, QT = 32, DC = 32;
+    const uint32_t first = blockIdx.x * KT, q0 = blockIdx.y * QT;
+    const uint32_t end = pos0 + min(T, q0 + QT);
+    if (end <= top_k || first >= end) return;
+    __shared__ __align__(16) float ks[DC][KT + 4];
+    __shared__ __align__(16) float qs[DC][QT * 4 + 4];
+    const uint32_t tid = threadIdx.x, tx = tid % 16u, ty = tid / 16u;
+    float acc[2][4][4] = {};
+    for (uint32_t dc = 0; dc < 128u; dc += DC) {
+        {
+            const uint32_t kk = tid / 4u, part = tid % 4u, j = first + kk;
+            float v[8] = {};
+            if (j < end) dsa_load8(keys, (uint64_t)j * 128u + dc + part * 8u, v);
+#pragma unroll
+            for (int i = 0; i < 8; i++) ks[part * 8u + i][kk] = v[i];
+        }
+#pragma unroll
+        for (uint32_t r = 0; r < 4u; r++) {
+            const uint32_t slot = tid + r * 256u, qh = slot / 8u, part = slot % 8u;
+            const uint32_t q = q0 + qh / 4u;
+            const float4 v = q < T ? *(const float4 *)(qi + ((uint64_t)q * 4u + qh % 4u) * 128u + dc + part * 4u)
+                                   : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            qs[part * 4u][qh] = v.x; qs[part * 4u + 1][qh] = v.y;
+            qs[part * 4u + 2][qh] = v.z; qs[part * 4u + 3][qh] = v.w;
+        }
+        __syncthreads();
+#pragma unroll 8
+        for (uint32_t d = 0; d < DC; d++) {
+            const float4 k = *(const float4 *)&ks[d][tx * 4u];
+            const float kv[4] = {k.x, k.y, k.z, k.w};
+#pragma unroll
+            for (int r = 0; r < 2; r++) {
+                const float4 a = *(const float4 *)&qs[d][(ty * 2u + r) * 4u];
+                const float qv[4] = {a.x, a.y, a.z, a.w};
+#pragma unroll
+                for (int h = 0; h < 4; h++) {
+#pragma unroll
+                    for (int c = 0; c < 4; c++) acc[r][h][c] += qv[h] * kv[c];
+                }
+            }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int r = 0; r < 2; r++) {
+        const uint32_t q = q0 + ty * 2u + r;
+        if (q >= T || pos0 + q < top_k) continue;
+#pragma unroll
+        for (int c = 0; c < 4; c++) {
+            const uint32_t j = first + tx * 4u + c;
+            if (j > pos0 + q) continue;
+            float s = 0;
+#pragma unroll
+            for (int h = 0; h < 4; h++) {
+                if (acc[r][h][c] > 0) s += wi[q * 4u + h] * acc[r][h][c];
+            }
+            scores[(uint64_t)q * stride + j] = s;
+        }
+    }
+}
+
 /* 11a. DSA indexer score pass (stride-looped for static CUDA Graph launch grid) */
 template<typename C>
 __global__ void dsa_scores_kernel(float *scores, const float *qi, const float *wi,
@@ -1830,9 +1913,13 @@ namespace m5_gpu {
 template<typename C>
 static void dsa_score_keys(float *scores, const float *qi, const float *wi, const C *keys,
         uint32_t n_tokens, uint32_t pos0, uint32_t heads, uint32_t dim,
-        uint32_t top_k, uint32_t stride, bool decode, uint32_t span, int64_t scratch) {
+        uint32_t top_k, uint32_t stride, bool reference, bool decode, uint32_t span, int64_t scratch) {
     const uint32_t max_seq = pos0 + n_tokens;
-    if (!g_m5_d_pos0 && n_tokens >= 8 && dim == 128 && (heads == 4 || heads == 8)) {
+    if (!g_m5_d_pos0 && n_tokens >= 8 && dim == 128 && heads == 4 && !reference) {
+        const dim3 tiles((max_seq + 63u) / 64u, (n_tokens + 31u) / 32u);
+        dsa_scores_tiled<C><<<tiles, 256, 0, cuda_decode_stream()>>>(
+            scores, qi, wi, keys, n_tokens, pos0, top_k, stride);
+    } else if (!g_m5_d_pos0 && n_tokens >= 8 && dim == 128 && (heads == 4 || heads == 8)) {
         const uint32_t cols = (max_seq + 31u) / 32u;
         if (heads == 4) {
             const dim3 tiles(cols, (n_tokens + 31u) / 32u);
@@ -1888,11 +1975,12 @@ extern "C" int ds4_gpu_m5_dsa_select_tensor(
      * grids cover every row the index cache can hold. */
     const uint64_t cap = idx_k->bytes / (idx_head_dim * es);
     const uint32_t span = m5_gpu::g_m5_d_pos0 ? (uint32_t)(cap < stride ? cap : stride) : max_seq;
-    /* DS4_M5_DSA_REFERENCE=1 keeps the generic scorer and one top-k block
-     * per row, the kernels the decode path is checked against. */
-    const char *ref = getenv("DS4_M5_DSA_REFERENCE");
+    /* DS4_M5_DSA_REFERENCE=1 keeps the earlier scorers and one top-k block
+     * per row, the kernels the faster paths are checked against. */
+    const char *ref_env = getenv("DS4_M5_DSA_REFERENCE");
+    const bool ref = ref_env && ref_env[0] == '1';
     const bool decode = (m5_gpu::g_m5_d_pos0 || n_tokens < 8) && idx_head_dim == 128 &&
-                        (idx_heads == 4 || idx_heads == 8) && !(ref && ref[0] == '1');
+                        (idx_heads == 4 || idx_heads == 8) && !ref;
     /* The wide top-k keeps its histograms and counts past the scores at
      * the end of each row, where the buffer has room. */
     const uint32_t nblk = (span + M5_TOPK_CHUNK - 1u) / M5_TOPK_CHUNK;
@@ -1909,10 +1997,10 @@ extern "C" int ds4_gpu_m5_dsa_select_tensor(
     const float *q = (const float *)qi->ptr, *w = (const float *)wi->ptr;
     if (idx_type == DS4_GPU_M5_CACHE_F16)
         m5_gpu::dsa_score_keys(sc, q, w, (const __half *)idx_k->ptr,
-                               n_tokens, pos0, idx_heads, idx_head_dim, top_k, stride, decode, span, scratch);
+                               n_tokens, pos0, idx_heads, idx_head_dim, top_k, stride, ref, decode, span, scratch);
     else
         m5_gpu::dsa_score_keys(sc, q, w, (const float *)idx_k->ptr,
-                               n_tokens, pos0, idx_heads, idx_head_dim, top_k, stride, decode, span, scratch);
+                               n_tokens, pos0, idx_heads, idx_head_dim, top_k, stride, ref, decode, span, scratch);
     if (!m5_gpu::ok_launch("Mistral 5 dsa_scores")) return 0;
     if (!wide) {
         m5_gpu::dsa_topk_kernel<<<n_tokens, 256, 0, cuda_decode_stream()>>>(
