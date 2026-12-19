@@ -1241,7 +1241,7 @@ int ds4_mmq_dense_vec_impl(
         int M,
         int N,
         int K,
-        cudaStream_t stream);
+        cudaStream_t stream, const ds4_mmq_projection *proj = nullptr, int count = 1);
 }
 
 extern "C" int ds4_mmq_q8_0_dense(
@@ -3805,7 +3805,7 @@ int ds4_mmq_dense_vec_impl(
         int           M,
         int           N,
         int           K,
-        cudaStream_t  stream, const ds4_mmq_projection *proj = nullptr, int count = 1) {
+        cudaStream_t  stream, const ds4_mmq_projection *proj, int count) {
 
     if (!W || !X_f32 || !out_f32) {
         fprintf(stderr, "%s: null pointer\n", tag);
