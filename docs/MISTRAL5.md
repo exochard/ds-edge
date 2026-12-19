@@ -132,8 +132,11 @@ prefix. We select the same number of keys as before.
 By default we process up to 2,048 tokens at a time with the model in
 memory and 4,096 with SSD streaming. You can change this with
 `--prefill-chunk`. On a single GPU we try smaller batches if the default
-allocation fails. The context and the expert cache stay the same. An
-explicit batch size disables this retry.
+allocation fails. The context and the expert cache stay the same. With
+SSD streaming we also try a smaller batch when the expert cache, sized
+from the VRAM the rest leaves, would hold fewer experts than one layer
+has: the larger batch's scratch then goes to the cache. An explicit
+batch size disables both retries.
 
 Big batches are particularly useful with the SSD. Once we read an expert
 we can use it for all the tokens in the batch that need it. We also try
@@ -515,12 +518,15 @@ With a 131K-token context, FP16 halves the 2.5 GiB of caches.
 At a fixed 715-expert pool, decode stays at 9.6 tokens/s. Sizing the
 pool automatically gives 1116 experts and 11.1 tokens/s.
 
-A 350K-token context fits with FP16 caches. Pass `--prefill-chunk
-2048` as well: the default 4096-token batch needs 0.7 GiB more scratch,
-which leaves 438 experts, fewer than one layer holds. With 2048-token
-batches the pool has 709 experts. One session filled this way decoded
-at 10.5 tokens/s at a depth of 64K, 8.9 at 128K, 9.8 at 256K and 8.5 at
-344K. Filling it to 344K from empty took 19 minutes.
+A 350K-token context fits with FP16 caches. The default 4096-token
+batch needs 0.7 GiB more scratch than a 2048-token one, which leaves
+about 437 experts, fewer than one layer holds, so the session takes
+2048-token batches and a pool of about 708 experts. Before it did, such
+a session prefilled a 2K-token prompt at 27 tokens/s and read 535 GiB
+from the drive; now it takes 377 tokens/s and 49 GiB. One session
+filled with 2048-token batches decoded at 10.5 tokens/s at a depth of
+64K, 8.9 at 128K, 9.8 at 256K and 8.5 at 344K. Filling it to 344K from
+empty took 19 minutes.
 
 A session snapshot keeps the caches in the format they are stored in,
 so an FP16 checkpoint takes half the disk. A session that stores them

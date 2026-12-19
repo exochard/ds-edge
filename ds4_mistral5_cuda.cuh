@@ -286,9 +286,12 @@ __global__ void moe_down_weighted_sum_kernel(float *out, const float *down_slots
 }
 
 #ifndef __HIP_PLATFORM_AMD__
+static float *g_down_ptr[16] = {};
+static size_t g_down_cap[16] = {};
+
 static float *mmq_down_scratch(size_t need_bytes, cudaStream_t stream) {
-    static float *g_ptr[16] = {};
-    static size_t g_cap[16] = {};
+    float **g_ptr = g_down_ptr;
+    size_t *g_cap = g_down_cap;
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return NULL;
     if (g_ptr[dev] && g_cap[dev] >= need_bytes) return g_ptr[dev];
@@ -304,6 +307,14 @@ static float *mmq_down_scratch(size_t need_bytes, cudaStream_t stream) {
     g_ptr[dev] = p;
     g_cap[dev] = alloc_bytes;
     return p;
+}
+
+static void mmq_down_scratch_free(void) {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16 || !g_down_ptr[dev]) return;
+    (void)cudaFree(g_down_ptr[dev]);
+    g_down_ptr[dev] = NULL;
+    g_down_cap[dev] = 0;
 }
 #endif
 
@@ -2240,6 +2251,14 @@ extern "C" uint64_t ds4_gpu_m5_batch_scratch_bytes(uint32_t n_tokens, uint32_t t
 #endif
 }
 
+#ifndef __HIP_PLATFORM_AMD__
+/* The release threshold the first reservation raised, per device. */
+static struct {
+    cudaMemPool_t pool;
+    uint64_t previous;
+} g_m5_batch_hold[16];
+#endif
+
 /* Take a batch's scratch now: the routed down projection's partials and
  * the pool's peak, retained by raising its release threshold. A caller
  * that sizes a cache from free VRAM afterwards then sees that cost
@@ -2273,16 +2292,36 @@ extern "C" int ds4_gpu_m5_reserve_batch_scratch(uint32_t n_tokens, uint32_t top_
     if (cudaMemPoolGetAttribute(pool, cudaMemPoolAttrReservedMemCurrent, &reserved) != cudaSuccess ||
         reserved < bytes)
         reserved = bytes;
-    if (threshold < reserved &&
-        cudaMemPoolSetAttribute(pool, cudaMemPoolAttrReleaseThreshold, &reserved) != cudaSuccess) {
-        (void)cudaGetLastError();
-        (void)cudaFreeAsync(p, stream);
-        return 0;
+    if (threshold < reserved) {
+        if (cudaMemPoolSetAttribute(pool, cudaMemPoolAttrReleaseThreshold, &reserved) != cudaSuccess) {
+            (void)cudaGetLastError();
+            (void)cudaFreeAsync(p, stream);
+            return 0;
+        }
+        if (dev < 16 && !g_m5_batch_hold[dev].pool) g_m5_batch_hold[dev] = {pool, threshold};
     }
     return cudaFreeAsync(p, stream) == cudaSuccess && cudaStreamSynchronize(stream) == cudaSuccess;
 #else
     (void)n_tokens; (void)top_k; (void)n_experts; (void)latent_dim; (void)ff_exp; (void)dense_in;
     return 1;
+#endif
+}
+
+/* Give back what ds4_gpu_m5_reserve_batch_scratch took, so a graph sized
+ * for another batch sees that VRAM free. Only between graphs: the next
+ * forward of a live graph would take the scratch again unaccounted. */
+extern "C" void ds4_gpu_m5_release_batch_scratch(void) {
+#ifndef __HIP_PLATFORM_AMD__
+    (void)cudaStreamSynchronize(cuda_decode_stream());
+    m5_gpu::mmq_down_scratch_free();
+    int dev = 0;
+    if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 16 && g_m5_batch_hold[dev].pool) {
+        auto &hold = g_m5_batch_hold[dev];
+        (void)cudaMemPoolSetAttribute(hold.pool, cudaMemPoolAttrReleaseThreshold, &hold.previous);
+        (void)cudaMemPoolTrimTo(hold.pool, hold.previous);
+        hold = {};
+    }
+    (void)cudaGetLastError();
 #endif
 }
 

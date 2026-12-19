@@ -66993,6 +66993,8 @@ typedef struct {
     int             ssd_fd;
     uint32_t        ssd_max_rows; /* most assignments to any one slot this layer */
     uint32_t        ssd_n_slots;
+    bool            ssd_live_pool; /* sized from the VRAM the graph left */
+    bool            live;          /* counted in g_m5_graphs_live */
     uint32_t        ssd_keep_per_layer;
     uint64_t        ssd_up_exp_bytes;
     uint64_t        ssd_dn_exp_bytes;
@@ -78231,8 +78233,14 @@ static bool m5_mixer_input(ds4_m5_gpu_graph *g, const ds4_model *m,
     return true;
 }
 
+/* Allocated graphs. They share the process's batch scratch, so it can
+ * only be given back while none is live. */
+static uint32_t g_m5_graphs_live;
+
 static void m5_graph_free(ds4_m5_gpu_graph *g) {
     if (!g) return;
+    if (g->live) g_m5_graphs_live--;
+    g->live = false;
     ds4_gpu_decode_graphs_invalidate();
     if (g->ssd_streaming && getenv("DS4_M5_PROFILE")) {
         fprintf(stderr, "ds4: m5 ssd profile: hits=%llu misses=%llu (hit_rate=%.1f%%) wait_ms=%.1f io_ms=%.1f "
@@ -79269,6 +79277,7 @@ static bool m5_graph_alloc(ds4_m5_gpu_graph *g, const ds4_model *m, const ds4_we
         const uint64_t reserve = m5_vram_reserve_env();
         g->ssd_n_slots = ds4_ssd_live_cache_slots(available, reserve,
             g->ssd_up_exp_bytes + g->ssd_dn_exp_bytes, g->ssd_n_slots, (uint32_t)K);
+        g->ssd_live_pool = true;
         if (reserve)
             fprintf(stderr, "ds4: Mistral 5 expert pool sized from %.2f GiB free VRAM, keeping %.2f GiB free\n",
                     (double)available / 1073741824.0, (double)reserve / 1073741824.0);
@@ -79345,6 +79354,8 @@ static bool m5_graph_alloc(ds4_m5_gpu_graph *g, const ds4_model *m, const ds4_we
     }
 #endif
     m5_graph_reset(g);
+    g->live = true;
+    g_m5_graphs_live++;
     return true;
 }
 
@@ -86151,15 +86162,32 @@ int ds4_session_create(ds4_session **out, ds4_engine *e, int ctx_size) {
 #ifdef DS4_HAS_MISTRAL5_GPU
     if (ds4_model_is_mistral5()) {
         uint32_t cap = m5_prefill_cap((uint32_t)ctx_size, e->prefill_chunk, e->ssd_streaming);
-        while (!m5_graph_alloc(&s->m5_graph, &e->model, &e->weights, (uint32_t)ctx_size, cap, 1u, e)) {
+        for (;;) {
+            const bool ok = m5_graph_alloc(&s->m5_graph, &e->model, &e->weights, (uint32_t)ctx_size, cap, 1u, e);
+            /* A pool sized from free VRAM that cannot hold one layer's
+             * experts cuts the batch to slots / K tokens. A smaller batch
+             * leaves its scratch to the pool instead. */
+            const bool cut = ok && s->m5_graph.ssd_live_pool && s->m5_graph.ssd_n_slots < DS4_N_EXPERT;
+            if (ok && !cut) break;
             /* The larger default batch may no longer fit next to an existing
              * expert cache. Keep the requested context and cache intact.
              * Honor --prefill-chunk and never let two ranks pick different
              * batch sizes independently. */
             if (e->prefill_chunk || e->tp.active || cap <= 512) {
+                if (ok) break;
                 free(s);
                 return 1;
             }
+            if (cut) {
+                fprintf(stderr, "ds4: a %u-token prefill batch leaves %u expert slots, fewer than one layer's %u\n",
+                        cap, s->m5_graph.ssd_n_slots, (unsigned)DS4_N_EXPERT);
+                m5_graph_free(&s->m5_graph);
+            }
+#if defined(__linux__) && !defined(DS4_ROCM_BUILD)
+            /* The freed attempt's batch scratch stays reserved. Give it
+             * back, unless another session's graph still uses it. */
+            if (!g_m5_graphs_live) ds4_gpu_m5_release_batch_scratch();
+#endif
             cap = cap >= 1024 ? cap / 2 : 512;
             fprintf(stderr, "ds4: retrying Mistral 5 allocation with a %u-token prefill batch\n", cap);
         }
