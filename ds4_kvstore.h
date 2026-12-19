@@ -62,6 +62,9 @@ typedef struct {
     int continued_interval_tokens;
     int boundary_trim_tokens;
     int boundary_align_tokens;
+    /* Bytes the prompt must continue with after a visible-text key, for
+     * models whose visible keys stop before an unevaluated end token. */
+    const char *visible_key_tail;
 } ds4_kvstore_options;
 
 typedef struct {

@@ -11285,6 +11285,20 @@ static bool byte_prefix_match(const char *text, size_t text_len,
     return ds4_kvstore_byte_prefix_match(text, text_len, prefix, prefix_len);
 }
 
+/* Mistral 5 visible keys stop before the </s> that decoding never evaluated,
+ * so a byte prefix alone could also match an edited or extended turn. */
+static const char *visible_key_tail_for_syntax(server_model_syntax syntax) {
+    return syntax == SERVER_MODEL_SYNTAX_MISTRAL5 ? "</s>" : NULL;
+}
+
+static bool visible_key_tail_matches(const request *r, const char *text, size_t text_len,
+                                     size_t key_len) {
+    const char *tail = visible_key_tail_for_syntax(r->model_syntax);
+    if (!tail) return true;
+    const size_t n = strlen(tail);
+    return key_len <= text_len && text_len - key_len >= n && !memcmp(text + key_len, tail, n);
+}
+
 
 static void tokens_copy_prefix(ds4_tokens *dst, const ds4_tokens *src, int n) {
     ds4_kvstore_tokens_copy_prefix(dst, src, n);
@@ -11745,6 +11759,8 @@ static slot_reuse slot_probe_reuse_locked(server *s, server_slot *slot,
                           slot->responses_live.visible_len) &&
                       byte_prefix_match(vkey, vlen,
                           slot->responses_live.visible_text,
+                          slot->responses_live.visible_len) &&
+                      visible_key_tail_matches(req, vkey, vlen,
                           slot->responses_live.visible_len);
             if (ok) {
                 pr.kind = REUSE_RESPONSES_VISIBLE;
@@ -11811,6 +11827,8 @@ static slot_reuse slot_probe_reuse_locked(server *s, server_slot *slot,
                           slot->thinking_live.visible_len) &&
                       byte_prefix_match(vkey, vlen,
                           slot->thinking_live.visible_text,
+                          slot->thinking_live.visible_len) &&
+                      visible_key_tail_matches(req, vkey, vlen,
                           slot->thinking_live.visible_len);
             if (ok) {
                 pr.kind = REUSE_THINKING_VISIBLE;
@@ -12972,6 +12990,38 @@ static char *build_responses_visible_assistant_suffix(const request *r,
         buf_puts(&suffix, syntax == SERVER_MODEL_SYNTAX_MISTRAL5 ? "</s>" : "<｜end▁of▁sentence｜>");
     }
     return buf_take(&suffix);
+}
+
+/* Mistral 5 renders a past assistant turn as [THINK]reasoning[/THINK] only
+ * when the client replays the reasoning, and decoding stopped at </s>
+ * without evaluating it. The key is the prompt as the next request renders
+ * it, up to and without that </s>, so the next suffix evaluates it. Only a
+ * stop token leaves the live KV ending at the sampled turn. */
+static char *build_mistral_responses_visible_text(const request *r,
+                                                  const char *content,
+                                                  const char *reasoning,
+                                                  const tool_calls *calls,
+                                                  bool stopped_at_token,
+                                                  bool inside_thinking) {
+    if (!r || !r->prompt_text || !stopped_at_token || inside_thinking) return NULL;
+    const bool has_calls = calls && calls->len > 0;
+    if (!(content && content[0]) && !has_calls) return NULL;
+    const char *tag = "[THINK]";
+    const size_t pt_len = strlen(r->prompt_text), tag_len = strlen(tag);
+    const bool thinking = ds4_think_mode_enabled(r->think_mode);
+    if (thinking && (pt_len < tag_len ||
+                     memcmp(r->prompt_text + pt_len - tag_len, tag, tag_len) != 0)) return NULL;
+    const bool replay = thinking && r->reasoning_summary_emit && has_calls &&
+                        reasoning && reasoning[0];
+    buf visible = {0};
+    buf_append(&visible, r->prompt_text, thinking && !replay ? pt_len - tag_len : pt_len);
+    if (replay) {
+        buf_puts(&visible, reasoning);
+        buf_puts(&visible, "[/THINK]");
+    }
+    buf_puts(&visible, content ? content : "");
+    append_mistral_calls(&visible, calls);
+    return buf_take(&visible);
 }
 
 /* Clients can omit old assistant reasoning from later prompts, including Qwen
@@ -14721,8 +14771,25 @@ decode_again:
                  parsed_content ? parsed_content : (text.ptr ? text.ptr : ""),
                  parsed_reasoning, &parsed_calls, now_sec() - t0);
 
+    /* After a tool-error recovery the live KV also holds the failed call and
+     * the injected error, which the client never sees: no protocol state
+     * may continue from it. */
     if (j->req.api == API_RESPONSES) {
-        if (strcmp(final_finish, "error") && strcmp(final_finish, "length")) {
+        if (!dsml_recovery_attempted &&
+            strcmp(final_finish, "error") && strcmp(final_finish, "length") &&
+            j->req.model_syntax == SERVER_MODEL_SYNTAX_MISTRAL5) {
+            char *visible = build_mistral_responses_visible_text(&j->req,
+                parsed_content ? parsed_content : "", parsed_reasoning, &parsed_calls,
+                !strcmp(finish, "stop") && stop_token >= 0, thinking.inside);
+            if (visible) {
+                responses_live_remember(s, slot, visible,
+                                        parsed_calls.len ? &parsed_calls : NULL, &j->req);
+            } else {
+                responses_live_clear(s, slot);
+            }
+            free(visible);
+        } else if (!dsml_recovery_attempted &&
+                   strcmp(final_finish, "error") && strcmp(final_finish, "length")) {
             /* Store the post-turn visible transcript plus the live token
              * frontier.  The next Responses request may replay only this
              * visible surface, while the real session also contains hidden
@@ -14744,8 +14811,8 @@ decode_again:
         }
     }
     if (j->req.api == API_ANTHROPIC) {
-        if (parsed_calls.len && strcmp(final_finish, "error") &&
-            strcmp(final_finish, "length"))
+        if (parsed_calls.len && !dsml_recovery_attempted &&
+            strcmp(final_finish, "error") && strcmp(final_finish, "length"))
         {
             anthropic_live_remember(s, slot, &parsed_calls);
         } else {
@@ -16171,6 +16238,8 @@ int main(int argc, char **argv) {
     }
 
     if (cfg.kv_disk_dir) {
+        cfg.kv_cache.visible_key_tail =
+            visible_key_tail_for_syntax(server_model_syntax_for_engine(engine));
         kv_cache_open(&s.kv, cfg.kv_disk_dir, cfg.kv_disk_space_mb,
                       cfg.kv_cache_reject_different_quant, cfg.kv_cache);
     }
@@ -18677,6 +18746,33 @@ static void test_mistral5_tool_round_trip(void) {
     char *text_next = render_mistral5_chat_prompt_text(&text_msgs, "{\"name\":\"read\"}", r.think_mode);
     TEST_ASSERT(text_key && !strncmp(text_next, text_key, strlen(text_key)) &&
                 !strncmp(text_next + strlen(text_key), "</s>[INST]More", 14));
+    TEST_ASSERT(visible_key_tail_matches(&r, text_next, strlen(text_next), strlen(text_key)));
+    /* An edited answer still shares the key's bytes but not its boundary. */
+    text_items[1].content = "okay";
+    char *edited = render_mistral5_chat_prompt_text(&text_msgs, "{\"name\":\"read\"}", r.think_mode);
+    TEST_ASSERT(!strncmp(edited, text_key, strlen(text_key)) &&
+                !visible_key_tail_matches(&r, edited, strlen(edited), strlen(text_key)));
+    text_items[1].content = "ok";
+
+    /* Responses: the same key without replayed reasoning, the reasoning
+     * inside [THINK] when the client replays it, nothing unless decoding
+     * stopped at the stop token outside the reasoning. */
+    r.api = API_RESPONSES;
+    char *resp_key = build_mistral_responses_visible_text(&r, content, reason, &parsed, true, false);
+    TEST_ASSERT(resp_key && !strcmp(resp_key, call_key));
+    TEST_ASSERT(!build_mistral_responses_visible_text(&r, content, reason, &parsed, false, false));
+    TEST_ASSERT(!build_mistral_responses_visible_text(&r, content, reason, &parsed, true, true));
+    TEST_ASSERT(!build_mistral_responses_visible_text(&r, "", reason, NULL, true, false));
+    r.reasoning_summary_emit = true;
+    char *resp_replay = build_mistral_responses_visible_text(&r, content, reason, &parsed, true, false);
+    items[1].reasoning = reason;
+    char *replayed = render_mistral5_chat_prompt_text(&msgs, "{\"name\":\"read\"}", r.think_mode);
+    TEST_ASSERT(resp_replay && !strncmp(replayed, resp_replay, strlen(resp_replay)) &&
+                !strncmp(replayed + strlen(resp_replay), "</s>[TOOL_RESULTS]42", 20));
+    items[1].reasoning = NULL;
+    r.reasoning_summary_emit = false;
+    r.api = API_OPENAI;
+    free(edited); free(resp_key); free(resp_replay); free(replayed);
     free(call_key); free(next); free(text_key); free(text_next); free(r.prompt_text);
     free(full); free(tail); free(suffix); free(content); free(reason);
     buf_free(&raw);
@@ -22010,10 +22106,9 @@ static void test_kv_stub_file(const char *dir, const char *sha,
     free(path);
 }
 
-static void test_kv_text_stub_file_model(const char *dir, const char *text,
-                                         uint8_t model_id, uint8_t reason,
-                                         uint32_t tokens,
-                                         uint64_t payload_bytes) {
+static void test_kv_text_stub_file_ext(const char *dir, const char *text,
+                                       uint8_t model_id, uint8_t reason, uint8_t ext_flags,
+                                       uint32_t tokens, uint64_t payload_bytes) {
     char sha[41];
     sha1_bytes_hex(text, strlen(text), sha);
     char name[44];
@@ -22027,7 +22122,7 @@ static void test_kv_text_stub_file_model(const char *dir, const char *text,
     }
 
     uint8_t h[KV_CACHE_FIXED_HEADER];
-    ds4_kvstore_fill_header(h, model_id, 2, reason, 0, tokens, 0,
+    ds4_kvstore_fill_header(h, model_id, 2, reason, ext_flags, tokens, 0,
                             32768, 100, 100, payload_bytes);
     uint8_t text_len[4];
     le_put32(text_len, (uint32_t)strlen(text));
@@ -22041,10 +22136,56 @@ static void test_kv_text_stub_file_model(const char *dir, const char *text,
     free(path);
 }
 
+static void test_kv_text_stub_file_model(const char *dir, const char *text,
+                                         uint8_t model_id, uint8_t reason,
+                                         uint32_t tokens,
+                                         uint64_t payload_bytes) {
+    test_kv_text_stub_file_ext(dir, text, model_id, reason, 0, tokens, payload_bytes);
+}
+
 static void test_kv_text_stub_file(const char *dir, const char *text,
                                    uint8_t reason,
                                    uint32_t tokens, uint64_t payload_bytes) {
     test_kv_text_stub_file_model(dir, text, 0, reason, tokens, payload_bytes);
+}
+
+/* A visible key that stops before an unevaluated end token matches only a
+ * prompt that continues with that token; token-text keys are unaffected. */
+static void test_kv_cache_visible_key_tail(void) {
+    char tmpl[] = "/tmp/ds4-kv-visible-tail-test.XXXXXX";
+    char *dir = mkdtemp(tmpl);
+    TEST_ASSERT(dir != NULL);
+    if (!dir) return;
+    const char *base = "[INST]Hi[/INST]";
+    const char *visible = "[INST]Hi[/INST]ok";
+    test_kv_text_stub_file(dir, base, KV_REASON_COLD, 512, 0);
+    test_kv_text_stub_file_ext(dir, visible, 0, KV_REASON_COLD, KV_EXT_THINKING_VISIBLE, 768, 0);
+
+    kv_disk_cache kc = {0};
+    kc.enabled = true;
+    kc.dir = xstrdup(dir);
+    kc.opt = kv_cache_default_options();
+    int idx = kv_cache_find_text_prefix(&kc, "[INST]Hi[/INST]okay</s>[INST]More", 2, 32768);
+    TEST_ASSERT(idx >= 0 && kc.entry[idx].tokens == 768);
+    kc.opt.visible_key_tail = "</s>";
+    idx = kv_cache_find_text_prefix(&kc, "[INST]Hi[/INST]okay</s>[INST]More", 2, 32768);
+    TEST_ASSERT(idx >= 0 && kc.entry[idx].tokens == 512);
+    idx = kv_cache_find_text_prefix(&kc, "[INST]Hi[/INST]ok</s>[INST]More", 2, 32768);
+    TEST_ASSERT(idx >= 0 && kc.entry[idx].tokens == 768);
+    idx = kv_cache_find_text_prefix(&kc, "[INST]Hi[/INST]ok</", 2, 32768);
+    TEST_ASSERT(idx >= 0 && kc.entry[idx].tokens == 512);
+    kv_cache_close(&kc);
+
+    const char *texts[] = {base, visible};
+    for (int i = 0; i < 2; i++) {
+        char sha[41], name[44];
+        sha1_bytes_hex(texts[i], strlen(texts[i]), sha);
+        snprintf(name, sizeof(name), "%.40s.kv", sha);
+        char *path = path_join(dir, name);
+        unlink(path);
+        free(path);
+    }
+    rmdir(dir);
 }
 
 static void test_kv_cache_lookup_uses_longest_text_prefix(void) {
@@ -23440,6 +23581,7 @@ static void ds4_server_unit_tests_run(void) {
     test_sha1_bytes_hex_matches_known_vector();
     test_kv_cache_lookup_uses_longest_text_prefix();
     test_kv_cache_lookup_rejects_wrong_model();
+    test_kv_cache_visible_key_tail();
     test_kv_cache_lookup_rejects_stale_payload_abi();
     test_kv_cache_eviction_values_fresh_snapshots();
     test_kv_cache_eviction_prefers_anchor_reason();

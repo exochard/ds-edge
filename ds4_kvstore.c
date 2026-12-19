@@ -1215,6 +1215,12 @@ int ds4_kvstore_find_text_prefix(ds4_kvstore *kc, const char *prompt_text,
         if (e->model_id != (uint8_t)model_id) continue;
         if ((uint32_t)ctx_size < e->ctx_size) continue;
         if (kc->reject_different_quant && e->quant_bits != (uint8_t)quant_bits) continue;
+        if (kc->opt.visible_key_tail &&
+            (e->ext_flags & (DS4_KVSTORE_EXT_RESPONSES_VISIBLE | DS4_KVSTORE_EXT_THINKING_VISIBLE))) {
+            const size_t n = strlen(kc->opt.visible_key_tail);
+            if (prompt_bytes - (size_t)e->text_bytes < n ||
+                memcmp(prompt_text + e->text_bytes, kc->opt.visible_key_tail, n) != 0) continue;
+        }
         if (best >= 0) {
             ds4_kvstore_entry *b = &kc->entry[best];
             if (e->text_bytes < b->text_bytes) continue;
