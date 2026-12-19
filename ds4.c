@@ -70584,6 +70584,7 @@ static int ds41_load_payload(ds4_session *s, FILE *fp, const uint32_t *h,
 #ifdef DS4_HAS_QWEN4_GPU
 static uint64_t qwen4_payload_tensor_bytes(uint32_t rows, uint32_t mtp_rows, bool tail);
 #endif
+static uint64_t mistral5_session_payload_bytes(const ds4_session *s);
 
 uint64_t ds4_session_payload_bytes(ds4_session *s) {
     if (s && !s->distributed && ds4_session_is_qwen4(s)) {
@@ -70606,6 +70607,7 @@ uint64_t ds4_session_payload_bytes(ds4_session *s) {
     }
     if (!s || !s->checkpoint_valid) return 0;
     if (s->distributed) return 0;
+    if (ds4_model_is_mistral5()) return mistral5_session_payload_bytes(s);
 #ifdef DS4_HAS_DEEPSEEK41_GPU
     if (ds4_session_is_ds41(s)) {
         if (!s->ds41_graph_ready || !s->ds41_graph.valid ||
@@ -71028,6 +71030,20 @@ static uint64_t mistral5_payload_tensor_bytes(uint32_t rows) {
         }
     }
     return total;
+}
+
+/* The exact size mistral5_session_save_payload writes: the header, the
+ * checkpoint tokens, the last logits, then each layer's state. */
+static uint64_t mistral5_session_payload_bytes(const ds4_session *s) {
+#ifdef DS4_HAS_MISTRAL5_GPU
+    if (!s->m5_state_ready && !s->m5_graph_ready) return 0;
+#else
+    if (!s->m5_state_ready) return 0;
+#endif
+    return (uint64_t)DS4_SESSION_PAYLOAD_U32_FIELDS * sizeof(uint32_t) +
+           (uint64_t)s->checkpoint.len * sizeof(uint32_t) +
+           (uint64_t)DS4_N_VOCAB * sizeof(float) +
+           mistral5_payload_tensor_bytes((uint32_t)s->checkpoint.len);
 }
 
 static int mistral5_session_save_payload(ds4_session *s, FILE *fp, char *err, size_t errlen) {

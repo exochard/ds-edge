@@ -32,6 +32,7 @@ import mistral5_convert as m5c  # noqa: E402
 
 DS4_BIN = os.path.join(REPO_ROOT, "ds4")
 DS4_SERVER_BIN = os.path.join(REPO_ROOT, "ds4-server")
+DS4_BENCH_BIN = os.path.join(REPO_ROOT, "ds4-bench")
 CONVERTER = os.path.join(REPO_ROOT, "gguf-tools", "mistral5_convert.py")
 
 
@@ -1033,6 +1034,38 @@ def test_server_and_snapshot_roundtrip(tmp: str) -> None:
     print(f"[PASS] server_and_snapshot_roundtrip ({backend_flag}): models={ids}, snapshots={len(kv_files)}, exact_restore=True")
 
 
+def test_bench_snapshot_roundtrip(tmp: str) -> None:
+    """ds4-bench restores an in-memory session snapshot after each frontier's
+    decode. The restored state must give exactly the logits that replaying
+    the prefix gives, on every backend this machine has."""
+    if not os.path.exists(DS4_BENCH_BIN):
+        print("[SKIP] bench_snapshot_roundtrip (ds4-bench not built)")
+        return
+    gguf = os.path.join(tmp, "m5_metal_f32_logit_dsa.gguf")
+    if not os.path.exists(gguf):
+        run([sys.executable, CONVERTER, "--synthetic-mini", "--out", gguf, "--quant", "f32", "--bias-space", "logit", "--with-dsa"])
+    prompt = os.path.join(tmp, "bench_prompt.txt")
+    with open(prompt, "w") as fp:
+        fp.write("The quick brown fox jumps over the lazy dog. " * 40)
+    gpu_flag = detect_gpu_flag()
+    for backend in ["--cpu"] + ([gpu_flag] if gpu_flag else []):
+        hashes = []
+        for replay in (False, True):
+            env = {"DS4_LOCK_FILE": os.path.join(tmp, "ds4_bench.lock"),
+                   "DS4_BENCH_DECODE_LOGITS_HASH": "1"}
+            if replay:
+                env["DS4_BENCH_DISABLE_SNAPSHOT"] = "1"
+            p = run([DS4_BENCH_BIN, backend, "-m", gguf, "--prompt-file", prompt,
+                     "--ctx-start", "16", "--ctx-max", "48", "--step-incr", "16",
+                     "--gen-tokens", "6", "--teacher-forced-decode"], env=env)
+            assert "snapshot at" not in p.stderr, p.stderr
+            lines = re.findall(r"decode-hash frontier=\d+ step=\d+ [0-9a-f]+", p.stderr)
+            assert len(lines) == 18, p.stderr
+            hashes.append(lines)
+        assert hashes[0] == hashes[1], f"{backend}: snapshot restore differs from prefix replay"
+        print(f"[PASS] bench_snapshot_roundtrip ({backend}): 3 frontiers x 6 steps identical to replay")
+
+
 def test_mtp_speculative_parity(tmp: str) -> None:
     """Verify embedded Mistral 5 MTP speculative decoding (--mtp / --mtp-timing)
     is byte-for-byte identical to plain greedy decoding across CPU, GPU (Metal/CUDA/ROCm),
@@ -1348,6 +1381,7 @@ def main() -> None:
         test_metal_ssd_streaming_parity(tmp)
         test_ssd_read_ahead(tmp)
         test_server_and_snapshot_roundtrip(tmp)
+        test_bench_snapshot_roundtrip(tmp)
         test_mtp_speculative_parity(tmp)
         test_vision_multimodal_parity(tmp)
         test_tensor_parallel_parity(tmp)
