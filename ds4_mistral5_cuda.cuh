@@ -2331,6 +2331,63 @@ extern "C" void ds4_gpu_m5_release_batch_scratch(void) {
 #endif
 }
 
+/* Streamed decode uploads run on their own stream, so each expert matrix
+ * crosses PCIe as soon as its read lands while the compute stream keeps
+ * going. The compute stream waits for them only where it reads the new
+ * slots. The caller keeps the source in pinned memory until then. */
+#ifndef __HIP_PLATFORM_AMD__
+static struct {
+    cudaStream_t stream;
+    cudaEvent_t done;
+} g_m5_upload[16];
+
+static bool m5_upload_ready(int *dev) {
+    if (cudaGetDevice(dev) != cudaSuccess || *dev < 0 || *dev >= 16) return false;
+    auto &u = g_m5_upload[*dev];
+    if (u.stream) return true;
+    if (cudaStreamCreateWithFlags(&u.stream, cudaStreamNonBlocking) != cudaSuccess) {
+        (void)cudaGetLastError();
+        u.stream = NULL;
+        return false;
+    }
+    if (cudaEventCreateWithFlags(&u.done, cudaEventDisableTiming) != cudaSuccess) {
+        (void)cudaGetLastError();
+        (void)cudaStreamDestroy(u.stream);
+        u = {};
+        return false;
+    }
+    return true;
+}
+#endif
+
+extern "C" int ds4_gpu_m5_upload_async(ds4_gpu_tensor *dst, uint64_t offset,
+                                       const void *pinned, uint64_t bytes) {
+#ifndef __HIP_PLATFORM_AMD__
+    int dev = 0;
+    if (!dst || !pinned || offset > dst->bytes || bytes > dst->bytes - offset || !m5_upload_ready(&dev))
+        return 0;
+    return m5_gpu::ok_launch_rc(cudaMemcpyAsync((char *)dst->ptr + offset, pinned, (size_t)bytes,
+                                         cudaMemcpyHostToDevice, g_m5_upload[dev].stream),
+                         "Mistral 5 expert upload");
+#else
+    (void)dst; (void)offset; (void)pinned; (void)bytes;
+    return 0;
+#endif
+}
+
+/* The compute stream waits for every upload queued so far. */
+extern "C" int ds4_gpu_m5_upload_fence(void) {
+#ifndef __HIP_PLATFORM_AMD__
+    int dev = 0;
+    if (!m5_upload_ready(&dev)) return 0;
+    auto &u = g_m5_upload[dev];
+    return m5_gpu::ok_launch_rc(cudaEventRecord(u.done, u.stream), "Mistral 5 upload event") &&
+           m5_gpu::ok_launch_rc(cudaStreamWaitEvent(cuda_decode_stream(), u.done, 0), "Mistral 5 upload wait");
+#else
+    return 0;
+#endif
+}
+
 extern "C" int ds4_gpu_m5_moe_experts_up_sqrelu_buf_tensor(
         ds4_gpu_tensor *h_out, const ds4_gpu_tensor *latent, const ds4_gpu_tensor *slot_idx,
         const ds4_gpu_tensor *w_up_pool, uint32_t weight_type,

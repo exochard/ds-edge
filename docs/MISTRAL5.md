@@ -414,6 +414,13 @@ down matrices. We add the results in the original router order.
 Launching each expert separately as soon as it arrived gave us about
 the same speed as these two groups.
 
+On CUDA the copies now run on their own stream from pinned staging, and
+each route's up product waits only for its own matrix. With a 16 GB
+RTX 4060 Ti and a pool of about 1,500 experts, decode at 8K went from
+13.0 to 14.1 tokens/s. With a 350K context and about 700 experts it
+went from 10.7 to 11.8, and a 16K-token prompt prefilled at 428
+tokens/s instead of 390. The logits are identical.
+
 ### How much did this help?
 
 We used Flash with calibrated IQ2_XXS up and Q2_K down (10,240 slots,

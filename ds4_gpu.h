@@ -4265,6 +4265,10 @@ int ds4_gpu_m5_reserve_batch_scratch(uint32_t n_tokens, uint32_t top_k, uint32_t
                                      uint32_t latent_dim, uint32_t ff_exp, uint32_t dense_in);
 /* Gives that scratch back between graphs, before sizing one for another batch. */
 void ds4_gpu_m5_release_batch_scratch(void);
+/* CUDA: streamed decode uploads on their own stream from pinned memory,
+ * and a fence that makes the compute stream wait for those queued. */
+int ds4_gpu_m5_upload_async(ds4_gpu_tensor *dst, uint64_t offset, const void *pinned, uint64_t bytes);
+int ds4_gpu_m5_upload_fence(void);
 int ds4_gpu_m5_moe_experts_up_sqrelu_buf_tensor(
         ds4_gpu_tensor *h_out, const ds4_gpu_tensor *latent, const ds4_gpu_tensor *slot_idx,
         const ds4_gpu_tensor *w_up_pool, uint32_t weight_type,

@@ -67015,6 +67015,8 @@ typedef struct {
     uint64_t        ssd_grouped_layers;
     uint8_t        *ssd_stage_buf;
     uint64_t        ssd_stage_cap;
+    void           *ssd_stage_base;   /* pinned allocation holding ssd_stage_buf */
+    int32_t        *ssd_slots_pinned; /* one token's slot indices for decode */
     uint64_t        ssd_clock;
     uint64_t        ssd_hits;
     uint64_t        ssd_misses;
@@ -78338,7 +78340,17 @@ static void m5_graph_free(ds4_m5_gpu_graph *g) {
     free(g->ssd_groups);
     if (g->ssd_streaming && g->ssd_direct_fd >= 0) close(g->ssd_direct_fd);
     ds4_ssd_rows_free(g->ssd_host);
+#if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
+    /* Decode uploads may still read the pinned buffers. Staging falls back
+     * to pageable memory when a larger pinned block is refused, while the
+     * slot indices stay pinned, so each buffer is freed by its own kind. */
+    if (g->ssd_stage_base || g->ssd_slots_pinned) (void)ds4_gpu_synchronize();
+    if (g->ssd_stage_base) ds4_gpu_host_free_pinned(g->ssd_stage_base);
+    else free(g->ssd_stage_buf);
+    ds4_gpu_host_free_pinned(g->ssd_slots_pinned);
+#else
     free(g->ssd_stage_buf);
+#endif
     memset(g, 0, sizeof(*g));
 }
 
@@ -78452,12 +78464,39 @@ static bool m5_ssd_stage_read(const ds4_m5_gpu_graph *g, uint8_t *row,
     return true;
 }
 
+/* Pinned on CUDA, so decode can upload from it asynchronously. A larger
+ * request replaces it only between layers, after the router fence. */
 static bool m5_ssd_stage_reserve(ds4_m5_gpu_graph *g, uint32_t cap) {
     const size_t need = (g->ssd_up_exp_bytes + g->ssd_dn_exp_bytes + 2 * M5_SSD_ALIGN) * cap;
     if (g->ssd_stage_cap >= need) return true;
+#if !defined(DS4_ROCM_BUILD)
+    void *base = ds4_gpu_host_alloc_pinned(need + M5_SSD_ALIGN);
+    if (base) {
+        if (g->ssd_stage_base) {
+            (void)ds4_gpu_synchronize();
+            ds4_gpu_host_free_pinned(g->ssd_stage_base);
+        } else {
+            free(g->ssd_stage_buf);
+        }
+        g->ssd_stage_base = base;
+        g->ssd_stage_buf = (uint8_t *)(((uintptr_t)base + M5_SSD_ALIGN - 1) & ~(uintptr_t)(M5_SSD_ALIGN - 1));
+        g->ssd_stage_cap = need;
+        return true;
+    }
+#endif
     void *buf = NULL;
     if (posix_memalign(&buf, M5_SSD_ALIGN, need)) return false;
+#if !defined(DS4_ROCM_BUILD)
+    if (g->ssd_stage_base) {
+        (void)ds4_gpu_synchronize();
+        ds4_gpu_host_free_pinned(g->ssd_stage_base);
+        g->ssd_stage_base = NULL;
+    } else {
+        free(g->ssd_stage_buf);
+    }
+#else
     free(g->ssd_stage_buf);
+#endif
     g->ssd_stage_buf = buf;
     g->ssd_stage_cap = need;
     return true;
@@ -78795,7 +78834,26 @@ static bool m5_ssd_decode(ds4_m5_gpu_graph *g, const ds4_layer_weights *l,
         }
     }
 
+#if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
+    /* From pinned staging the matrices go up on their own stream, each as
+     * soon as its read lands. The router fence before every prepare has
+     * drained the compute stream, so no queued kernel still reads a victim
+     * slot. The final fence makes the compute stream wait for all of them,
+     * so the next router fence also covers the staging rows' reuse. */
+    if (g->ssd_stage_base && !g->ssd_slots_pinned)
+        g->ssd_slots_pinned = ds4_gpu_host_alloc_pinned(k * sizeof(int32_t));
+    const bool async = g->ssd_stage_base && g->ssd_slots_pinned;
+    bool ok;
+    if (async) {
+        memcpy(g->ssd_slots_pinned, g->ssd_slots_host, k * sizeof(int32_t));
+        ok = ds4_gpu_tensor_write_async(g->ssd_slots_gpu, 0, g->ssd_slots_pinned, k * sizeof(int32_t));
+    } else {
+        ok = ds4_gpu_tensor_write(g->ssd_slots_gpu, 0, g->ssd_slots_host, k * sizeof(int32_t));
+    }
+#else
+    const bool async = false;
     bool ok = ds4_gpu_tensor_write(g->ssd_slots_gpu, 0, g->ssd_slots_host, k * sizeof(int32_t));
+#endif
     const uint32_t cached = ((1u << k) - 1) ^ missing;
     if (ok && cached) ok = m5_ssd_up_ready(g, l, cached);
     for (uint32_t down = 0; down < 2; down++) {
@@ -78804,12 +78862,29 @@ static bool m5_ssd_decode(ds4_m5_gpu_graph *g, const ds4_layer_weights *l,
             if (r->running) pthread_join(r->thread, NULL);
             ok = ok && r->ok;
 #ifndef __APPLE__
-            ok = ok && ds4_gpu_tensor_write(down ? g->ssd_dn_pool : g->ssd_up_pool,
-                    jobs[j].victim * r->bytes, r->dst + r->offset % M5_SSD_ALIGN, r->bytes);
+            ds4_gpu_tensor *pool = down ? g->ssd_dn_pool : g->ssd_up_pool;
+            const uint8_t *src = r->dst + r->offset % M5_SSD_ALIGN;
+#if !defined(DS4_ROCM_BUILD)
+            if (async) {
+                ok = ok && ds4_gpu_m5_upload_async(pool, jobs[j].victim * r->bytes, src, r->bytes);
+                /* Each route's up product starts once its own matrix is in. */
+                if (!down) ok = ok && ds4_gpu_m5_upload_fence() &&
+                                m5_ssd_up_ready(g, l, 1u << jobs[j].route);
+                continue;
+            }
+#endif
+            ok = ok && ds4_gpu_tensor_write(pool, jobs[j].victim * r->bytes, src, r->bytes);
 #endif
         }
-        if (ok && !down) ok = m5_ssd_up_ready(g, l, missing);
+        if (ok && !down && !async) ok = m5_ssd_up_ready(g, l, missing);
     }
+#if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
+    if (async) {
+        ok = ds4_gpu_m5_upload_fence() && ok;
+        /* A failed layer may leave copies in flight from rows a retry reuses. */
+        if (!ok) (void)ds4_gpu_synchronize();
+    }
+#endif
     return ok;
 }
 
