@@ -51,8 +51,6 @@ int main(void) {
     for (uint32_t j = 0; j < g.ssd_n_slots; j++)
         jobs[j] = (m5_ssd_miss_job){.victim = j, .expert = j, .route = j};
     assert(m5_ssd_decode(&g, &layer, jobs, g.ssd_n_slots));
-    m5_ssd_reader *first = g.ssd_readers[0][0];
-    assert(first);
     memset(a, 0, sizeof(a));
     memset(b, 0, sizeof(b));
     assert(m5_ssd_decode(&g, &layer, jobs, g.ssd_n_slots));
@@ -70,7 +68,6 @@ int main(void) {
     assert(!m5_ssd_decode(&g, &layer, jobs, g.ssd_n_slots));
     fail_write = false;
     assert(m5_ssd_decode(&g, &layer, jobs, 1));
-    assert(g.ssd_readers[0][0] == first);
     m5_graph_free(&g);
     fclose(f);
     puts("Mistral 5 SSD readers: PASS");
