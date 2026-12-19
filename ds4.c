@@ -71275,16 +71275,18 @@ static uint64_t mistral5_session_payload_bytes(const ds4_session *s) {
 
 /* The GPU greedy paths return the next token and leave the logits on the
  * device. Copy them back before anything reads s->logits; if that fails,
- * the checkpoint no longer has logits to offer. */
+ * the checkpoint no longer has logits to offer, and the flag stays set so
+ * every later reader fails too until an evaluation replaces them. */
 static bool mistral5_session_fetch_logits(ds4_session *s) {
     if (!s->m5_logits_stale) return true;
-    s->m5_logits_stale = false;
 #ifdef DS4_HAS_MISTRAL5_GPU
-    if (s->m5_graph_ready && s->m5_graph.logits &&
+    if (s->checkpoint_valid && s->m5_graph_ready && s->m5_graph.logits &&
         ds4_gpu_tensor_read(s->m5_graph.logits,
                             (uint64_t)s->m5_logits_row * DS4_N_VOCAB * sizeof(float),
-                            s->logits, (uint64_t)DS4_N_VOCAB * sizeof(float)))
+                            s->logits, (uint64_t)DS4_N_VOCAB * sizeof(float))) {
+        s->m5_logits_stale = false;
         return true;
+    }
 #endif
     s->checkpoint_valid = false;
     s->m5_argmax_valid = false;
@@ -89380,6 +89382,9 @@ static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, c
         }
         /* A prompt equal to the checkpoint samples from these logits. */
         (void)mistral5_session_fetch_logits(s);
+        /* A failed read invalidated the checkpoint, so the prefill below
+         * writes the row; no device row may replace it later. */
+        s->m5_logits_stale = false;
         s->m5_argmax_valid = false;
         if (!s->checkpoint_valid || s->m5_graph.pos != (uint32_t)s->checkpoint.len ||
             !ds4_tokens_starts_with(prompt, &s->checkpoint)) {
