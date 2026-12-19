@@ -84475,8 +84475,11 @@ bool ds4_engine_is_qwen4_35b(ds4_engine *e) {
 void ds4_apply_qwen4_sampling_defaults(ds4_engine *e, ds4_think_mode mode,
                                        ds4_sampling_options *options) {
     if (!options) return;
+    /* Mistral suggests min_p 0.005 for Nano and Flash. The 0.05 used for
+     * every other model removes the rare low-probability picks that derail
+     * a continuation: on code, about 3 in 1000 tokens at temperature 0.7. */
     if (ds4_engine_is_mistral5(e)) {
-        if (!options->min_p_set) options->min_p = 0.005f;
+        if (!options->min_p_set) options->min_p = DS4_DEFAULT_MIN_P;
         return;
     }
     if (!ds4_engine_is_qwen4_35b(e)) return;
