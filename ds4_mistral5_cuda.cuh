@@ -58,6 +58,10 @@ static int ok_launch(const char *what) {
     return cuda_ok(cudaGetLastError(), what);
 }
 
+static int ok_launch_rc(cudaError_t rc, const char *what) {
+    return cuda_ok(rc, what);
+}
+
 __device__ __forceinline__ float sigmoidf(float x) {
     return 1.0f / (1.0f + expf(-x));
 }
@@ -720,6 +724,257 @@ __global__ void dsa_topk_kernel(int32_t *sel, float *scores,
             if (pick >= 0 && (uint32_t)pick < seq_len) sc[pick] = -3.402823466e+38f;
         }
         __syncthreads();
+    }
+}
+
+/* 11c. DSA scores for a few query rows (decode). One thread reads a whole
+ * key with vector loads and scores it for every head, with the queries in
+ * shared memory. Each head's product and the weighted sum are written as
+ * in dsa_scores_kernel, so the scores match it bit for bit. With
+ * `scratch`, each block also counts the scores' top byte, the first pass
+ * of dsa_topk_pass. */
+template<int NH>
+__device__ __forceinline__ void dsa_key_dots(float (&acc)[NH], const float *q, const __half *key) {
+    const uint4 *kp = (const uint4 *)key;
+#pragma unroll
+    for (int c = 0; c < 16; c++) {
+        const uint4 u = kp[c];
+        const __half2 *hp = (const __half2 *)&u;
+        float k[8];
+#pragma unroll
+        for (int i = 0; i < 4; i++) {
+            const float2 f = __half22float2(hp[i]);
+            k[2*i] = f.x; k[2*i+1] = f.y;
+        }
+#pragma unroll
+        for (int h = 0; h < NH; h++) {
+            const float4 q0 = *(const float4 *)(q + h * 128 + c * 8);
+            const float4 q1 = *(const float4 *)(q + h * 128 + c * 8 + 4);
+            acc[h] += q0.x * k[0]; acc[h] += q0.y * k[1];
+            acc[h] += q0.z * k[2]; acc[h] += q0.w * k[3];
+            acc[h] += q1.x * k[4]; acc[h] += q1.y * k[5];
+            acc[h] += q1.z * k[6]; acc[h] += q1.w * k[7];
+        }
+    }
+}
+
+template<int NH>
+__device__ __forceinline__ void dsa_key_dots(float (&acc)[NH], const float *q, const float *key) {
+    const float4 *kp = (const float4 *)key;
+#pragma unroll 8
+    for (int c = 0; c < 32; c++) {
+        const float4 k = kp[c];
+#pragma unroll
+        for (int h = 0; h < NH; h++) {
+            const float4 qv = *(const float4 *)(q + h * 128 + c * 4);
+            acc[h] += qv.x * k.x; acc[h] += qv.y * k.y;
+            acc[h] += qv.z * k.z; acc[h] += qv.w * k.w;
+        }
+    }
+}
+
+/* The wide top-k keeps per-row scratch at the end of each score row, in
+ * words: four 256-bin histograms, the prefix and remaining count after
+ * each pass from STATE, then a winner and tie count per 2048-key chunk from
+ * COUNTS. Its five launches cost more than one block per row saves below
+ * about 6K keys (measured on an RTX 4060 Ti). */
+#define M5_TOPK_CHUNK 2048u
+#define M5_TOPK_STATE 1024u
+#define M5_TOPK_COUNTS 1040u
+#define M5_DSA_WIDE_MIN 6144u
+
+template<int NH, typename C>
+__global__ void dsa_scores_decode(float *scores, const float *qi, const float *wi,
+        const C *keys, uint32_t T, uint32_t pos0_arg, const uint32_t *d_pos0,
+        uint32_t top_k, uint32_t stride, int64_t scratch) {
+    const uint32_t t = blockIdx.y;
+    const uint32_t pos0 = d_pos0 ? *d_pos0 : pos0_arg;
+    const uint32_t seq_len = pos0 + t + 1u;
+    /* A captured graph's grid covers the whole cache; blocks past the
+     * row have nothing to score. */
+    if (t >= T || seq_len <= top_k || blockIdx.x * blockDim.x >= seq_len) return;
+    __shared__ __align__(16) float q[NH * 128];
+    __shared__ float w[NH];
+    __shared__ uint32_t hist[256];
+    for (uint32_t i = threadIdx.x; i < NH * 128u; i += blockDim.x)
+        q[i] = qi[(uint64_t)t * NH * 128u + i];
+    if (threadIdx.x < NH) w[threadIdx.x] = wi[(uint64_t)t * NH + threadIdx.x];
+    hist[threadIdx.x] = 0u;
+    __syncthreads();
+    float *row = scores + (uint64_t)t * stride;
+    for (uint32_t j = blockIdx.x * blockDim.x + threadIdx.x; j < seq_len; j += gridDim.x * blockDim.x) {
+        float acc[NH] = {};
+        dsa_key_dots<NH>(acc, q, keys + (uint64_t)j * 128u);
+        float s = 0.0f;
+#pragma unroll
+        for (int h = 0; h < NH; h++) {
+            if (acc[h] > 0.0f) s += w[h] * acc[h];
+        }
+        row[j] = s;
+        if (scratch >= 0) {
+            const uint32_t bin = f32_to_ord(s) >> 24;
+#ifdef __HIP_PLATFORM_AMD__
+            atomicAdd(&hist[bin], 1u);
+#else
+            /* Scores share few top bytes: one atomic per distinct bin. */
+            const unsigned peers = __match_any_sync(__activemask(), bin);
+            if ((threadIdx.x % 32u) == (unsigned)(__ffs(peers) - 1))
+                atomicAdd(&hist[bin], (uint32_t)__popc(peers));
+#endif
+        }
+    }
+    if (scratch < 0) return;
+    __syncthreads();
+    uint32_t *x = (uint32_t *)(row + scratch);
+    if (hist[threadIdx.x]) atomicAdd(&x[threadIdx.x], hist[threadIdx.x]);
+}
+
+/* Find the bin that holds the need-th largest key, as dsa_topk_kernel's
+ * descending walk does: the highest bin whose suffix count reaches `need`.
+ * All 256 threads take part; the result lands in out[0..1]. */
+__device__ __forceinline__ void dsa_pick_bin(const uint32_t *ghist, uint32_t prefix,
+        uint32_t need, int shift, uint32_t *scan, uint32_t *out) {
+    const uint32_t b = threadIdx.x;
+    scan[b] = ghist[b];
+    __syncthreads();
+    for (uint32_t off = 1; off < 256u; off <<= 1) {
+        const uint32_t v = b + off < 256u ? scan[b + off] : 0u;
+        __syncthreads();
+        scan[b] += v;
+        __syncthreads();
+    }
+    const uint32_t above = b < 255u ? scan[b + 1] : 0u;
+    if (scan[b] >= need && above < need) {
+        out[0] = prefix | (b << shift);
+        out[1] = need - above;
+    }
+    __syncthreads();
+}
+
+/* The prefix and need after pass `pass` (1..4), from the previous pass's
+ * histogram and the state block 0 of the previous kernel stored. */
+__device__ __forceinline__ void dsa_topk_state(uint32_t *x, uint32_t pass, uint32_t top_k,
+        uint32_t *scan, uint32_t *out) {
+    const uint32_t prev = pass - 1u;
+    const uint32_t prefix = prev ? x[M5_TOPK_STATE + 2u * prev] : 0u;
+    const uint32_t need = prev ? x[M5_TOPK_STATE + 2u * prev + 1u] : top_k;
+    dsa_pick_bin(x + 256u * prev, prefix, need, 24 - 8 * (int)prev, scan, out);
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        x[M5_TOPK_STATE + 2u * pass] = out[0];
+        x[M5_TOPK_STATE + 2u * pass + 1u] = out[1];
+    }
+}
+
+/* 11d. Wide exact top-k, pass 1..3: each block counts one chunk of the row
+ * into the pass's histogram, keeping keys that match the prefix so far.
+ * Pass 4 counts each block's winners and threshold ties instead. */
+__global__ void dsa_topk_pass(float *scores, uint32_t T, uint32_t pos0_arg, const uint32_t *d_pos0,
+        uint32_t top_k, uint32_t stride, uint32_t scratch, uint32_t pass) {
+    const uint32_t t = blockIdx.y;
+    const uint32_t pos0 = d_pos0 ? *d_pos0 : pos0_arg;
+    const uint32_t seq_len = pos0 + t + 1u;
+    const uint32_t first = blockIdx.x * M5_TOPK_CHUNK;
+    /* Chunks past the row add nothing and are never counted: every chunk
+     * before a live one is live, and block 0 always is. */
+    if (t >= T || seq_len <= top_k || first >= seq_len) return;
+    const float *sc = scores + (uint64_t)t * stride;
+    uint32_t *x = (uint32_t *)(scores + (uint64_t)t * stride + scratch);
+    __shared__ uint32_t scan[256];
+    __shared__ uint32_t st[2];
+    dsa_topk_state(x, pass, top_k, scan, st);
+    const uint32_t prefix = st[0];
+    const uint32_t end = min(first + M5_TOPK_CHUNK, seq_len);
+    if (pass == 4u) {
+        unsigned wins = 0, ties = 0;
+        for (uint32_t j = first + threadIdx.x; j < end; j += blockDim.x) {
+            const uint32_t u = f32_to_ord(sc[j]);
+            wins += u > prefix;
+            ties += u == prefix;
+        }
+        scan[threadIdx.x] = wins;
+        __syncthreads();
+        for (uint32_t s = 128; s > 0; s >>= 1) {
+            if (threadIdx.x < s) scan[threadIdx.x] += scan[threadIdx.x + s];
+            __syncthreads();
+        }
+        if (threadIdx.x == 0) x[M5_TOPK_COUNTS + 2u * blockIdx.x] = scan[0];
+        __syncthreads();
+        scan[threadIdx.x] = ties;
+        __syncthreads();
+        for (uint32_t s = 128; s > 0; s >>= 1) {
+            if (threadIdx.x < s) scan[threadIdx.x] += scan[threadIdx.x + s];
+            __syncthreads();
+        }
+        if (threadIdx.x == 0) x[M5_TOPK_COUNTS + 2u * blockIdx.x + 1u] = scan[0];
+        return;
+    }
+    const int shift = 24 - 8 * (int)pass;
+    const uint32_t mask = ~0u << (shift + 8);
+    scan[threadIdx.x] = 0u;
+    __syncthreads();
+    for (uint32_t j = first + threadIdx.x; j < end; j += blockDim.x) {
+        const uint32_t u = f32_to_ord(sc[j]);
+        if ((u & mask) == prefix) atomicAdd(&scan[(u >> shift) & 0xffu], 1u);
+    }
+    __syncthreads();
+    if (scan[threadIdx.x]) atomicAdd(&x[256u * pass + threadIdx.x], scan[threadIdx.x]);
+}
+
+/* 11e. Wide exact top-k output: winners in position order, then the
+ * lowest-position threshold ties, exactly as dsa_topk_kernel lays them out.
+ * Each block offsets its chunk by the counts of the blocks before it. */
+__global__ void dsa_topk_emit(int32_t *sel, const float *scores, uint32_t T, uint32_t pos0_arg,
+        const uint32_t *d_pos0, uint32_t top_k, uint32_t stride, uint32_t scratch) {
+    const uint32_t t = blockIdx.y;
+    const uint32_t pos0 = d_pos0 ? *d_pos0 : pos0_arg;
+    const uint32_t seq_len = pos0 + t + 1u;
+    const uint32_t first = blockIdx.x * M5_TOPK_CHUNK;
+    if (t >= T || seq_len <= top_k || first >= seq_len) return;
+    const float *sc = scores + (uint64_t)t * stride;
+    const uint32_t *x = (const uint32_t *)(scores + (uint64_t)t * stride + scratch);
+    int32_t *dst = sel + (uint64_t)t * top_k;
+    const uint32_t thresh = x[M5_TOPK_STATE + 8u], need = x[M5_TOPK_STATE + 9u];
+    __shared__ uint32_t sum_w[256], sum_t[256];
+    __shared__ uint32_t part[16];
+    uint32_t bw = 0, bt = 0;
+    for (uint32_t b = threadIdx.x; b < blockIdx.x; b += blockDim.x) {
+        bw += x[M5_TOPK_COUNTS + 2u * b];
+        bt += x[M5_TOPK_COUNTS + 2u * b + 1u];
+    }
+    sum_w[threadIdx.x] = bw; sum_t[threadIdx.x] = bt;
+    __syncthreads();
+    for (uint32_t s = 128; s > 0; s >>= 1) {
+        if (threadIdx.x < s) {
+            sum_w[threadIdx.x] += sum_w[threadIdx.x + s];
+            sum_t[threadIdx.x] += sum_t[threadIdx.x + s];
+        }
+        __syncthreads();
+    }
+    const unsigned warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const unsigned span = M5_TOPK_CHUNK / 8u;
+    const unsigned begin = first + warp * span, end = min(begin + span, seq_len);
+    unsigned wins = 0, ties = 0;
+    for (unsigned j = begin; j < end; j += 32) {
+        const unsigned p = j + lane;
+        const unsigned key = p < end ? f32_to_ord(sc[p]) : 0;
+        wins += __popc(m5_vote(p < end && key > thresh));
+        ties += __popc(m5_vote(p < end && key == thresh));
+    }
+    if (!lane) { part[warp] = wins; part[warp + 8] = ties; }
+    __syncthreads();
+    unsigned win = sum_w[0], tie = top_k - need + sum_t[0];
+    for (unsigned w = 0; w < warp; w++) { win += part[w]; tie += part[w + 8]; }
+    const unsigned before = (1u << lane) - 1u;
+    for (unsigned j = begin; j < end; j += 32) {
+        const unsigned p = j + lane;
+        const unsigned key = p < end ? f32_to_ord(sc[p]) : 0;
+        const unsigned above = m5_vote(p < end && key > thresh);
+        const unsigned equal = m5_vote(p < end && key == thresh);
+        if (p < end && key > thresh) dst[win + __popc(above & before)] = p;
+        const unsigned rank = tie + __popc(equal & before);
+        if (p < end && key == thresh && rank < top_k) dst[rank] = p;
+        win += __popc(above);
+        tie += __popc(equal);
     }
 }
 
@@ -1575,7 +1830,7 @@ namespace m5_gpu {
 template<typename C>
 static void dsa_score_keys(float *scores, const float *qi, const float *wi, const C *keys,
         uint32_t n_tokens, uint32_t pos0, uint32_t heads, uint32_t dim,
-        uint32_t top_k, uint32_t stride) {
+        uint32_t top_k, uint32_t stride, bool decode, uint32_t span, int64_t scratch) {
     const uint32_t max_seq = pos0 + n_tokens;
     if (!g_m5_d_pos0 && n_tokens >= 8 && dim == 128 && (heads == 4 || heads == 8)) {
         const uint32_t cols = (max_seq + 31u) / 32u;
@@ -1595,9 +1850,17 @@ static void dsa_score_keys(float *scores, const float *qi, const float *wi, cons
             dsa_scores_prefill<8, R><<<tiles, 256, 0, cuda_decode_stream()>>>(
                 scores, qi, wi, keys, n_tokens, pos0, top_k, stride);
         }
+    } else if (decode) {
+        const dim3 grid(span ? (span + 255u) / 256u : 1u, n_tokens);
+        if (heads == 4)
+            dsa_scores_decode<4, C><<<grid, 256, 0, cuda_decode_stream()>>>(
+                scores, qi, wi, keys, n_tokens, pos0, g_m5_d_pos0, top_k, stride, scratch);
+        else
+            dsa_scores_decode<8, C><<<grid, 256, 0, cuda_decode_stream()>>>(
+                scores, qi, wi, keys, n_tokens, pos0, g_m5_d_pos0, top_k, stride, scratch);
     } else {
-        const uint32_t span = g_m5_d_pos0 ? stride : max_seq;
-        const uint32_t bx = ((span + 255u) / 256u) < 64u ? ((span + 255u) / 256u) : 64u;
+        const uint32_t sp = g_m5_d_pos0 ? stride : max_seq;
+        const uint32_t bx = ((sp + 255u) / 256u) < 64u ? ((sp + 255u) / 256u) : 64u;
         const dim3 grid(bx ? bx : 1u, n_tokens);
         dsa_scores_kernel<<<grid, 256, 0, cuda_decode_stream()>>>(
             scores, qi, wi, keys, n_tokens, pos0, g_m5_d_pos0, heads, dim, top_k, stride);
@@ -1621,17 +1884,47 @@ extern "C" int ds4_gpu_m5_dsa_select_tensor(
         !m5_gpu::has_bytes(wi, (uint64_t)n_tokens * idx_heads * sizeof(float)) ||
         !m5_gpu::has_bytes(idx_k, (uint64_t)max_seq * idx_head_dim * es)) return 0;
     if (!m5_gpu::g_m5_d_pos0 && max_seq <= top_k) return 1;
+    /* A captured decode graph reads its position on the device, so its
+     * grids cover every row the index cache can hold. */
+    const uint64_t cap = idx_k->bytes / (idx_head_dim * es);
+    const uint32_t span = m5_gpu::g_m5_d_pos0 ? (uint32_t)(cap < stride ? cap : stride) : max_seq;
+    /* DS4_M5_DSA_REFERENCE=1 keeps the generic scorer and one top-k block
+     * per row, the kernels the decode path is checked against. */
+    const char *ref = getenv("DS4_M5_DSA_REFERENCE");
+    const bool decode = (m5_gpu::g_m5_d_pos0 || n_tokens < 8) && idx_head_dim == 128 &&
+                        (idx_heads == 4 || idx_heads == 8) && !(ref && ref[0] == '1');
+    /* The wide top-k keeps its histograms and counts past the scores at
+     * the end of each row, where the buffer has room. */
+    const uint32_t nblk = (span + M5_TOPK_CHUNK - 1u) / M5_TOPK_CHUNK;
+    const uint64_t words = M5_TOPK_COUNTS + 2ull * nblk;
+    const bool wide = decode && top_k > 64u && span >= M5_DSA_WIDE_MIN &&
+                      (uint64_t)stride >= span + words;
+    const int64_t scratch = wide ? (int64_t)(stride - words) : -1;
     float *sc = (float *)scores->ptr;
+    for (uint32_t t = 0; wide && t < n_tokens; t++) {
+        if (!m5_gpu::ok_launch_rc(cudaMemsetAsync(sc + (uint64_t)t * stride + scratch, 0,
+                                                  M5_TOPK_STATE * sizeof(uint32_t), cuda_decode_stream()),
+                                  "Mistral 5 dsa_topk scratch")) return 0;
+    }
     const float *q = (const float *)qi->ptr, *w = (const float *)wi->ptr;
     if (idx_type == DS4_GPU_M5_CACHE_F16)
         m5_gpu::dsa_score_keys(sc, q, w, (const __half *)idx_k->ptr,
-                               n_tokens, pos0, idx_heads, idx_head_dim, top_k, stride);
+                               n_tokens, pos0, idx_heads, idx_head_dim, top_k, stride, decode, span, scratch);
     else
         m5_gpu::dsa_score_keys(sc, q, w, (const float *)idx_k->ptr,
-                               n_tokens, pos0, idx_heads, idx_head_dim, top_k, stride);
+                               n_tokens, pos0, idx_heads, idx_head_dim, top_k, stride, decode, span, scratch);
     if (!m5_gpu::ok_launch("Mistral 5 dsa_scores")) return 0;
-    m5_gpu::dsa_topk_kernel<<<n_tokens, 256, 0, cuda_decode_stream()>>>(
-        (int32_t *)sel->ptr, sc, n_tokens, pos0, m5_gpu::g_m5_d_pos0, top_k, stride);
+    if (!wide) {
+        m5_gpu::dsa_topk_kernel<<<n_tokens, 256, 0, cuda_decode_stream()>>>(
+            (int32_t *)sel->ptr, sc, n_tokens, pos0, m5_gpu::g_m5_d_pos0, top_k, stride);
+        return m5_gpu::ok_launch("Mistral 5 dsa_topk");
+    }
+    const dim3 grid(nblk, n_tokens);
+    for (uint32_t pass = 1; pass <= 4u; pass++)
+        m5_gpu::dsa_topk_pass<<<grid, 256, 0, cuda_decode_stream()>>>(
+            sc, n_tokens, pos0, m5_gpu::g_m5_d_pos0, top_k, stride, (uint32_t)scratch, pass);
+    m5_gpu::dsa_topk_emit<<<grid, 256, 0, cuda_decode_stream()>>>(
+        (int32_t *)sel->ptr, sc, n_tokens, pos0, m5_gpu::g_m5_d_pos0, top_k, stride, (uint32_t)scratch);
     return m5_gpu::ok_launch("Mistral 5 dsa_topk");
 }
 
