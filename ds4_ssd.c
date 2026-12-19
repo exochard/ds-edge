@@ -15,6 +15,71 @@
 
 static const uint64_t DS4_GIB = 1024ull * 1024ull * 1024ull;
 
+typedef struct {
+    uint64_t offset, size;
+    unsigned char busy;
+} ds4_ssd_row;
+
+struct ds4_ssd_rows {
+    uint64_t count, stride, hit_bytes;
+    unsigned char *data;
+    ds4_ssd_row slots[];
+};
+
+ds4_ssd_rows *ds4_ssd_rows_new(uint64_t budget, uint64_t row_size) {
+    if (!row_size || budget > SIZE_MAX || budget <= sizeof(ds4_ssd_rows) ||
+        row_size > SIZE_MAX - sizeof(ds4_ssd_row)) return NULL;
+    const uint64_t count = (budget - sizeof(ds4_ssd_rows)) / (row_size + sizeof(ds4_ssd_row));
+    if (!count) return NULL;
+    ds4_ssd_rows *rows = calloc(1, sizeof(*rows) + count * sizeof(ds4_ssd_row));
+    if (!rows) return NULL;
+    rows->data = malloc(count * row_size);
+    if (!rows->data) { free(rows); return NULL; }
+    rows->count = count;
+    rows->stride = row_size;
+    return rows;
+}
+
+/* The offsets are strongly aligned. Mix the high bits before indexing.
+ * A colliding reader can always use its own staging row and read the file. */
+static ds4_ssd_row *ssd_row_try_lock(ds4_ssd_rows *rows, uint64_t offset, uint64_t size) {
+    if (!rows || !size || size > rows->stride) return NULL;
+    const uint64_t hash = offset * UINT64_C(0x9e3779b97f4a7c15);
+    ds4_ssd_row *slot = &rows->slots[(hash ^ (hash >> 32)) % rows->count];
+    return __atomic_test_and_set(&slot->busy, __ATOMIC_ACQUIRE) ? NULL : slot;
+}
+
+bool ds4_ssd_rows_get(ds4_ssd_rows *rows, uint64_t offset, void *dst, uint64_t size) {
+    ds4_ssd_row *slot = ssd_row_try_lock(rows, offset, size);
+    if (!slot) return false;
+    const bool hit = slot->offset == offset && slot->size == size;
+    if (hit) {
+        memcpy(dst, rows->data + (slot - rows->slots) * rows->stride, size);
+        __atomic_fetch_add(&rows->hit_bytes, size, __ATOMIC_RELAXED);
+    }
+    __atomic_clear(&slot->busy, __ATOMIC_RELEASE);
+    return hit;
+}
+
+void ds4_ssd_rows_put(ds4_ssd_rows *rows, uint64_t offset, const void *src, uint64_t size) {
+    ds4_ssd_row *slot = ssd_row_try_lock(rows, offset, size);
+    if (!slot) return;
+    memcpy(rows->data + (slot - rows->slots) * rows->stride, src, size);
+    slot->size = size;
+    slot->offset = offset;
+    __atomic_clear(&slot->busy, __ATOMIC_RELEASE);
+}
+
+uint64_t ds4_ssd_rows_hit_bytes(const ds4_ssd_rows *rows) {
+    return rows ? __atomic_load_n(&rows->hit_bytes, __ATOMIC_RELAXED) : 0;
+}
+
+void ds4_ssd_rows_free(ds4_ssd_rows *rows) {
+    if (!rows) return;
+    free(rows->data);
+    free(rows);
+}
+
 bool ds4_parse_gib_arg(const char *s, uint64_t *bytes) {
     if (bytes) *bytes = 0;
     if (!s || !s[0] || !bytes) return false;
@@ -137,6 +202,16 @@ bool ds4_ssd_auto_cache_plan(uint64_t            recommended_bytes,
     out->cache_experts = (uint32_t)cache_experts;
     out->effective_cache_bytes = cache_experts * per_expert_bytes;
     return out->cache_experts != 0;
+}
+
+uint32_t ds4_ssd_live_cache_slots(uint64_t free_bytes, uint64_t pair_bytes,
+                                  uint32_t ceiling, uint32_t routes) {
+    ds4_ssd_cache_plan plan;
+    if (!routes || ceiling < routes ||
+        !ds4_ssd_auto_cache_plan(free_bytes, 80, 0, 0, pair_bytes, ceiling, &plan) ||
+        plan.cache_experts < routes || plan.effective_cache_bytes > plan.cache_bytes)
+        return 0;
+    return plan.cache_experts;
 }
 
 bool ds4_ssd_memory_lock_acquire(ds4_ssd_memory_lock *lock,

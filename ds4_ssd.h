@@ -9,6 +9,14 @@ typedef struct {
     uint64_t bytes;
 } ds4_ssd_memory_lock;
 
+/* Each cache belongs to one open, immutable model file. */
+typedef struct ds4_ssd_rows ds4_ssd_rows;
+ds4_ssd_rows *ds4_ssd_rows_new(uint64_t budget, uint64_t row_size);
+bool ds4_ssd_rows_get(ds4_ssd_rows *rows, uint64_t offset, void *dst, uint64_t size);
+void ds4_ssd_rows_put(ds4_ssd_rows *rows, uint64_t offset, const void *src, uint64_t size);
+uint64_t ds4_ssd_rows_hit_bytes(const ds4_ssd_rows *rows);
+void ds4_ssd_rows_free(ds4_ssd_rows *rows);
+
 typedef struct {
     uint64_t model_target_bytes;
     uint64_t cache_bytes;
@@ -30,6 +38,11 @@ bool ds4_ssd_auto_cache_plan(uint64_t            recommended_bytes,
                              uint64_t            per_expert_bytes,
                              uint64_t            max_model_experts,
                              ds4_ssd_cache_plan *out);
+
+/* Bound the automatic pool by live device memory after graph allocation.
+ * The existing cache ceiling still applies. Never round a partial pair up. */
+uint32_t ds4_ssd_live_cache_slots(uint64_t free_bytes, uint64_t pair_bytes,
+                                  uint32_t ceiling, uint32_t routes);
 
 bool ds4_ssd_memory_lock_acquire(ds4_ssd_memory_lock *lock,
                                  uint64_t             bytes);

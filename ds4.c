@@ -66955,6 +66955,7 @@ typedef struct {
     uint64_t        ssd_hits;
     uint64_t        ssd_misses;
     struct m5_ssd_reader *ssd_readers[2][DS4_MAX_EXPERT_USED];
+    ds4_ssd_rows   *ssd_host;
     uint64_t        ssd_single_layers;
     uint64_t        ssd_single_misses;
     double          ssd_single_ms;
@@ -66994,7 +66995,7 @@ typedef struct {
 
 static bool m5_graph_alloc(ds4_m5_gpu_graph *g, const ds4_model *m, const ds4_weights *w,
                            uint32_t ctx_cap, uint32_t cap_tokens, uint32_t logit_rows,
-                           bool ssd_streaming, uint32_t ssd_cache_experts, uint64_t ssd_cache_bytes);
+                           const ds4_engine *engine);
 static void m5_graph_reset(ds4_m5_gpu_graph *g);
 static void m5_graph_free(ds4_m5_gpu_graph *g);
 static bool m5_graph_forward_tokens(ds4_m5_gpu_graph *g, const ds4_model *m, const ds4_weights *w,
@@ -76645,19 +76646,21 @@ static void m5_sqrelu_inplace(float *x, uint32_t n, float clamp_scale) {
 
 static void m5_wr_read(float *out, const float *R, const float *read_logits,
                        uint32_t wr, uint32_t E) {
-    memset(out, 0, E * sizeof(float));
-    for (uint32_t k = 0; k < wr; k++) {
-        const float wk = m5_sigmoidf(read_logits[k]);
-        const float *Rk = R + (uint64_t)k * E;
-        for (uint32_t d = 0; d < E; d++) out[d] += wk * Rk[d];
+    /* Round once after mixing all residual streams, as in the reference matvec. */
+    double weights[wr];
+    for (uint32_t k = 0; k < wr; k++) weights[k] = 1.0 / (1.0 + exp(-(double)read_logits[k]));
+    for (uint32_t d = 0; d < E; d++) {
+        double sum = 0;
+        for (uint32_t k = 0; k < wr; k++) sum += weights[k] * R[(uint64_t)k * E + d];
+        out[d] = (float)sum;
     }
 }
 
 static void m5_wr_write(float *R, const float *u, const float *write_logits,
                         const float *retain_logits, uint32_t wr, uint32_t E, float max_forget) {
     for (uint32_t k = 0; k < wr; k++) {
-        const float gamma = 1.0f - max_forget * m5_sigmoidf(-retain_logits[k]);
-        const float wk = 2.0f * m5_sigmoidf(write_logits[k]);
+        const double gamma = 1.0 - max_forget / (1.0 + exp((double)retain_logits[k]));
+        const double wk = 2.0 / (1.0 + exp(-(double)write_logits[k]));
         float *Rk = R + (uint64_t)k * E;
         for (uint32_t d = 0; d < E; d++) Rk[d] = gamma * Rk[d] + wk * u[d];
     }
@@ -77933,11 +77936,12 @@ static void m5_graph_free(ds4_m5_gpu_graph *g) {
     ds4_gpu_decode_graphs_invalidate();
     if (g->ssd_streaming && getenv("DS4_M5_PROFILE")) {
         fprintf(stderr, "ds4: m5 ssd profile: hits=%llu misses=%llu (hit_rate=%.1f%%) wait_ms=%.1f io_ms=%.1f "
-                        "prefetched=%llu useful=%llu\n",
+                        "prefetched=%llu useful=%llu host_hit_bytes=%llu\n",
                 (unsigned long long)g->ssd_hits, (unsigned long long)g->ssd_misses,
                 (g->ssd_hits + g->ssd_misses) ? (100.0 * (double)g->ssd_hits / (double)(g->ssd_hits + g->ssd_misses)) : 0.0,
                 g->ssd_wait_ms, g->ssd_io_ms,
-                (unsigned long long)g->ssd_predicted, (unsigned long long)g->ssd_useful);
+                (unsigned long long)g->ssd_predicted, (unsigned long long)g->ssd_useful,
+                (unsigned long long)ds4_ssd_rows_hit_bytes(g->ssd_host));
         if (g->ssd_single_layers) {
             const uint64_t pair = g->ssd_up_exp_bytes + g->ssd_dn_exp_bytes;
             fprintf(stderr, "ds4: m5 ssd single-row trunk: layers=%llu misses=%llu "
@@ -78019,6 +78023,7 @@ static void m5_graph_free(ds4_m5_gpu_graph *g) {
     free(g->ssd_top_idx_host);
     free(g->ssd_slots_host);
     if (g->ssd_streaming && g->ssd_direct_fd >= 0) close(g->ssd_direct_fd);
+    ds4_ssd_rows_free(g->ssd_host);
     free(g->ssd_stage_buf);
     memset(g, 0, sizeof(*g));
 }
@@ -78124,10 +78129,13 @@ enum { M5_SSD_ALIGN = 4096 };
 static bool m5_ssd_stage_read(const ds4_m5_gpu_graph *g, uint8_t *row,
                               uint64_t bytes, uint64_t offset) {
     const uint64_t skip = offset % M5_SSD_ALIGN;
-    if (g->ssd_direct_fd >= 0 &&
-        m5_ssd_pread_exact(g->ssd_direct_fd, row, bytes + (skip ? M5_SSD_ALIGN : 0), offset - skip))
-        return true;
-    return m5_ssd_pread_exact(g->ssd_fd, row + skip, bytes, offset);
+    if (g->ssd_host && ds4_ssd_rows_get(g->ssd_host, offset, row + skip, bytes)) return true;
+    const bool direct = g->ssd_direct_fd >= 0 &&
+        m5_ssd_pread_exact(g->ssd_direct_fd, row, bytes + (skip ? M5_SSD_ALIGN : 0), offset - skip);
+    if (!direct && !m5_ssd_pread_exact(g->ssd_fd, row + skip, bytes, offset)) return false;
+    /* Cache only the exact projection, never alignment padding or a short read. */
+    if (g->ssd_host) ds4_ssd_rows_put(g->ssd_host, offset, row + skip, bytes);
+    return true;
 }
 
 static bool m5_ssd_stage_reserve(ds4_m5_gpu_graph *g, uint32_t cap) {
@@ -78735,7 +78743,7 @@ static void m5_graph_reset(ds4_m5_gpu_graph *g) {
 
 static bool m5_graph_alloc(ds4_m5_gpu_graph *g, const ds4_model *m, const ds4_weights *w,
                            uint32_t ctx_cap, uint32_t cap_tokens, uint32_t logit_rows,
-                           bool ssd_streaming, uint32_t ssd_cache_experts, uint64_t ssd_cache_bytes) {
+                           const ds4_engine *engine) {
     memset(g, 0, sizeof(*g));
     if (ctx_cap == 0) ctx_cap = 1u;
     if (cap_tokens == 0) cap_tokens = 1u;
@@ -78756,9 +78764,9 @@ static bool m5_graph_alloc(ds4_m5_gpu_graph *g, const ds4_model *m, const ds4_we
     const uint64_t NE = DS4_N_EXPERT, K = DS4_N_EXPERT_USED;
 
     /* Determine SSD LRU expert cache size & cap_tokens bound before allocating */
-    if (ssd_streaming) {
+    uint32_t n_moe = 0;
+    if (engine->ssd_streaming) {
         if (!m || m->fd < 0 || !w) return false;
-        uint32_t n_moe = 0;
         uint64_t up_exp_bytes = 0, dn_exp_bytes = 0;
         for (uint32_t il = 0; il < g_ds4_m5.n_blocks; il++) {
             if (!ds4_m5_is_moe(il)) continue;
@@ -78771,9 +78779,9 @@ static bool m5_graph_alloc(ds4_m5_gpu_graph *g, const ds4_model *m, const ds4_we
         if (n_moe > 0) {
             const uint64_t pair_bytes = up_exp_bytes + dn_exp_bytes;
             const uint64_t total_exps = (uint64_t)n_moe * NE;
-            uint32_t n_slots = ssd_cache_experts;
-            if (n_slots == 0 && ssd_cache_bytes > 0 && pair_bytes > 0) {
-                n_slots = (uint32_t)(ssd_cache_bytes / pair_bytes);
+            uint32_t n_slots = engine->ssd_streaming_cache_experts;
+            if (n_slots == 0 && engine->ssd_streaming_cache_bytes > 0 && pair_bytes > 0) {
+                n_slots = (uint32_t)(engine->ssd_streaming_cache_bytes / pair_bytes);
             }
             if (n_slots == 0) {
                 /* Default: up to 40% of GPU working set, bounded by total experts */
@@ -78801,9 +78809,6 @@ static bool m5_graph_alloc(ds4_m5_gpu_graph *g, const ds4_model *m, const ds4_we
             }
 #endif
             g->ssd_n_slots = n_slots;
-            /* Keep one layer's worth of room for transient misses. */
-            if (n_slots > NE && n_moe > 1)
-                g->ssd_keep_per_layer = (uint32_t)((n_slots - NE) / (n_moe - 1));
             g->ssd_up_exp_bytes = up_exp_bytes;
             g->ssd_dn_exp_bytes = dn_exp_bytes;
         }
@@ -78884,44 +78889,6 @@ static bool m5_graph_alloc(ds4_m5_gpu_graph *g, const ds4_model *m, const ds4_we
          g->ffn_h && g->router_logits && g->top_idx && g->top_w && g->tp_idx && g->tp_w &&
          g->latent && g->routed_acc && g->routed_norm && g->moe_h && g->logits && g->argmax_id && g->d_pos0;
 
-    if (ok && g->ssd_streaming) {
-        g->ssd_up_pool      = ds4_gpu_tensor_alloc((uint64_t)g->ssd_n_slots * g->ssd_up_exp_bytes);
-        g->ssd_dn_pool      = ds4_gpu_tensor_alloc((uint64_t)g->ssd_n_slots * g->ssd_dn_exp_bytes);
-        g->ssd_slots_gpu    = m5_alloc_i32(T * K);
-        g->ssd_slot_key     = xmalloc((size_t)g->ssd_n_slots * sizeof(int32_t));
-        g->ssd_slot_lru     = xcalloc((size_t)g->ssd_n_slots, sizeof(uint64_t));
-        g->ssd_lru_prev     = xmalloc((size_t)g->ssd_n_slots * sizeof(int32_t));
-        g->ssd_lru_next     = xmalloc((size_t)g->ssd_n_slots * sizeof(int32_t));
-        g->ssd_lru_head     = -1;
-        g->ssd_lru_tail     = -1;
-        g->ssd_free_next    = 0;
-        const size_t n_ssd_layers = (size_t)g_ds4_m5.n_blocks + (DS4_N_NEXTN_PREDICT > 0 ? 1u : 0u);
-        g->ssd_layer_slot   = xmalloc(n_ssd_layers * NE * sizeof(int32_t));
-        g->ssd_top_idx_host = xmalloc((size_t)T * K * sizeof(int32_t));
-        g->ssd_slots_host   = xmalloc((size_t)T * K * sizeof(int32_t));
-#ifdef __APPLE__
-        g->ssd_direct_ptr   = true;
-        g->ssd_stage_buf    = NULL;
-        g->ssd_stage_cap    = 0;
-#else
-        g->ssd_direct_ptr   = false;
-#endif
-        for (uint32_t s = 0; s < g->ssd_n_slots; s++) {
-            g->ssd_slot_key[s] = -1;
-            g->ssd_lru_prev[s] = -1;
-            g->ssd_lru_next[s] = -1;
-        }
-        for (size_t i = 0; i < n_ssd_layers * NE; i++) g->ssd_layer_slot[i] = -1;
-        ok = ok && g->ssd_up_pool && g->ssd_dn_pool && g->ssd_slots_gpu;
-        if (ok) {
-            fprintf(stderr, "ds4: Mistral 5 SSD expert cache: %u slots (%.2f GiB GPU pool, %s)\n",
-                    g->ssd_n_slots,
-                    (double)((uint64_t)g->ssd_n_slots * (g->ssd_up_exp_bytes + g->ssd_dn_exp_bytes)) /
-                        (1024.0 * 1024.0 * 1024.0),
-                    g->ssd_direct_ptr ? "zero-copy parallel NVMe" : "parallel staged NVMe");
-        }
-    }
-
     if (ok && g_ds4_m5.dsa_n_head > 0) {
         const uint64_t IH = g_ds4_m5.dsa_n_head, ID = g_ds4_m5.dsa_head_dim;
         g->idx_qin    = m5_alloc_f32(T * E);
@@ -78965,10 +78932,81 @@ static bool m5_graph_alloc(ds4_m5_gpu_graph *g, const ds4_model *m, const ds4_we
         }
     }
 
+#if defined(__linux__) && !defined(DS4_ROCM_BUILD)
+    /* Query after KV, recurrent state and predictor scratch are resident.
+     * Explicit budgets and rank-local TP plans must stay unchanged. */
+    if (ok && g->ssd_streaming && DS4_MODEL_VARIANT == DS4_VARIANT_MISTRAL5_NANO &&
+        !engine->tp.active && !engine->ssd_streaming_cache_experts &&
+        !engine->ssd_streaming_cache_bytes && !ds4_gpu_device_is_spark()) {
+        const uint64_t available = ds4_gpu_tier_free_vram(0);
+        g->ssd_n_slots = ds4_ssd_live_cache_slots(available,
+            g->ssd_up_exp_bytes + g->ssd_dn_exp_bytes, g->ssd_n_slots, (uint32_t)K);
+        ok = g->ssd_n_slots != 0;
+        if (ok && g->ssd_n_slots < NE && T * K > g->ssd_n_slots)
+            g->cap_tokens = (uint32_t)(g->ssd_n_slots / K);
+    }
+#endif
+    if (ok && g->ssd_streaming) {
+        /* Reserve one layer for transient misses using the final slot count. */
+        if (g->ssd_n_slots > NE && n_moe > 1)
+            g->ssd_keep_per_layer = (uint32_t)((g->ssd_n_slots - NE) / (n_moe - 1));
+        g->ssd_up_pool      = ds4_gpu_tensor_alloc((uint64_t)g->ssd_n_slots * g->ssd_up_exp_bytes);
+        g->ssd_dn_pool      = ds4_gpu_tensor_alloc((uint64_t)g->ssd_n_slots * g->ssd_dn_exp_bytes);
+        g->ssd_slots_gpu    = m5_alloc_i32(T * K);
+        g->ssd_slot_key     = xmalloc((size_t)g->ssd_n_slots * sizeof(int32_t));
+        g->ssd_slot_lru     = xcalloc((size_t)g->ssd_n_slots, sizeof(uint64_t));
+        g->ssd_lru_prev     = xmalloc((size_t)g->ssd_n_slots * sizeof(int32_t));
+        g->ssd_lru_next     = xmalloc((size_t)g->ssd_n_slots * sizeof(int32_t));
+        g->ssd_lru_head     = -1;
+        g->ssd_lru_tail     = -1;
+        g->ssd_free_next    = 0;
+        const size_t n_ssd_layers = (size_t)g_ds4_m5.n_blocks + (DS4_N_NEXTN_PREDICT > 0 ? 1u : 0u);
+        g->ssd_layer_slot   = xmalloc(n_ssd_layers * NE * sizeof(int32_t));
+        g->ssd_top_idx_host = xmalloc((size_t)T * K * sizeof(int32_t));
+        g->ssd_slots_host   = xmalloc((size_t)T * K * sizeof(int32_t));
+#ifdef __APPLE__
+        g->ssd_direct_ptr   = true;
+        g->ssd_stage_buf    = NULL;
+        g->ssd_stage_cap    = 0;
+#else
+        g->ssd_direct_ptr   = false;
+#endif
+        for (uint32_t s = 0; s < g->ssd_n_slots; s++) {
+            g->ssd_slot_key[s] = -1;
+            g->ssd_lru_prev[s] = -1;
+            g->ssd_lru_next[s] = -1;
+        }
+        for (size_t i = 0; i < n_ssd_layers * NE; i++) g->ssd_layer_slot[i] = -1;
+        ok = ok && g->ssd_up_pool && g->ssd_dn_pool && g->ssd_slots_gpu;
+        if (ok) {
+            fprintf(stderr, "ds4: Mistral 5 SSD expert cache: %u slots (%.2f GiB GPU pool, %s)\n",
+                    g->ssd_n_slots,
+                    (double)((uint64_t)g->ssd_n_slots * (g->ssd_up_exp_bytes + g->ssd_dn_exp_bytes)) /
+                        (1024.0 * 1024.0 * 1024.0),
+                    g->ssd_direct_ptr ? "zero-copy parallel NVMe" : "parallel staged NVMe");
+        }
+    }
+
     if (!ok) {
         m5_graph_free(g);
         return false;
     }
+#if defined(__linux__) && !defined(DS4_ROCM_BUILD)
+    if (g->ssd_streaming && !engine->tp.active &&
+        (DS4_MODEL_VARIANT == DS4_VARIANT_MISTRAL5_NANO ||
+         DS4_MODEL_VARIANT == DS4_VARIANT_MISTRAL5_MINI)) {
+        uint64_t requested, available;
+        const uint64_t floor_bytes = DS4_CUDA_HOST_TIER_HOST_FLOOR_GB << 30;
+        const char *setting = getenv("DS4_CUDA_HOST_EXPERT_TIER_GB");
+        if (ds4_parse_gib_arg(setting, &requested) &&
+            ds4_linux_nonmovable_memory(&available) && available > floor_bytes) {
+            const uint64_t room = available - floor_bytes;
+            const uint64_t up = g->ssd_up_exp_bytes, down = g->ssd_dn_exp_bytes;
+            g->ssd_host = ds4_ssd_rows_new(requested < room ? requested : room,
+                                           up > down ? up : down);
+        }
+    }
+#endif
     m5_graph_reset(g);
     return true;
 }
@@ -79689,9 +79727,7 @@ static int mistral5_first_token_test(const ds4_engine *e, const ds4_tokens *prom
         ds4_m5_gpu_graph g;
         const uint32_t chunk = getenv("DS4_M5_FT_CHUNK") ? (uint32_t)atoi(getenv("DS4_M5_FT_CHUNK")) : n;
         const uint32_t cap = (chunk > 0 && chunk < n) ? chunk : n;
-        if (!m5_graph_alloc(&g, model, weights, n, cap, cap,
-                            e->ssd_streaming, e->ssd_streaming_cache_experts,
-                            e->ssd_streaming_cache_bytes)) {
+        if (!m5_graph_alloc(&g, model, weights, n, cap, cap, e)) {
             fprintf(stderr, "ds4: failed to allocate Mistral 5 GPU graph\n");
             free(all_logits); free(seq);
             return 1;
@@ -85725,9 +85761,7 @@ int ds4_session_create(ds4_session **out, ds4_engine *e, int ctx_size) {
 #ifdef DS4_HAS_MISTRAL5_GPU
     if (ds4_model_is_mistral5()) {
         uint32_t cap = m5_prefill_cap((uint32_t)ctx_size, e->prefill_chunk, e->ssd_streaming);
-        while (!m5_graph_alloc(&s->m5_graph, &e->model, &e->weights, (uint32_t)ctx_size, cap, 1u,
-                               e->ssd_streaming, e->ssd_streaming_cache_experts,
-                               e->ssd_streaming_cache_bytes)) {
+        while (!m5_graph_alloc(&s->m5_graph, &e->model, &e->weights, (uint32_t)ctx_size, cap, 1u, e)) {
             /* The larger default batch may no longer fit next to an existing
              * expert cache. Keep the requested context and cache intact.
              * Honor --prefill-chunk and never let two ranks pick different

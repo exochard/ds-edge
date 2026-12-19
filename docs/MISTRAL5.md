@@ -450,6 +450,32 @@ counts as a hit. The hit rate includes repeated uses of the same expert
 by different tokens, so it can be very high even when we read many
 gigabytes.
 
+### Nano on discrete Linux CUDA
+
+Start with `--ssd-streaming` and leave the expert count unset. In a
+single-rank session, Nano checks free VRAM after allocating the graph.
+The automatic pool uses at most 40% of the reported working set and,
+by default, 80% of the remaining free VRAM. An explicit expert count
+bypasses this adjustment.
+
+Nano reuses its SSD reader threads across layers. To try an additional
+RAM cache, set `DS4_CUDA_HOST_EXPERT_TIER_GB` to a whole number of GiB
+per graph. Leaving it unset or setting it to zero disables this tier.
+The cache keeps exact copies of individual projections. Both prefill and
+decode can populate it. A collision can evict a useful projection, and
+copying large matrices into RAM can slow down a cold prompt.
+
+Compare runs with the same model, prompt and GPU cache size. With
+`DS4_M5_PROFILE=1`, `host_hit_bytes` covers all staged reads, including
+speculative read-ahead. The separate `single-row trunk` line counts
+GPU misses for one-row batches, including prompt tails. Its
+`expert_payload_bytes` includes RAM hits and excludes alignment padding.
+Measure physical reads separately. `prepare_ms` includes GPU submissions.
+
+On Linux, `make test-mistral5-readers` exercises the SSD scheduler with
+in-memory GPU destinations. Use `make test-mistral5` with a matching CLI
+and server build to check logits on the synthetic model.
+
 ### Why can Flash MXFP4 catch up with IQ2 on the Spark?
 
 We repeated the comparison on two Sparks, using 61.5 GiB for experts

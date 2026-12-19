@@ -4004,7 +4004,6 @@ static uint32_t cuda_stream_persistent_cache_key(
  * the bottom of that region rather than the top. */
 #define DS4_CUDA_HOST_TIER_MIN_GB 4ull
 #define DS4_CUDA_HOST_TIER_MAX_GB 14ull
-#define DS4_CUDA_HOST_TIER_HOST_FLOOR_GB 6ull
 
 static uint64_t cuda_stream_host_tier_target_bytes(void) {
     const char *env = getenv("DS4_CUDA_HOST_EXPERT_TIER_GB");

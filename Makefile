@@ -1165,11 +1165,18 @@ tests/test_cuda_tp_link: tests/test_cuda_tp_link.o $(CORE_OBJS)
 	$(NVCC) $(NVCCFLAGS) -o $@ $^ $(CUDA_LDLIBS)
 
 tests/test_ssd_cache: tests/test_ssd_cache.c ds4_ssd.c ds4_ssd.h
-	$(CC) $(CFLAGS) -I. -o $@ tests/test_ssd_cache.c ds4_ssd.c
+	$(CC) $(CFLAGS) -I. -o $@ tests/test_ssd_cache.c ds4_ssd.c -pthread
 
 .PHONY: test-ssd-cache
 test-ssd-cache: tests/test_ssd_cache
 	./tests/test_ssd_cache
+
+ifeq ($(UNAME_S),Linux)
+.PHONY: test-mistral5-readers
+test-mistral5-readers:
+	$(CC) $(CFLAGS) -I. -ffunction-sections -fdata-sections -o tests/test_mistral5_readers tests/test_mistral5_readers.c ds4_ssd.c -Wl,--gc-sections -pthread -lm
+	./tests/test_mistral5_readers
+endif
 
 tests/test_engram: tests/test_engram.c ds4_engram.c ds4_engram.h
 	$(CC) $(filter-out -ffast-math,$(CFLAGS)) -I. -o $@ tests/test_engram.c ds4_engram.c $(LDLIBS)
@@ -1692,7 +1699,7 @@ clean:
 	rm -f tests/test_quality_api
 	rm -f tests/test_linux_memory tests/test_rocm_memory
 	rm -f tests/test_glm_attention tests/test_glm_attention_rocm tests/test_cuda_tokentile
-	rm -f tests/test_ssd_cache tests/test_engram
+	rm -f tests/test_ssd_cache tests/test_mistral5_readers tests/test_engram
 	rm -f tests/test_metal_device_policy
 	rm -f tests/test_session_state tests/test_session_state_gpu tests/test_tp_commands
 	rm -f tests/test_deepseek_indexer

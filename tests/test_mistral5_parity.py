@@ -1038,7 +1038,8 @@ def test_mtp_speculative_parity(tmp: str) -> None:
     """Verify embedded Mistral 5 MTP speculative decoding (--mtp / --mtp-timing)
     is byte-for-byte identical to plain greedy decoding across CPU, GPU (Metal/CUDA/ROCm),
     and GPU SSD streaming on both F32+DSA and Q8_0+MXFP4 checkpoints."""
-    lock_env = {"DS4_LOCK_FILE": os.path.join(tmp, "ds4.lock")}
+    # Greedy CLI runs require explicit speculation even with a predictor loaded.
+    lock_env = {"DS4_LOCK_FILE": os.path.join(tmp, "ds4.lock"), "DS4_MTP_SPEC_ENABLE": "1"}
     gpu_flag = detect_gpu_flag()
 
     for label, quant, exp_quant, mtp_flag in (
@@ -1095,7 +1096,10 @@ def test_mtp_speculative_parity(tmp: str) -> None:
                 mtp = run([*args, "--mtp-timing"], env=lock_env, binary=True)
                 assert plain.stdout == mtp.stdout, f"{label} split attention MTP mismatch"
                 assert b"Mistral 5 MTP stats: cycles=" in mtp.stderr
-        print(f"[PASS] mtp_speculative_parity ({label}): CPU==CPU+MTP, GPU==GPU+MTP, SSD==SSD+MTP ({len(p_cpu.stdout.strip())} bytes)")
+        checked = "CPU==CPU+MTP"
+        if gpu_flag:
+            checked += ", GPU==GPU+MTP, SSD==SSD+MTP"
+        print(f"[PASS] mtp_speculative_parity ({label}): {checked} ({len(p_cpu.stdout.strip())} bytes)")
 
 
 def _write_rgb_png(path: str, width: int, height: int, pattern: str) -> None:

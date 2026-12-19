@@ -5,6 +5,8 @@
 #include <stdint.h>
 #include <stdio.h>
 
+#define DS4_CUDA_HOST_TIER_HOST_FLOOR_GB 6ull
+
 /* CMA pages can back movable allocations, but not ordinary pinned GPU pages. */
 static inline bool ds4_linux_nonmovable_memory_parse(FILE *fp, uint64_t *bytes) {
     char line[256];
